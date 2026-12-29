@@ -27,11 +27,11 @@ const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding:
 const modelOf = () => loadMesh(skinnedGLB());
 const near = (v, d = 6) => Number(Number(v).toFixed(d));
 
-function writeProject(dir) {
+function writeProject(dir, opts = {}) {
   const glb = path.join(dir, 'body.glb');
   const rig = path.join(dir, 'body.rig3d.json');
   const anim = path.join(dir, 'body.anim3d.json');
-  fs.writeFileSync(glb, skinnedGLB());
+  fs.writeFileSync(glb, skinnedGLB(opts));
   fs.writeFileSync(rig, JSON.stringify(barRig(), null, 2));
   fs.writeFileSync(anim, JSON.stringify(anim3d([bendClip(), cleanSpinClip(), brokenSpinClip()]), null, 2));
   return { glb, rig, anim };
@@ -413,6 +413,25 @@ describe('bin/rig3d.mjs CLI', () => {
     expect(r.status).toBe(0);
     // The 90° bent bar is visibly different from the rest pose.
     expect(fs.readFileSync(outA).equals(fs.readFileSync(rest))).toBe(false);
+  });
+
+  it('renders textures by default and flat with --no-texture', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir, { textured: true });
+    const plainDir = tmp();
+    const plain = writeProject(plainDir).glb;
+    const on = path.join(dir, 'tex-on.png');
+    const off = path.join(dir, 'tex-off.png');
+    const base = path.join(dir, 'tex-base.png');
+    const a = runCli(['render', glb, on, '--clip', 'spin', '--frame', '0', '--size', '32', '--texture']);
+    const b = runCli(['render', glb, off, '--clip', 'spin', '--frame', '0', '--size', '32', '--no-texture']);
+    const c = runCli(['render', plain, base, '--clip', 'spin', '--frame', '0', '--size', '32']);
+    expect(a.status).toBe(0);
+    expect(b.status).toBe(0);
+    expect(b.stderr).toBe('');
+    expect(c.status).toBe(0);
+    expect(fs.readFileSync(on).equals(fs.readFileSync(off))).toBe(false);
+    expect(fs.readFileSync(off).equals(fs.readFileSync(base))).toBe(true);
   });
 
   it('fails clearly on a missing rig or malformed ops file', () => {

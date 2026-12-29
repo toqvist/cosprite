@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { cubeGLB, cubeGLTF, cubeExternalGLTF } from './helpers/mesh-fixtures.js';
+import * as THREE from 'three';
+import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
 import { openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs, setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint } from '../src/model3d/mstore.ts';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { MM } from '../src/model3d/lib.ts';
-import { buildTHREEScene } from '../src/model3d/load.ts';
+import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
 
 // A tiny in-memory project behind the file API: GET /api/file serves `served`, PUT records writes.
 let served;
@@ -36,9 +37,9 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', fetchMock);
   mset({
-    path: null, format: null, doc: null, model: null, bin: null, buffers: null,
+    path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
     past: [], future: [], savedText: '', saveState: 'saved', error: null,
-    sel: [], selJoint: null, view: 'persp', wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
+    sel: [], selJoint: null, view: 'persp', wireframe: false, textures: true, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
     posed: null, clipId: null, frame: 0, playing: false,
@@ -256,6 +257,38 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(s.clipId).toBe('spin');
   });
 
+  it('keeps textures on by default and external image bytes through edits and undo', async () => {
+    const gltf = cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' });
+    served.set('models/box.gltf', { text: gltf });
+    served.set('models/tex.png', { bytes: new Uint8Array(TEXTURE_BYTES.split) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    let s = mget();
+    expect(s.textures).toBe(true);
+    expect(s.images).toHaveProperty('tex.png');
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    mset({ textures: false });
+    modelEditNode(0, { translation: [1, 0, 0] });
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    modelUndo();
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    // Opening another file keeps the toggle, matching the wireframe/grid/axes choices.
+    expect(await openModel('models/box.gltf')).toBe(true);
+    expect(mget().textures).toBe(false);
+  });
+
+  it('survives an external reload of a .gltf with its external image bytes', async () => {
+    const gltf = cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' });
+    served.set('models/box.gltf', { text: gltf });
+    served.set('models/tex.png', { bytes: new Uint8Array(TEXTURE_BYTES.split) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    const updated = gltf.replace('"name": "Cube"', '"name": "Cube 2"');
+    served.set('models/box.gltf', { text: updated });
+    expect(await onModelFs('models/box.gltf')).toBe(true);
+    expect(mget().model.materials[0].baseColorTexture.image.bytes).toBeTruthy();
+  });
+
   it('commits plain document edits with shared validation usable in the browser', () => {
     const doc = JSON.parse(cubeGLTF());
     const next = MM.setNodeTRS(doc, 0, { scale: [2, 2, 2] });
@@ -271,6 +304,56 @@ describe('3D model store: open, edit, save and undo', () => {
 });
 
 describe('3D scene builder', () => {
+  it('maps base colour textures on by default and leaves maps off when textures are disabled', async () => {
+    const model = loadMesh(cubeGLB({ textured: true, texture: 'solid', color: [0.2, 0.4, 0.6, 1] }));
+    const cache = createTextureCache();
+    let decodeCalls = 0, closed = 0;
+    const decodeImage = async () => {
+      decodeCalls++;
+      return { width: 8, height: 8, close: () => { closed++; } };
+    };
+    const { object } = await buildTHREEScene(model, { textures: true, textureCache: cache, decodeImage });
+    const mesh = object.children[0];
+    expect(mesh.material.map).toBeTruthy();
+    expect(mesh.material.map.flipY).toBe(false);
+    expect(mesh.material.map.colorSpace).toBe(THREE.SRGBColorSpace);
+    expect(mesh.material.map.wrapS).toBe(THREE.RepeatWrapping);
+    expect(mesh.material.map.minFilter).toBe(THREE.LinearFilter);
+    expect(mesh.material.color.r).toBeCloseTo(0.2, 6);
+    expect(mesh.material.color.g).toBeCloseTo(0.4, 6);
+    expect(mesh.material.color.b).toBeCloseTo(0.6, 6);
+    expect(mesh.geometry.attributes.position.count).toBe(24);
+    expect(mesh.geometry.attributes.uv.count).toBe(24);
+    expect(mesh.geometry.index.count).toBe(36);
+
+    // Rebuilding (a pose frame, a toggle back on) reuses the cached texture and decodes once.
+    const again = await buildTHREEScene(model, { textures: true, textureCache: cache, decodeImage });
+    expect(again.object.children[0].material.map).toBe(mesh.material.map);
+    expect(decodeCalls).toBe(1);
+
+    const off = await buildTHREEScene(model, { textures: false, textureCache: cache, decodeImage });
+    expect(off.object.children[0].material.map).toBeNull();
+    expect(decodeCalls).toBe(1);
+
+    cache.dispose();
+    expect(closed).toBe(1);
+  });
+
+  it('falls back to colour without a map and reports a warning when decoding fails', async () => {
+    const model = loadMesh(cubeGLB({ textured: true, texture: 'solid' }));
+    const warnings = [];
+    const cache = createTextureCache();
+    const decodeImage = async () => { throw new Error('boom'); };
+    const { object } = await buildTHREEScene(model, { textures: true, textureCache: cache, decodeImage, onWarning: (m) => warnings.push(m) });
+    expect(object.children[0].material.map).toBeNull();
+    expect(warnings).toEqual(['texture 0 (image 0): boom; using base colour']);
+    // A failed image stays failed without decoding again.
+    let calls = 0;
+    const again = await buildTHREEScene(model, { textures: true, textureCache: cache, decodeImage: async () => { calls++; return { close() {} }; } });
+    expect(again.object.children[0].material.map).toBeNull();
+    expect(calls).toBe(0);
+  });
+
   it('builds one three.js mesh per primitive with base colour, normals and node tags', async () => {
     const model = loadMesh(cubeGLB({ color: [0.2, 0.4, 0.6, 1] }));
     const { object, bounds } = await buildTHREEScene(model);

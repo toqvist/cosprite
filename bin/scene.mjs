@@ -35,8 +35,9 @@ const help = `scene <command>
             a .glb there and a .scene3d.export.json scene stub in the engine scenes folder
   render    <scene3d.json> [out.png] [--root DIR] [--view front|right|back|left]
             [--views four|front,right,back,left] [--turntable N] [--size S]
-            [--background transparent|#rrggbb] [--wireframe]
-            deterministic composite preview of the visible instances
+            [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
+            deterministic composite preview of the visible instances; base colour textures render by
+            default, --no-texture shades with flat material colours
   help
 
 Scene file: <name>.scene3d.json   format cosprite/scene3d@1
@@ -204,6 +205,8 @@ try {
     if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
     const background = flags.background && flags.background !== true ? String(flags.background) : 'transparent';
     const wireframe = !!flags.wireframe;
+    const textures = !flags['no-texture'];
+    const onWarning = (message) => console.error('warning: ' + message);
     const abs = path.resolve(file);
     const stem = path.basename(abs).replace(/\.scene3d\.json$/i, '');
     const dir = path.dirname(abs);
@@ -215,7 +218,7 @@ try {
         const cols = Math.max(1, Math.min(frames, Number.isInteger(columns) && columns > 0 ? columns : 4));
         const rows = Math.ceil(frames / cols);
         const out = outArg ? path.resolve(outArg) : path.join(dir, `${stem}.scene3d.turntable.png`);
-        const png = renderTurntable(composed, { frames, size, background, wireframe, columns: cols });
+        const png = renderTurntable(composed, { frames, size, background, wireframe, columns: cols, textures, onWarning });
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, png);
         console.log(`wrote ${out} (${cols * size}x${rows * size})`);
@@ -232,7 +235,7 @@ try {
         const cols = list.length <= 1 ? 1 : 2;
         const rows = Math.ceil(list.length / cols);
         const out = outArg ? path.resolve(outArg) : path.join(dir, `${stem}.scene3d.png`);
-        const png = renderFourView(composed, { size, background, wireframe, views: list });
+        const png = renderFourView(composed, { size, background, wireframe, views: list, textures, onWarning });
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, png);
         console.log(`wrote ${out} (${cols * size}x${rows * size})`);

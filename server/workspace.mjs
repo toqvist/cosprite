@@ -193,6 +193,7 @@ node "${meshCli}" info     <model.glb|gltf> [--json]                  # bounds, 
 node "${meshCli}" validate <model.glb|gltf> [--watertight] [--json]   # exits 1 on errors
 node "${meshCli}" render   <model.glb|gltf> [out.png] [--views four|front,right,back,left]
                            [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
+                           [--texture|--no-texture]
 node "${meshCli}" transform <model.glb|gltf> [out] [--scale S|x,y,z] [--rotate x,y,z]
                            [--translate x,y,z] [--pivot origin|feet|center]
 node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--face-limit N]
@@ -200,7 +201,9 @@ node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--f
 \`\`\`
 Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
 extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
-back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. Read the PNG to
+back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. Base colour
+textures (PNG or JPEG through \`TEXCOORD_0\`) render by default; \`--no-texture\` shades flat with
+\`baseColorFactor\`, and a missing texture falls back with one warning on stderr. Read the PNG to
 check the model before finishing. Generated models keep their raw download in \`generated/\` and a
 \`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
 The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
@@ -216,6 +219,7 @@ node "${rig3dCli}" apply   <model.glb|gltf> <ops.json> [--rig rig3d.json] [--ani
 node "${rig3dCli}" analyze <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] [--clip ID] [--json]
 node "${rig3dCli}" render  <model.glb|gltf> [out.png] [--rig rig3d.json] [--anim anim3d.json]
                            [--clip ID] [--frame N|--sheets|--turntable N] [--size S]
+                           [--texture|--no-texture]
 \`\`\`
 Ops are atomic: a failing op changes no file. Use \`autoRig\` with landmarks or \`addJoint\`/\`bindJoint\`
 to build a skeleton, \`addIK\` for two-bone IK, \`addClip\`/\`setKey\` for animation, and \`bake\` to
@@ -233,6 +237,7 @@ node "${scene3dCli}" validate  <scene3d.json> [--json]        # references, tran
 node "${scene3dCli}" collision <scene3d.json> [--fail-on-overlap] [--json]
 node "${scene3dCli}" lod       <scene3d.json> [--distance D] [--json]
 node "${scene3dCli}" render    <scene3d.json> [out.png] [--view front|right|back|left] [--turntable N] [--size S]
+                               [--texture|--no-texture]
 node "${scene3dCli}" export    <scene3d.json> <out.glb|out-dir> [--engine none|godot|unity|unreal|gamemaker|phaser]
 \`\`\`
 Exporting to a folder writes the merged GLB into the engine's models folder and a

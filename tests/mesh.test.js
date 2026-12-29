@@ -12,6 +12,7 @@ import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { renderFourView, renderTurntable, projectPoint, VIEW_ORDER } from '../shared/mesh/render.js';
 import {
   cubeGLB, cubeGLTF, cubeExternalGLTF, cubeDoc, multiNodeGLB,
+  TEXTURE_BYTES, TEXTURE_PNG_SOLID, TEXTURE_JPEG_SOLID,
 } from './helpers/mesh-fixtures.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -88,6 +89,60 @@ describe('glTF loading', () => {
     const sparse = JSON.parse(cubeGLTF());
     sparse.accessors[0].sparse = { count: 1, indices: {}, values: {} };
     try { loadMesh(JSON.stringify(sparse)); } catch (e) { expect(e.code).toBe('unsupported-sparse'); }
+  });
+});
+
+describe('texture loading', () => {
+  it('resolves base colour textures from bufferView, data URI and sibling files', () => {
+    const embedded = loadMesh(cubeGLB({ textured: true, texture: 'solid' }));
+    const base = embedded.materials[0].baseColorTexture;
+    expect(base).toMatchObject({ index: 0, texCoord: 0, imageIndex: 0, wrapS: 10497, wrapT: 10497 });
+    expect(base.image.mimeType).toBe('image/png'); // sniffed without image.mimeType
+    expect(Buffer.from(base.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
+    expect(embedded.materials[0].alphaCutoff).toBe(0.5);
+
+    const dataUri = loadMesh(cubeGLB({ textured: true, texture: 'jpeg', textureStorage: 'dataUri' }));
+    const dj = dataUri.materials[0].baseColorTexture.image;
+    expect(dj.mimeType).toBe('image/jpeg');
+    expect(dj.uri).toMatch(/^data:image\/jpeg;base64,/);
+    expect(Buffer.from(dj.bytes)).toEqual(TEXTURE_JPEG_SOLID);
+
+    const dir = tmp();
+    const file = path.join(dir, 'model.gltf');
+    fs.writeFileSync(file, cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' }));
+    fs.writeFileSync(path.join(dir, 'tex.png'), TEXTURE_BYTES.split);
+    const external = loadMeshFromFile(file);
+    const extImage = external.materials[0].baseColorTexture.image;
+    expect(extImage.uri).toBe('tex.png');
+    expect(extImage.mimeType).toBe('image/png');
+    expect(Buffer.from(extImage.bytes)).toEqual(TEXTURE_BYTES.split);
+  });
+
+  it('links sampler wraps (unknown wraps default to REPEAT) and material texCoord', () => {
+    const wrapped = loadMesh(cubeGLB({ textured: true, texture: 'solid', wrapS: 33071, wrapT: 33648 }));
+    expect(wrapped.materials[0].baseColorTexture).toMatchObject({ wrapS: 33071, wrapT: 33648 });
+    const unknown = loadMesh(cubeGLB({ textured: true, texture: 'solid', wrapS: 1234 }));
+    expect(unknown.materials[0].baseColorTexture.wrapS).toBe(10497);
+    const tc = loadMesh(cubeGLB({ textured: true, texture: 'solid', texCoord: 1 }));
+    expect(tc.materials[0].baseColorTexture.texCoord).toBe(1);
+  });
+
+  it('records a missing or escaping image path without failing load, validate or info', () => {
+    const dir = tmp();
+    const file = path.join(dir, 'model.gltf');
+    for (const [uri, pattern] of [['../escape.png', /bad path/], ['missing.png', /image not found/]]) {
+      const doc = JSON.parse(cubeGLTF({ textured: true }));
+      doc.images[0].uri = uri;
+      fs.writeFileSync(file, JSON.stringify(doc));
+      const model = loadMeshFromFile(file);
+      const image = model.materials[0].baseColorTexture.image;
+      expect(image.bytes).toBeNull();
+      expect(image.error).toMatch(pattern);
+      expect(validateMesh(model).ok).toBe(true);
+      const info = runCli(['info', file]);
+      expect(info.status).toBe(0);
+      expect(info.stdout).toContain('textured');
+    }
   });
 });
 
@@ -176,6 +231,8 @@ describe('mesh validation', () => {
   });
 });
 
+const pixelAt = (png, x, y) => Array.from(png.data.slice((y * png.width + x) * 4, (y * png.width + x) * 4 + 4));
+
 function panel(png, size, col, row) {
   const out = Buffer.alloc(size * size * 4);
   for (let y = 0; y < size; y++) {
@@ -257,6 +314,66 @@ describe('deterministic software render', () => {
     // subset of views changes the sheet layout to one row
     const two = PNG.sync.read(renderFourView(model, { size: 20, views: ['front', 'right'] }));
     expect([two.width, two.height]).toEqual([40, 20]);
+  });
+
+  it('samples a PNG base colour texture and multiplies it by baseColorFactor', () => {
+    const white = loadMesh(cubeGLB({ textured: true, texture: 'solid' }));
+    const png = PNG.sync.read(renderFourView(white, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(png, 32, 32)).toEqual([51, 102, 153, 255]);
+
+    const tinted = loadMesh(cubeGLB({ textured: true, texture: 'solid', color: [1, 0.5, 1, 1] }));
+    const tpng = PNG.sync.read(renderFourView(tinted, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(tpng, 32, 32)).toEqual([51, 51, 153, 255]);
+  });
+
+  it('keeps textures:false byte-identical to the flat base-colour render', () => {
+    const plain = loadMesh(cubeGLB({ color: [1, 1, 1, 1] }));
+    const baseline = renderFourView(plain, { size: 32 });
+    const textured = loadMesh(cubeGLB({ textured: true, texture: 'solid' }));
+    const off = renderFourView(textured, { size: 32, textures: false });
+    expect(Buffer.compare(Buffer.from(off), Buffer.from(baseline))).toBe(0);
+    const on = renderFourView(textured, { size: 32 });
+    expect(Buffer.compare(Buffer.from(on), Buffer.from(off))).not.toBe(0);
+    const again = renderFourView(textured, { size: 32 });
+    expect(Buffer.compare(Buffer.from(on), Buffer.from(again))).toBe(0);
+  });
+
+  it('applies sampler wrap modes to UVs outside 0..1', () => {
+    const opts = { textured: true, texture: 'split', uvMultiply: [2, 1] };
+    const repeat = loadMesh(cubeGLB({ ...opts, wrapS: 10497 }));
+    const clamp = loadMesh(cubeGLB({ ...opts, wrapS: 33071 }));
+    const rpng = PNG.sync.read(renderFourView(repeat, { size: 64, shading: 'flat', views: ['front'] }));
+    const cpng = PNG.sync.read(renderFourView(clamp, { size: 64, shading: 'flat', views: ['front'] }));
+    // At x=39 the UV u is ~1.26: REPEAT wraps into the red half, CLAMP samples the blue edge.
+    expect(pixelAt(rpng, 39, 32)).toEqual([255, 0, 0, 255]);
+    expect(pixelAt(cpng, 39, 32)).toEqual([0, 0, 255, 255]);
+  });
+
+  it('decodes a JPEG base colour texture', () => {
+    const model = loadMesh(cubeGLB({ textured: true, texture: 'jpeg' }));
+    const png = PNG.sync.read(renderFourView(model, { size: 64, shading: 'flat', views: ['front'] }));
+    const px = pixelAt(png, 32, 32);
+    expect(px[3]).toBe(255);
+    const expected = [200, 100, 50];
+    for (let i = 0; i < 3; i++) expect(Math.abs(px[i] - expected[i])).toBeLessThanOrEqual(15);
+  });
+
+  it('warns once and falls back to flat colour on missing UVs or images', () => {
+    const noUv = loadMesh(cubeGLB({ textured: true, texture: 'solid', uvs: false, color: [0.8, 0.4, 0.2, 1] }));
+    const uvWarnings = [];
+    const uvPng = PNG.sync.read(renderFourView(noUv, { size: 32, shading: 'flat', onWarning: (m) => uvWarnings.push(m) }));
+    expect(uvWarnings).toEqual(['primitive 0 has no TEXCOORD_0; using base colour']);
+    expect(pixelAt(uvPng, 16, 16)).toEqual([204, 102, 51, 255]);
+
+    const missing = loadMesh(cubeGLB({ textured: true }));
+    const imgWarnings = [];
+    const imgPng = PNG.sync.read(renderFourView(missing, { size: 32, shading: 'flat', onWarning: (m) => imgWarnings.push(m) }));
+    expect(imgWarnings).toEqual(['texture 0 (tex.png): image not found; using base colour']);
+    expect(pixelAt(imgPng, 16, 16)).toEqual([255, 255, 255, 255]);
+
+    const offWarnings = [];
+    renderFourView(missing, { size: 32, textures: false, onWarning: (m) => offWarnings.push(m) });
+    expect(offWarnings).toEqual([]);
   });
 
   it('refuses to render a mesh without finite bounds or with a bad background', () => {
@@ -436,6 +553,38 @@ describe('mesh CLI', () => {
     expect(bad.stderr).toContain('unknown view');
   });
 
+  it('render accepts --texture/--no-texture and warns on missing textures', () => {
+    const dir = tmp();
+    const textured = path.join(dir, 'chest.glb');
+    const plain = path.join(dir, 'plain.glb');
+    fs.writeFileSync(textured, cubeGLB({ textured: true, texture: 'solid' }));
+    fs.writeFileSync(plain, cubeGLB({ color: [1, 1, 1, 1] }));
+    const on = path.join(dir, 'on.png');
+    const explicit = path.join(dir, 'explicit.png');
+    const off = path.join(dir, 'off.png');
+    const base = path.join(dir, 'base.png');
+    expect(runCli(['render', plain, base, '--size', '32']).status).toBe(0);
+    expect(runCli(['render', textured, on, '--size', '32']).status).toBe(0);
+    expect(runCli(['render', textured, explicit, '--size', '32', '--texture']).status).toBe(0);
+    const noTex = runCli(['render', textured, off, '--size', '32', '--no-texture']);
+    expect(noTex.status).toBe(0);
+    expect(noTex.stderr).toBe('');
+    expect(Buffer.compare(fs.readFileSync(on), fs.readFileSync(explicit))).toBe(0);
+    expect(Buffer.compare(fs.readFileSync(on), fs.readFileSync(off))).not.toBe(0);
+    expect(Buffer.compare(fs.readFileSync(off), fs.readFileSync(base))).toBe(0);
+
+    const missing = path.join(dir, 'missing.glb');
+    fs.writeFileSync(missing, cubeGLB({ textured: true }));
+    const missOut = path.join(dir, 'missing.png');
+    const miss = runCli(['render', missing, missOut, '--size', '32']);
+    expect(miss.status).toBe(0);
+    expect(miss.stderr).toContain('warning: texture 0 (tex.png): image not found; using base colour');
+    expect(fs.existsSync(missOut)).toBe(true);
+    const silent = runCli(['render', missing, path.join(dir, 'missing-off.png'), '--size', '32', '--no-texture']);
+    expect(silent.status).toBe(0);
+    expect(silent.stderr).toBe('');
+  });
+
   it('loads an external-buffer .gltf and prints help', () => {
     const dir = tmp();
     const { gltf, bin } = cubeExternalGLTF();
@@ -447,6 +596,7 @@ describe('mesh CLI', () => {
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('validate');
     expect(help.stdout).toContain('render');
+    expect(help.stdout).toContain('--no-texture');
     expect(runCli([]).status).toBe(0);
   });
 

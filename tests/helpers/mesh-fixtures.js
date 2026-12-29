@@ -13,6 +13,17 @@ const CUBE_FACES = [
 ];
 const FACE_UVS = [[0, 0], [1, 0], [1, 1], [0, 1]];
 
+// Real 8×8 PNG/JPEG textures: solid [51,102,153,255], split red/blue halves, and a solid JPEG.
+export const TEXTURE_PNG_SOLID = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAJUlEQVR4AYXBAQEAIAyAMKSSnexkWt9AtrXPfXxIkCBBggQJEgZFKAJBZ0qfWgAAAABJRU5ErkJggg==', 'base64');
+export const TEXTURE_PNG_SPLIT = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAI0lEQVR4AYXBoQEAAAiAMOT/n7Xa2GZheYblkyBBggQJEiQcB2wDDm+42IcAAAAASUVORK5CYII=', 'base64');
+export const TEXTURE_JPEG_SOLID = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAf/AABEIAAgACAMBEQACEQEDEQH/xAGiAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgsQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+gEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoLEQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2gAMAwEAAhEDEQA/AOfr/K8/2wP/2Q==', 'base64');
+export const TEXTURE_BYTES = { solid: TEXTURE_PNG_SOLID, split: TEXTURE_PNG_SPLIT, jpeg: TEXTURE_JPEG_SOLID };
+const TEXTURE_KINDS = {
+  solid: { bytes: TEXTURE_PNG_SOLID, mime: 'image/png', uri: 'tex.png' },
+  split: { bytes: TEXTURE_PNG_SPLIT, mime: 'image/png', uri: 'tex.png' },
+  jpeg: { bytes: TEXTURE_JPEG_SOLID, mime: 'image/jpeg', uri: 'tex.jpg' },
+};
+
 function pushFaces(positions, normals, uvs, indices, faces, mapCorner) {
   for (const face of faces) {
     const base = positions.length / 3;
@@ -58,6 +69,9 @@ export function cubeGeometry(opts = {}) {
     indices.push(base, base + 1, base + 2);
   }
   if (opts.repeatedIndex) indices.push(0, 0, 1);
+  if (opts.uvMultiply && opts.uvs !== false) {
+    for (let i = 0; i < uvs.length; i += 2) { uvs[i] *= opts.uvMultiply[0]; uvs[i + 1] *= opts.uvMultiply[1]; }
+  }
   if (opts.nonManifold) {
     // Add a third face on the bottom-front edge, which two cube faces already share.
     const newIndex = positions.length / 3;
@@ -110,6 +124,27 @@ function packGeometry(geom, opts = {}) {
   const IndexArray = maxIndex > 65535 ? Uint32Array : Uint16Array;
   const indexAccessor = addAccessor(new IndexArray(geom.indices), 'SCALAR', IndexArray === Uint32Array ? 5125 : 5123, { target: 34963 });
 
+  let image = null;
+  if (opts.textured) {
+    const kind = opts.texture ? TEXTURE_KINDS[opts.texture] : null;
+    const storage = kind ? (opts.textureStorage || 'bufferView') : 'uri';
+    if (kind && storage === 'bufferView') {
+      const bytes = kind.bytes;
+      const padded = align4(bytes.length);
+      const viewIndex = bufferViews.length;
+      bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length });
+      parts.push(bytes, new Uint8Array(padded - bytes.length));
+      offset += padded;
+      image = { bufferView: viewIndex };
+    } else if (kind && storage === 'dataUri') {
+      image = { uri: `data:${kind.mime};base64,${kind.bytes.toString('base64')}` };
+    } else if (kind) {
+      image = { uri: opts.imageUri || kind.uri, mimeType: kind.mime };
+    } else {
+      image = { uri: opts.imageUri || 'tex.png', mimeType: opts.imageMime || 'image/png' };
+    }
+  }
+
   const bin = new Uint8Array(offset);
   let at = 0;
   for (const part of parts) { bin.set(part, at); at += part.length; }
@@ -131,12 +166,22 @@ function packGeometry(geom, opts = {}) {
   if (opts.textured || opts.color) {
     const factor = opts.color || [1, 1, 1, 1];
     const pbr = { baseColorFactor: factor };
-    if (opts.textured) pbr.baseColorTexture = { index: 0 };
-    json.materials = [{ name: opts.textured ? 'textured' : 'colour', pbrMetallicRoughness: pbr }];
+    const material = { name: opts.textured ? 'textured' : 'colour', pbrMetallicRoughness: pbr };
+    if (opts.textured) pbr.baseColorTexture = { index: 0, ...(opts.texCoord != null ? { texCoord: opts.texCoord } : {}) };
+    if (opts.textured && opts.alphaMode) material.alphaMode = opts.alphaMode;
+    if (opts.textured && opts.alphaCutoff != null) material.alphaCutoff = opts.alphaCutoff;
+    json.materials = [material];
     json.meshes[0].primitives[0].material = 0;
     if (opts.textured) {
       json.textures = [{ source: 0 }];
-      json.images = [{ uri: 'tex.png', mimeType: 'image/png' }];
+      json.images = [image];
+      if (opts.wrapS != null || opts.wrapT != null) {
+        const sampler = {};
+        if (opts.wrapS != null) sampler.wrapS = opts.wrapS;
+        if (opts.wrapT != null) sampler.wrapT = opts.wrapT;
+        json.samplers = [sampler];
+        json.textures[0].sampler = 0;
+      }
     }
   }
   if (opts.extensionsRequired) json.extensionsRequired = opts.extensionsRequired;

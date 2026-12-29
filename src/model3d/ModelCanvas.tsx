@@ -1,8 +1,10 @@
 // The 3D viewport: interactive orbit camera over the shared normalised model, with the fixed
 // front/right/back/left views matching `bin/mesh.mjs render`, picking, grid/axes and selection.
 import React, { useEffect, useRef, useState } from 'react';
-import { useM, mget, mset } from './mstore';
+import { useM, mget, mset, mtoast } from './mstore';
 import { MM } from './lib';
+import { createTextureCache } from './load';
+import type { TextureCache } from './load';
 import { I } from '../components/Icons';
 
 export default function ModelCanvas() {
@@ -13,14 +15,24 @@ export default function ModelCanvas() {
   const error = useM((s) => s.error);
   const view = useM((s) => s.view);
   const wireframe = useM((s) => s.wireframe);
+  const textures = useM((s) => s.textures);
+  const reloadTick = useM((s) => s.reloadTick);
   const grid = useM((s) => s.grid);
   const axes = useM((s) => s.axes);
   const fit = useM((s) => s.fit);
   const sel = useM((s) => s.sel);
   const host = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
+  const cacheRef = useRef<{ key: string; cache: TextureCache } | null>(null);
+  const warnedRef = useRef('');
   const [ready, setReady] = useState(0);
   const [glError, setGlError] = useState('');
+
+  // Texture cache lives for one opened file (and its reloads); dispose it on close.
+  useEffect(() => () => {
+    cacheRef.current?.cache.dispose();
+    cacheRef.current = null;
+  }, []);
 
   // A fresh viewer per opened file keeps camera framing and the view preset predictable.
   useEffect(() => {
@@ -55,15 +67,27 @@ export default function ModelCanvas() {
     };
   }, [path, !!doc]);
 
-  // Rebuild the three.js geometry whenever the document or pose changes.
+  // Rebuild the three.js geometry whenever the document, pose or texture mode changes.
   useEffect(() => {
     const viewer = viewerRef.current;
     const active = posed || model;
     if (!viewer || !active || !doc) return;
     let cancelled = false;
+    const key = `${path ?? ''}:${reloadTick}`;
+    if (!cacheRef.current || cacheRef.current.key !== key) {
+      cacheRef.current?.cache.dispose();
+      cacheRef.current = { key, cache: createTextureCache() };
+      warnedRef.current = '';
+    }
+    const cache = cacheRef.current.cache;
+    const onWarning = (message: string) => {
+      if (warnedRef.current === key) return;
+      warnedRef.current = key;
+      mtoast(message);
+    };
     import('./load').then(async ({ buildTHREEScene }) => {
       const first = !viewer.content;
-      const { object, bounds } = await buildTHREEScene(active, { wireframe: mget().wireframe });
+      const { object, bounds } = await buildTHREEScene(active, { wireframe: mget().wireframe, textures, textureCache: cache, onWarning });
       if (cancelled || viewerRef.current !== viewer) {
         object.traverse((c: any) => { c.geometry?.dispose?.(); c.material?.dispose?.(); });
         return;
@@ -71,7 +95,7 @@ export default function ModelCanvas() {
       viewer.setContent(object, { bounds, frame: first });
     }).catch((e) => setGlError(String((e as Error)?.message || e)));
     return () => { cancelled = true; };
-  }, [model, posed, doc, ready]);
+  }, [model, posed, doc, ready, textures, path, reloadTick]);
 
   useEffect(() => { if (viewerRef.current?.content) viewerRef.current.setView(view); }, [view, ready]);
   useEffect(() => { viewerRef.current?.setWireframe(wireframe); }, [wireframe, ready]);

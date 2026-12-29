@@ -21,8 +21,11 @@ The shared mesh library supports the common glTF 2.0 subset that game assets use
   accessors are rejected with a clear error.
 - Node hierarchies with TRS (`translation`, `rotation`, `scale`) or `matrix`, applied to world
   space before bounds, validation and rendering.
-- Materials with `baseColorFactor` and standard PBR texture references. Textures are counted and
-  reported; the preview renderer shades with the base colour only.
+- Materials with `baseColorFactor` and standard PBR texture references. The renderer samples the
+  `baseColorTexture` PNG or JPEG through `TEXCOORD_0` UVs and multiplies it by `baseColorFactor`;
+  other PBR maps stay counted and reported but unshaded. When a texture is missing, unreadable or
+  the primitive has no UVs, it shades with the flat base colour and prints one warning. Pass
+  `--no-texture` for flat shading; `--texture` is the default.
 - `extensionsRequired` is reported as an error (the tool cannot load compressed or exotic data);
   `extensionsUsed` is a warning.
 
@@ -35,7 +38,7 @@ Run from the project folder; add `--json` for structured output.
 ```sh
 {{MESH}} info <model.glb> [--json]
 {{MESH}} validate <model.glb> [--watertight] [--json]
-{{MESH}} render <model.glb> .studio/tmp/<name>.png [--size 512] [--views four] [--wireframe]
+{{MESH}} render <model.glb> .studio/tmp/<name>.png [--size 512] [--views four] [--wireframe] [--texture|--no-texture]
 {{MESH}} transform <model.glb> [out.glb|out.gltf] [--scale S|x,y,z] [--rotate x,y,z] \
           [--translate x,y,z] [--pivot origin|feet|center]
 ```
@@ -63,7 +66,10 @@ Run from the project folder; add `--json` for structured output.
    bottom-left **back** (-Z looking +Z), bottom-right **left** (-X looking +X). glTF is +Y up.
    `--turntable N` writes an N-frame contact sheet around the vertical axis. `--wireframe`
    overlays triangle edges. `--background #rrggbb` fills a solid background; the default is
-   transparent.
+   transparent. Base colour textures (PNG or JPEG, sampled through `TEXCOORD_0`) render by
+   default; `--no-texture` shades with flat material colours, matching the untextured output.
+   A missing image, missing UVs or a decode failure falls back to the flat base colour with one
+   `warning:` on stderr; renders still succeed.
 
 Always **look at the PNG with your Read tool** before finishing: check the silhouette from every
 side, that the model stands on its pivot at the bottom, that the front faces the expected way

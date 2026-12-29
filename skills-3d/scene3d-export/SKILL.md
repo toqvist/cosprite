@@ -16,7 +16,7 @@ them. Run every command from the project folder:
 {{SCENE3D}} info      <scene3d.json> [--json]
 {{SCENE3D}} collision <scene3d.json> [--fail-on-overlap] [--json]
 {{SCENE3D}} lod       <scene3d.json> [--distance D] [--json]
-{{SCENE3D}} render    <scene3d.json> .studio/tmp/<name>.png [--view front] [--size 512]
+{{SCENE3D}} render    <scene3d.json> .studio/tmp/<name>.png [--view front] [--size 512] [--texture|--no-texture]
 {{SCENE3D}} export    <scene3d.json> <out.glb|out-dir> [--engine godot|unity|unreal|gamemaker|phaser|none] [--dry]
 ```
 

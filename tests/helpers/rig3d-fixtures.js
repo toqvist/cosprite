@@ -8,6 +8,8 @@
 // Rotating "base" by +90° about X maps the top edge to z=2, y=0 (vertex 2 -> (-0.25, 0, 2))
 // and the face normal [0,0,1] to [0,-1,0].
 
+import { TEXTURE_PNG_SOLID } from './mesh-fixtures.js';
+
 const RIG3D_FORMAT = 'cosprite/rig3d@1';
 const ANIM3D_FORMAT = 'cosprite/anim3d@1';
 
@@ -16,6 +18,7 @@ const BAR_POSITIONS = [
   -0.25, 2, 0, 0.25, 2, 0,
 ];
 const BAR_NORMALS = [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+const BAR_UVS = [0, 0, 1, 0, 0, 1, 1, 1];
 const BAR_INDICES = [0, 1, 2, 1, 3, 2];
 // JOINTS_0 and WEIGHTS_0, 4 per vertex. Bottom -> base (0), top -> tip (1).
 const BAR_JOINTS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
@@ -38,13 +41,14 @@ function buildSkinned(opts = {}) {
     parts.push(bytes, new Uint8Array(padded - bytes.length));
     bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length, ...(target ? { target } : {}) });
     offset += padded;
-    const comps = { SCALAR: 1, VEC3: 3, VEC4: 4, MAT4: 16 }[type];
+    const comps = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[type];
     accessors.push({ bufferView: bufferViews.length - 1, componentType, count: countOverride ?? typed.length / comps, type });
     return accessors.length - 1;
   };
   const pos = Float32Array.from(BAR_POSITIONS);
   const position = addView(pos, 'VEC3', 5126, 34962);
   const normal = addView(Float32Array.from(BAR_NORMALS), 'VEC3', 5126, 34962);
+  const uv = opts.textured ? addView(Float32Array.from(BAR_UVS), 'VEC2', 5126, 34962) : null;
   const joints = addView(Uint16Array.from(BAR_JOINTS), 'VEC4', 5123, 34962);
   const weightsAcc = addView(Float32Array.from(weights), 'VEC4', 5126, 34962);
   const indices = addView(Uint16Array.from(BAR_INDICES), 'SCALAR', 5123, 34963);
@@ -54,6 +58,16 @@ function buildSkinned(opts = {}) {
     1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1,
   ]);
   const inverseBind = addView(ibm, 'MAT4', 5126);
+
+  let imageView = null;
+  if (opts.textured) {
+    const bytes = TEXTURE_PNG_SOLID;
+    const padded = align4(bytes.length);
+    imageView = bufferViews.length;
+    bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length });
+    parts.push(bytes, new Uint8Array(padded - bytes.length));
+    offset += padded;
+  }
 
   const bin = new Uint8Array(offset);
   let at = 0;
@@ -71,12 +85,22 @@ function buildSkinned(opts = {}) {
     meshes: [{
       name: 'Bar',
       primitives: [{
-        attributes: { POSITION: position, NORMAL: normal, JOINTS_0: joints, WEIGHTS_0: weightsAcc },
+        attributes: {
+          POSITION: position, NORMAL: normal, JOINTS_0: joints, WEIGHTS_0: weightsAcc,
+          ...(uv != null ? { TEXCOORD_0: uv } : {}),
+        },
         indices,
         material: 0,
       }],
     }],
-    materials: [{ name: 'bar', pbrMetallicRoughness: { baseColorFactor: [0.9, 0.5, 0.2, 1] } }],
+    materials: [{
+      name: 'bar',
+      pbrMetallicRoughness: {
+        baseColorFactor: [0.9, 0.5, 0.2, 1],
+        ...(opts.textured ? { baseColorTexture: { index: 0 } } : {}),
+      },
+    }],
+    ...(opts.textured ? { textures: [{ source: 0 }], images: [{ bufferView: imageView }] } : {}),
     skins: [{ name: 'bar-skin', joints: [1, 2], inverseBindMatrices: inverseBind }],
     buffers: [{ byteLength: bin.length }],
     bufferViews,

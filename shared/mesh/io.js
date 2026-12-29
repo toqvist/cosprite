@@ -22,7 +22,7 @@ export function resolveRelative(baseDir, rel) {
   return abs;
 }
 
-/** Load a `.glb` or `.gltf` file, resolving external buffers relative to its folder. */
+/** Load a `.glb` or `.gltf` file, resolving external buffers and images relative to its folder. */
 export function loadMeshFromFile(file) {
   const kind = meshKind(file);
   if (!kind) throw new MeshError('unsupported-format', `only .glb and .gltf files are supported (got ${path.basename(String(file))})`);
@@ -33,6 +33,13 @@ export function loadMeshFromFile(file) {
     readUri: (uri) => {
       const abs = resolveRelative(dir, uri);
       if (!fs.existsSync(abs)) throw new MeshError('missing-buffer', `buffer file not found: ${uri}`);
+      return fs.readFileSync(abs);
+    },
+    readImage: (uri) => {
+      let rel = uri;
+      try { rel = decodeURIComponent(uri); } catch {}
+      const abs = resolveRelative(dir, rel);
+      if (!fs.existsSync(abs)) throw new MeshError('missing-image', `image file not found: ${uri}`);
       return fs.readFileSync(abs);
     },
   });

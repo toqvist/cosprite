@@ -9,6 +9,7 @@ export default function ModelCanvas() {
   const path = useM((s) => s.path);
   const doc = useM((s) => s.doc);
   const model = useM((s) => s.model);
+  const posed = useM((s) => s.posed);
   const error = useM((s) => s.error);
   const view = useM((s) => s.view);
   const wireframe = useM((s) => s.wireframe);
@@ -54,14 +55,15 @@ export default function ModelCanvas() {
     };
   }, [path, !!doc]);
 
-  // Rebuild the three.js geometry whenever the document changes (a transform edit moves vertices).
+  // Rebuild the three.js geometry whenever the document or pose changes.
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !model || !doc) return;
+    const active = posed || model;
+    if (!viewer || !active || !doc) return;
     let cancelled = false;
     import('./load').then(async ({ buildTHREEScene }) => {
       const first = !viewer.content;
-      const { object, bounds } = await buildTHREEScene(model, { wireframe: mget().wireframe });
+      const { object, bounds } = await buildTHREEScene(active, { wireframe: mget().wireframe });
       if (cancelled || viewerRef.current !== viewer) {
         object.traverse((c: any) => { c.geometry?.dispose?.(); c.material?.dispose?.(); });
         return;
@@ -69,7 +71,7 @@ export default function ModelCanvas() {
       viewer.setContent(object, { bounds, frame: first });
     }).catch((e) => setGlError(String((e as Error)?.message || e)));
     return () => { cancelled = true; };
-  }, [model, doc, ready]);
+  }, [model, posed, doc, ready]);
 
   useEffect(() => { if (viewerRef.current?.content) viewerRef.current.setView(view); }, [view, ready]);
   useEffect(() => { viewerRef.current?.setWireframe(wireframe); }, [wireframe, ready]);
@@ -79,11 +81,12 @@ export default function ModelCanvas() {
 
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !model) return;
+    const active = posed || model;
+    if (!viewer || !active) return;
     if (!sel.length) { viewer.setSelectionBox(null); return; }
-    const b = MM.boundsForNodes(model, sel);
+    const b = MM.boundsForNodes(active, sel);
     viewer.setSelectionBox(b && Number.isFinite(b.min?.[0]) ? { min: b.min, max: b.max } : null);
-  }, [sel, model, ready]);
+  }, [sel, model, posed, ready]);
 
   if (error) {
     return (

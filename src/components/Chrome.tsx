@@ -28,6 +28,7 @@ export function TopBar() {
   const spritePath = useStore((s) => s.spritePath), scenePath = useStore((s) => s.scenePath), imagePath = useStore((s) => s.imagePath);
   const vpath = useV((s) => s.path), vsave = useV((s) => s.saveState), vpast = useV((s) => s.past.length), vfuture = useV((s) => s.future.length), vdoc = useV((s) => s.doc);
   const mpath = useM((s) => s.path), msave = useM((s) => s.saveState), mpast = useM((s) => s.past.length), mfuture = useM((s) => s.future.length), mmodel = useM((s) => s.model);
+  const mrig = useM((s) => s.rig), manim = useM((s) => s.anim);
   const saveState0 = useStore((s) => (s.view === 'sprite' ? s.saveState : s.sceneSaveState));
   const saveState = view === 'vector' ? vsave : view === 'model' ? msave : view === 'image' ? 'saved' : saveState0;
   const agentOpen = useStore((s) => s.agentOpen), rightOpen = useStore((s) => s.rightOpen);
@@ -72,7 +73,7 @@ export function TopBar() {
 
   const doc = useStore((s) => s.doc), scene = useStore((s) => s.scene);
   const sub = view === 'vector' && vdoc ? `Vector · ${vdoc.width}×${vdoc.height}${vdoc.rig ? ` · rig ${vdoc.rig.bones.length} bones · ${(vdoc.clips || []).length} clips` : ''}`
-    : view === 'model' && mmodel ? `3D · ${mmodel.stats.triangles.toLocaleString()} triangles · ${mmodel.stats.nodes} node${mmodel.stats.nodes === 1 ? '' : 's'}`
+    : view === 'model' && mmodel ? `3D · ${mmodel.stats.triangles.toLocaleString()} triangles · ${mmodel.stats.nodes} node${mmodel.stats.nodes === 1 ? '' : 's'}${mrig ? ` · rig ${(mrig.skeleton?.joints || []).length} joints` : ''}${manim ? ` · ${(manim.clips || []).length} clip${(manim.clips || []).length === 1 ? '' : 's'}` : ''}`
     : view === 'sprite' && doc ? `Sprite · ${doc.width}×${doc.height} · ${doc.frames.length} frame${doc.frames.length > 1 ? 's' : ''}`
     : view === 'image' ? (imagePath ? 'Image' + (imagePath.startsWith('generated/') ? ' · AI generation' : '') : 'Pictures') : view === 'scene' && scene ? `Scene · ${scene.viewport.width}×${scene.viewport.height} · ${scene.objects.length} objects` : 'No file open';
   const bottomOpen = useStore((s) => s.bottomOpen);

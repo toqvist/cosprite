@@ -1,13 +1,20 @@
-// State for the 3D model tab (glTF .glb/.gltf). Kept apart from the other document stores so
-// their undo stacks and save timers never mix; the app's view decides which one is visible.
+// State for the 3D model tab (glTF .glb/.gltf) plus its optional rig3d.json skeleton and
+// anim3d.json clips. Kept apart from the other document stores so their undo stacks and save
+// timers never mix; the app's view decides which one is visible.
 import { create } from 'zustand';
 import { api, bytesToBase64 } from '../lib/api';
-import { MM } from './lib';
+import { MM, R3, R3C, R3E, R3M } from './lib';
 import type { MeshModel } from './lib';
 import { loadModelFile, modelFormat } from './load';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
 export type ModelDoc = Record<string, any>;
+
+export interface ModelSnapshot {
+  doc: ModelDoc;
+  rig: any | null;
+  anim: any | null;
+}
 
 export interface ModelState {
   path: string | null;
@@ -16,24 +23,43 @@ export interface ModelState {
   model: MeshModel | null;
   bin: Uint8Array | null;
   buffers: Uint8Array[] | null;
-  past: ModelDoc[]; future: ModelDoc[];
+  past: ModelSnapshot[]; future: ModelSnapshot[];
   savedText: string;
   saveState: 'saved' | 'saving' | 'dirty' | 'error';
   error: string | null;
   sel: number[];
+  selJoint: string | null;
   view: ModelView;
   wireframe: boolean;
   grid: boolean;
   axes: boolean;
   fit: number;
   tick: number;
+  // Rig and clips: sidecars next to the model, or null when absent.
+  rigPath: string | null;
+  rig: any | null;
+  rigSaved: string;
+  rigError: string | null;
+  animPath: string | null;
+  anim: any | null;
+  animSaved: string;
+  animError: string | null;
+  posed: MeshModel | null;
+  clipId: string | null;
+  frame: number;
+  playing: boolean;
 }
 
-export const useM = create<ModelState>(() => ({
+const initial = () => ({
   path: null, format: null, doc: null, model: null, bin: null, buffers: null,
-  past: [], future: [], savedText: '', saveState: 'saved', error: null,
-  sel: [], view: 'persp', wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
-}));
+  past: [], future: [], savedText: '', saveState: 'saved' as const, error: null,
+  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
+  rigPath: null, rig: null, rigSaved: '', rigError: null,
+  animPath: null, anim: null, animSaved: '', animError: null,
+  posed: null, clipId: null, frame: 0, playing: false,
+});
+
+export const useM = create<ModelState>(() => initial());
 
 export const mget = () => useM.getState();
 export const mset = (p: Partial<ModelState> | ((s: ModelState) => Partial<ModelState>)) => useM.setState(p as any);
@@ -45,6 +71,67 @@ export const mtoast = (t: string) => toastFn(t);
 const loadDoc = (doc: ModelDoc, buffers: Uint8Array[] | null): MeshModel => MM.loadMesh(doc, { buffers: buffers || undefined }) as MeshModel;
 const pruneSel = (sel: number[], doc: ModelDoc) => sel.filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.nodes || []).length);
 
+export function sidecarPaths(path: string) {
+  const base = path.replace(/\.(glb|gltf)$/i, '');
+  return { rig: base + '.rig3d.json', anim: base + '.anim3d.json' };
+}
+
+async function readOptional(path: string | null): Promise<string | null> {
+  if (!path) return null;
+  try { return await api.read(path); } catch { return null; }
+}
+
+function findActiveClip(s: Pick<ModelState, 'anim' | 'clipId'>) {
+  if (!s.anim || !s.clipId) return null;
+  return R3C.findClip(s.anim, s.clipId);
+}
+
+/** Posed vertices for the active clip frame (or the bind pose), or null when no rig exists. */
+export function computePosed(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>): MeshModel | null {
+  if (!s.model || !s.rig) return null;
+  if (!(s.rig.skeleton?.joints || []).length) return null;
+  try {
+    const ctx = R3E.prepareRig3d(s.model, s.rig);
+    const clip = findActiveClip(s);
+    const channels = clip ? R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 }) : {};
+    return R3E.evaluatePose(ctx, channels).model as MeshModel;
+  } catch {
+    return null;
+  }
+}
+
+/** Raw sampled channel values at the active clip frame (editor inspector uses these). */
+export function sampledChannels(s: Pick<ModelState, 'anim' | 'clipId' | 'frame'>): Record<string, number> {
+  const clip = findActiveClip(s);
+  if (!clip) return {};
+  return R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 });
+}
+
+function maxFrameOf(clip: any) {
+  if (!clip) return 0;
+  const len = Math.max(1, Math.round(clip.length || 0));
+  return clip.loop ? len - 1 : len;
+}
+
+function refreshPosed(extra: Partial<ModelState> = {}) {
+  const s = { ...mget(), ...extra } as ModelState;
+  return { ...extra, posed: computePosed(s) };
+}
+
+function snapshotOf(s: ModelState): ModelSnapshot {
+  return {
+    doc: s.doc!,
+    rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
+    anim: s.anim ? JSON.parse(JSON.stringify(s.anim)) : null,
+  };
+}
+
+function clampFrame(s: Pick<ModelState, 'anim' | 'clipId'>, frame: number) {
+  const clip = findActiveClip(s);
+  if (!clip) return 0;
+  return Math.max(0, Math.min(maxFrameOf(clip), Math.round(Number.isFinite(frame) ? frame : 0)));
+}
+
 // ---------------------------------------------------------------------------------------
 // open / save / history
 
@@ -54,18 +141,38 @@ export async function openModel(path: string) {
   try {
     const loaded = await loadModelFile(path);
     if (mget().path !== path) return false; // another file was opened while this one loaded
-    mset({
+    const paths = sidecarPaths(path);
+    const [rigText, animText] = await Promise.all([readOptional(paths.rig), readOptional(paths.anim)]);
+    if (mget().path !== path) return false;
+    let rig: any = null, rigError: string | null = null, rigSaved = '';
+    if (rigText != null) {
+      try { rig = R3.parseRig3d(rigText); rigSaved = R3.stringifyRig3d(rig); }
+      catch (e) { rigError = String((e as Error)?.message || e); }
+    }
+    let anim: any = null, animError: string | null = null, animSaved = '';
+    if (animText != null) {
+      try { anim = R3C.parseAnim3d(animText); animSaved = R3C.stringifyAnim3d(anim); }
+      catch (e) { animError = String((e as Error)?.message || e); }
+    }
+    const clipId = anim?.clips?.[0]?.id ?? null;
+    const next = {
       path, format: loaded.format, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers,
-      savedText: loaded.savedText, saveState: 'saved', past: [], future: [], sel: [], error: null, view: 'persp',
-      tick: mget().tick + 1,
-    });
+      savedText: loaded.savedText, saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
+      error: null, view: 'persp' as ModelView, tick: mget().tick + 1,
+      rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
+      animPath: anim ? paths.anim : null, anim, animSaved, animError,
+      clipId, frame: 0, playing: false,
+    };
+    mset({ ...next, posed: computePosed({ ...mget(), ...next } as ModelState) });
     try { localStorage.setItem('lastModel', path); } catch {}
     return true;
   } catch (e) {
     if (mget().path !== path) return false;
     mset({
       path, format: modelFormat(path), doc: null, model: null, bin: null, buffers: null,
-      savedText: '', saveState: 'saved', past: [], future: [], sel: [], error: String((e as Error)?.message || e),
+      savedText: '', saveState: 'saved', past: [], future: [], sel: [], selJoint: null, error: String((e as Error)?.message || e),
+      rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
+      posed: null, clipId: null, frame: 0, playing: false,
       tick: mget().tick + 1,
     });
     return false;
@@ -99,39 +206,63 @@ export async function saveModel() {
     mtoast('Save failed: ' + (e as Error).message);
     return;
   }
-  if (text === s.savedText) { mset({ saveState: 'saved' }); return; }
-  const previous = s.savedText;
-  mset({ saveState: 'saving', savedText: text });
+  let rigText: string | null = null, animText: string | null = null;
   try {
-    if (s.format === 'glb') await api.writeBinary(s.path, payload.base64!);
-    else await api.write(s.path, payload.content!);
+    rigText = s.rig ? (R3.stringifyRig3d(s.rig) as string) : null;
+    animText = s.anim ? (R3C.stringifyAnim3d(s.anim) as string) : null;
+  } catch (e) {
+    mset({ saveState: 'error' });
+    mtoast('Save failed: ' + (e as Error).message);
+    return;
+  }
+  const needDoc = text !== s.savedText;
+  const needRig = rigText != null && rigText !== s.rigSaved;
+  const needAnim = animText != null && animText !== s.animSaved;
+  if (!needDoc && !needRig && !needAnim) { mset({ saveState: 'saved' }); return; }
+  const paths = sidecarPaths(s.path);
+  mset({ saveState: 'saving' });
+  try {
+    if (needDoc) {
+      if (s.format === 'glb') await api.writeBinary(s.path, payload.base64!);
+      else await api.write(s.path, payload.content!);
+      mset({ savedText: text });
+    }
+    if (needRig) {
+      const p = s.rigPath || paths.rig;
+      await api.write(p, rigText!);
+      mset({ rigPath: p, rigSaved: rigText! });
+    }
+    if (needAnim) {
+      const p = s.animPath || paths.anim;
+      await api.write(p, animText!);
+      mset({ animPath: p, animSaved: animText! });
+    }
     mset((st) => ({ saveState: st.saveState === 'saving' ? 'saved' : st.saveState }));
   } catch (e) {
-    mset({ saveState: 'error', savedText: previous });
+    mset({ saveState: 'error' });
     mtoast('Save failed: ' + (e as Error).message);
   }
 }
 
 export async function flushModelSave() { if (saveTimer) await saveModel(); }
 
-/** Replace the document with an edited one, keeping the previous document for undo. */
+/** Replace the document with an edited one, keeping the previous snapshot for undo. */
 export function modelCommit(doc: ModelDoc, record = true) {
   const s = mget();
   if (!s.doc) return;
   let model: MeshModel;
   try { model = loadDoc(doc, s.buffers); }
   catch (e) { mtoast('Edit failed: ' + (e as Error).message); return; }
-  mset({
+  const next = {
     doc, model,
-    past: record ? [...s.past, s.doc].slice(-100) : s.past,
+    past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
     future: record ? [] : s.future,
     sel: pruneSel(s.sel, doc),
-    tick: s.tick + 1,
-  });
+  };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
   scheduleSave();
 }
 
-/** Edit one node's local transform (translation, rotation quaternion, scale). */
 export function modelEditNode(index: number, patch: { translation?: number[]; rotation?: number[]; scale?: number[] }) {
   const s = mget();
   if (!s.doc) return;
@@ -139,51 +270,243 @@ export function modelEditNode(index: number, patch: { translation?: number[]; ro
   catch (e) { mtoast((e as Error).message); }
 }
 
+/** Replace the rig3d sidecar state with an edited copy, keeping history for undo. */
+export function rigCommit(rig: any, record = true) {
+  const s = mget();
+  if (!s.doc || !rig) return;
+  const next = {
+    rig, rigError: null,
+    past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
+    future: record ? [] : s.future,
+  };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+  scheduleSave();
+}
+
+/** Replace the anim3d sidecar state with an edited copy, keeping history for undo. */
+export function animCommit(anim: any, record = true) {
+  const s = mget();
+  if (!s.doc || !anim) return;
+  const clipIds = (anim.clips || []).map((c: any) => c.id);
+  const clipId = s.clipId && clipIds.includes(s.clipId) ? s.clipId : (clipIds[0] ?? null);
+  const next = {
+    anim, animError: null, clipId,
+    past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
+    future: record ? [] : s.future,
+  };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+  scheduleSave();
+}
+
+function restoreSnapshot(snap: ModelSnapshot, past: ModelSnapshot[], future: ModelSnapshot[]) {
+  const s = mget();
+  if (!snap || !snap.doc) return;
+  let model: MeshModel;
+  try { model = loadDoc(snap.doc, s.buffers); } catch { return; }
+  const clipId = snap.anim && snap.anim.clips ? (snap.anim.clips.some((c: any) => c.id === s.clipId) ? s.clipId : snap.anim.clips[0]?.id ?? null) : null;
+  const base = {
+    doc: snap.doc, model, rig: snap.rig, anim: snap.anim,
+    rigError: null, animError: null,
+    rigPath: snap.rig ? (s.rigPath || (s.path ? sidecarPaths(s.path).rig : null)) : s.rigPath,
+    animPath: snap.anim ? (s.animPath || (s.path ? sidecarPaths(s.path).anim : null)) : s.animPath,
+    past, future, sel: pruneSel(s.sel, snap.doc),
+    selJoint: snap.rig && (snap.rig.skeleton?.joints || []).some((j: any) => j.id === s.selJoint) ? s.selJoint : null,
+    clipId,
+  };
+  const frame = clampFrame(base as any, s.frame);
+  mset({ ...base, frame, playing: false, ...refreshPosed({ ...base, frame } as any), tick: s.tick + 1 });
+  scheduleSave();
+}
+
 export function modelUndo() {
   const s = mget();
   if (!s.past.length || !s.doc) return;
-  const doc = s.past[s.past.length - 1];
-  let model: MeshModel;
-  try { model = loadDoc(doc, s.buffers); } catch { return; }
-  mset({
-    doc, model, past: s.past.slice(0, -1), future: [s.doc, ...s.future].slice(0, 100),
-    sel: pruneSel(s.sel, doc), tick: s.tick + 1,
-  });
-  scheduleSave();
+  const snap = s.past[s.past.length - 1];
+  restoreSnapshot(snap, s.past.slice(0, -1), [snapshotOf(s), ...s.future].slice(0, 100));
 }
 
 export function modelRedo() {
   const s = mget();
   if (!s.future.length || !s.doc) return;
-  const doc = s.future[0];
-  let model: MeshModel;
-  try { model = loadDoc(doc, s.buffers); } catch { return; }
-  mset({
-    doc, model, future: s.future.slice(1), past: [...s.past, s.doc].slice(-100),
-    sel: pruneSel(s.sel, doc), tick: s.tick + 1,
-  });
-  scheduleSave();
+  const snap = s.future[0];
+  restoreSnapshot(snap, [...s.past, snapshotOf(s)].slice(-100), s.future.slice(1));
 }
 
-/** An external edit to the open model (a CLI transform, another app): take it, but undoably. */
+/** An external edit to the model or a sidecar (CLI, another app): take it, but undoably. */
 export async function onModelFs(path: string) {
   const s = mget();
-  if (path !== s.path) return false;
-  let loaded;
-  try { loaded = await loadModelFile(path); } catch { return false; }
-  const cur = mget();
-  if (cur.path !== path || loaded.savedText === cur.savedText) return false;
-  mset({
-    doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers,
-    savedText: loaded.savedText, saveState: 'saved', error: null,
-    past: cur.doc ? [...cur.past, cur.doc].slice(-100) : cur.past, future: [],
-    sel: pruneSel(cur.sel, loaded.doc), tick: cur.tick + 1,
-  });
-  return true;
+  if (!s.path) return false;
+  const paths = sidecarPaths(s.path);
+  if (path === s.path) {
+    let loaded;
+    try { loaded = await loadModelFile(path); } catch { return false; }
+    const cur = mget();
+    if (cur.path !== path || loaded.savedText === cur.savedText) return false;
+    const next = {
+      doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers,
+      savedText: loaded.savedText, saveState: 'saved' as const, error: null,
+      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
+      sel: pruneSel(cur.sel, loaded.doc),
+    };
+    mset({ ...next, ...refreshPosed(next), tick: cur.tick + 1 });
+    return true;
+  }
+  if (path === (s.rigPath || paths.rig)) {
+    const text = await readOptional(path);
+    if (text == null) return false;
+    let rig: any;
+    try { rig = R3.parseRig3d(text); } catch (e) { mset({ rigError: String((e as Error)?.message || e) }); return false; }
+    const canonical = R3.stringifyRig3d(rig);
+    const cur = mget();
+    if (cur.path !== s.path || canonical === cur.rigSaved) return false;
+    const next = {
+      rig, rigSaved: canonical, rigPath: path, rigError: null, saveState: 'saved' as const,
+      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
+    };
+    mset({ ...next, ...refreshPosed(next), tick: cur.tick + 1 });
+    return true;
+  }
+  if (path === (s.animPath || paths.anim)) {
+    const text = await readOptional(path);
+    if (text == null) return false;
+    let anim: any;
+    try { anim = R3C.parseAnim3d(text); } catch (e) { mset({ animError: String((e as Error)?.message || e) }); return false; }
+    const canonical = R3C.stringifyAnim3d(anim);
+    const cur = mget();
+    if (cur.path !== s.path || canonical === cur.animSaved) return false;
+    const clipIds = (anim.clips || []).map((c: any) => c.id);
+    const clipId = cur.clipId && clipIds.includes(cur.clipId) ? cur.clipId : (clipIds[0] ?? null);
+    const next = {
+      anim, animSaved: canonical, animPath: path, animError: null, saveState: 'saved' as const, clipId,
+      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
+    };
+    const frame = clampFrame({ anim, clipId }, cur.frame);
+    mset({ ...next, frame, playing: false, ...refreshPosed({ ...next, frame }), tick: cur.tick + 1 });
+    return true;
+  }
+  return false;
 }
 
 export function modelSelection(indices: number[]) {
   const s = mget();
   if (!s.doc) return;
   mset({ sel: pruneSel(indices, s.doc) });
+}
+
+export function selectJoint(id: string | null) {
+  mset({ selJoint: id });
+}
+
+// ---------------------------------------------------------------------------------------
+// Pose and clip playback
+
+export function setClipId(id: string | null) {
+  const s = mget();
+  if (!s.doc) return;
+  const clipId = id && s.anim && (s.anim.clips || []).some((c: any) => c.id === id) ? id : null;
+  mset({ clipId, frame: 0, playing: false, ...refreshPosed({ ...s, clipId, frame: 0 }) });
+}
+
+export function setFrame(frame: number) {
+  const s = mget();
+  if (!s.doc) return;
+  const f = clampFrame(s, frame);
+  mset({ frame: f, ...refreshPosed({ ...s, frame: f }) });
+}
+
+export function setPlaying(playing: boolean) {
+  const s = mget();
+  const clip = findActiveClip(s);
+  if (!clip) { mset({ playing: false }); return; }
+  mset({ playing });
+}
+
+/** Advance one frame for playback; stops at the end of a non-looping clip. */
+export function advanceFrame() {
+  const s = mget();
+  const clip = findActiveClip(s);
+  if (!clip) { mset({ playing: false }); return; }
+  const max = maxFrameOf(clip);
+  let next = s.frame + 1;
+  if (next > max) {
+    if (clip.loop) next = 0;
+    else { mset({ frame: max, playing: false, ...refreshPosed({ ...s, frame: max }) }); return; }
+  }
+  mset({ frame: next, ...refreshPosed({ ...s, frame: next }) });
+}
+
+const JOINT_PROPS = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
+const isNum = (v: any) => typeof v === 'number' && Number.isFinite(v);
+
+/** Set one joint channel's absolute value at the current frame (keys the clip, or edits bind). */
+export function poseJointChannel(jointId: string, prop: string, value: number) {
+  if (!JOINT_PROPS.includes(prop) || !isNum(value)) return;
+  poseJointProps(jointId, { [prop]: value });
+}
+
+/** Set several channels of one joint as one undo step. */
+export function poseJointProps(jointId: string, props: Record<string, number>) {
+  const s = mget();
+  if (!s.doc) return;
+  const entries = Object.entries(props).filter(([k, v]) => JOINT_PROPS.includes(k) && isNum(v));
+  if (!entries.length) return;
+  const clip = findActiveClip(s);
+  if (s.anim && s.clipId && clip) {
+    const anim = JSON.parse(JSON.stringify(s.anim));
+    const targetClip = (anim.clips || []).find((c: any) => c.id === clip.id);
+    if (!targetClip) return;
+    const current = R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 });
+    for (const [prop, value] of entries) {
+      const target = `joint:${jointId}.${prop}`;
+      const neutral = prop.startsWith('s') ? 1 : 0;
+      // An untracked channel already sits at its neutral value: keying neutral adds noise.
+      const unchanged = current[target] == null ? Math.abs(value - neutral) < 1e-9 : Math.abs(current[target] - value) < 1e-9;
+      if (unchanged) continue;
+      const oldTracks = targetClip.tracks || [];
+      const existing = oldTracks.find((t: any) => t.target === target);
+      const byFrame = new Map<number, any>((existing?.keys || []).map((k: any) => [k.f, { ...k }]));
+      const f = clampFrame(s, s.frame);
+      byFrame.set(f, { f, v: Number(value), interp: existing?.keys?.find((k: any) => k.f === f)?.interp || 'auto' });
+      const keys = [...byFrame.values()].sort((a, b) => a.f - b.f);
+      const track: any = { target, keys };
+      if (existing?.modifiers) track.modifiers = existing.modifiers;
+      targetClip.tracks = oldTracks.filter((t: any) => t.target !== target).concat([track]);
+      const end = Math.max(...keys.map((k: any) => k.f));
+      if (end > targetClip.length) targetClip.length = Math.ceil(end);
+    }
+    animCommit(anim);
+    return;
+  }
+  if (!s.rig) return;
+  const rig = JSON.parse(JSON.stringify(s.rig));
+  const joint = (rig.skeleton?.joints || []).find((j: any) => j.id === jointId);
+  if (!joint) return;
+  const node = s.doc.nodes?.[joint.node];
+  const bind = joint.bind || {
+    t: node?.translation ? [...node.translation] : [0, 0, 0],
+    r: node?.rotation ? [...node.rotation] : [0, 0, 0, 1],
+    s: node?.scale ? [...node.scale] : [1, 1, 1],
+  };
+  const base = {
+    t: bind.t ? [...bind.t] : [0, 0, 0],
+    r: bind.r ? [...bind.r] : [0, 0, 0, 1],
+    s: bind.s ? [...bind.s] : [1, 1, 1],
+  };
+  const patch = Object.fromEntries(entries);
+  const rotKeys = ['rx', 'ry', 'rz'].filter((k) => k in patch);
+  if (rotKeys.length) {
+    const e = R3M.eulerDegFromQuat(base.r) as number[];
+    if ('rx' in patch) e[0] = patch.rx;
+    if ('ry' in patch) e[1] = patch.ry;
+    if ('rz' in patch) e[2] = patch.rz;
+    base.r = R3M.quatFromEulerDeg(e);
+  }
+  if ('tx' in patch) base.t[0] = patch.tx;
+  if ('ty' in patch) base.t[1] = patch.ty;
+  if ('tz' in patch) base.t[2] = patch.tz;
+  if ('sx' in patch) base.s[0] = patch.sx;
+  if ('sy' in patch) base.s[1] = patch.sy;
+  if ('sz' in patch) base.s[2] = patch.sz;
+  joint.bind = base;
+  rigCommit(rig);
 }

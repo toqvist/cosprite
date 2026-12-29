@@ -155,6 +155,13 @@ export async function openPath(path: string) {
   if (path.endsWith('.sprite.json')) return openSprite(path);
   if (path.endsWith('.scene.json')) return openScene(path);
   if (/\.(glb|gltf)$/i.test(path)) { await openModel(path); setView('model'); return; }
+  const side = path.match(/^(.*)\.(rig3d|anim3d)\.json$/i);
+  if (side) {
+    const files = flatten(get().tree).map((n) => n.path);
+    const base = side[1];
+    const model = [base + '.glb', base + '.gltf'].find((p) => files.includes(p)) || base + '.glb';
+    await openModel(model); setView('model'); return;
+  }
 }
 
 export async function openSprite(path: string) {
@@ -202,6 +209,13 @@ export async function onFsEvent(ev: { event: string; path: string }) {
   if (ev.event === 'unlink' || ev.event === 'unlinkDir') return;
   if (/\.(glb|gltf)$/i.test(ev.path)) {
     if (await onModelFs(ev.path)) { set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } })); toast('Model updated on disk. ⌘Z to undo the change.'); }
+    return;
+  }
+  if (/\.(rig3d|anim3d)\.json$/i.test(ev.path)) {
+    if (await onModelFs(ev.path)) {
+      set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } }));
+      toast('Rig or clips updated on disk. ⌘Z to undo the change.');
+    }
     return;
   }
   if (ev.path.endsWith('.vector.json')) {

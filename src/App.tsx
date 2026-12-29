@@ -24,6 +24,7 @@ import { useV, saveVector } from './vector/vstore';
 import ModelCanvas from './model3d/ModelCanvas';
 import ModelInspector from './model3d/ModelInspector';
 import { ModelToolbar } from './model3d/ModelToolbar';
+import ModelTimeline from './model3d/ModelTimeline';
 import { useM, saveModel } from './model3d/mstore';
 
 const TOOL_KEYS: Record<string, Tool> = { b: 'pencil', p: 'pencil', e: 'eraser', g: 'fill', l: 'line', u: 'rect', o: 'ellipse', i: 'picker', m: 'select', v: 'move', h: 'hand' };
@@ -166,6 +167,7 @@ export default function App() {
             {!hidden && view === 'vector' && vdoc && <VectorToolbar />}
             {!hidden && view === 'vector' && vdoc && vdoc.rig && <RigBar />}
             {!hidden && view === 'model' && mdoc && <ModelToolbar />}
+            {!hidden && view === 'model' && mdoc && <ModelTimeline />}
             {!hidden && view === 'scene' && scene && <SceneBottomBar />}
             {!hidden && hasDoc && view !== 'vector' && view !== 'image' && view !== 'model' && <ZoomControl />}
             {!hidden && film && <FilmCard path={film} onClose={dismissFilm} />}

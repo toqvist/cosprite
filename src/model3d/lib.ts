@@ -2,10 +2,20 @@
 import * as gltf from '../../shared/mesh/gltf.js';
 import * as model from '../../shared/mesh/model.js';
 import * as validate from '../../shared/mesh/validate.js';
+import * as rig3dModel from '../../shared/rig3d/model.js';
+import * as rig3dClips from '../../shared/rig3d/clips.js';
+import * as rig3dEvaluate from '../../shared/rig3d/evaluate.js';
+import * as rig3dAnalyze from '../../shared/rig3d/analyze.js';
+import * as rig3dMath from '../../shared/rig3d/math.js';
 
 export const GL: any = gltf;
 export const MM: any = model;
 export const MV: any = validate;
+export const R3: any = rig3dModel;
+export const R3C: any = rig3dClips;
+export const R3E: any = rig3dEvaluate;
+export const R3A: any = rig3dAnalyze;
+export const R3M: any = rig3dMath;
 
 export interface Bounds {
   min: [number, number, number];

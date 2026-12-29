@@ -1,8 +1,8 @@
 // Right-hand panel for the 3D tab: node tree, local transform fields (position, rotation in
 // degrees, scale), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, modelEditNode, modelUndo, modelRedo } from './mstore';
-import { GL, MM, MV } from './lib';
+import { useM, mset, modelEditNode, modelUndo, modelRedo, selectJoint, poseJointProps, sampledChannels } from './mstore';
+import { GL, MM, MV, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { I } from '../components/Icons';
 
@@ -14,6 +14,8 @@ export default function ModelInspector() {
   const doc = useM((s) => s.doc);
   const model = useM((s) => s.model) as MeshModel | null;
   const sel = useM((s) => s.sel);
+  const rig = useM((s) => s.rig);
+  const selJoint = useM((s) => s.selJoint);
   const past = useM((s) => s.past.length), future = useM((s) => s.future.length);
   const nodes = model?.nodes || [];
   const one = sel.length === 1 ? nodes.find((n) => n.index === sel[0]) || null : null;
@@ -47,9 +49,11 @@ export default function ModelInspector() {
           {!nodes.length && <div className="faint" style={{ padding: '8px 12px' }}>No nodes</div>}
         </div>
       </div>
+      {rig && <JointsCard rig={rig} doc={doc} selJoint={selJoint} />}
       <div className="card grow">
-        <div className="card-h">{one ? one.name : sel.length > 1 ? `${sel.length} selected` : 'Model'}</div>
+        <div className="card-h">{one ? one.name : sel.length > 1 ? `${sel.length} selected` : selJoint ? 'Joint' : 'Model'}</div>
         <div className="scroll">
+          {selJoint && rig && doc && <JointPoseSection key={selJoint} jointId={selJoint} rig={rig} doc={doc} />}
           {one && doc && <TransformSection key={one.index} node={one} doc={doc} />}
           {validation && <StatsSection model={model!} validation={validation} />}
         </div>
@@ -131,5 +135,84 @@ function StatsSection({ model, validation }: { model: MeshModel; validation: Val
         </div>
       </div>
     </>
+  );
+}
+
+function jointDepths(rig: any): Record<string, number> {
+  const joints = rig?.skeleton?.joints || [];
+  const byId: Record<string, any> = {};
+  for (const j of joints) byId[j.id] = j;
+  const depthOf = (id: string): number => {
+    let d = 0, cur = byId[id];
+    while (cur?.parent && byId[cur.parent] && d < joints.length) { cur = byId[cur.parent]; d++; }
+    return d;
+  };
+  const out: Record<string, number> = {};
+  for (const j of joints) out[j.id] = depthOf(j.id);
+  return out;
+}
+
+function JointsCard({ rig, doc, selJoint }: { rig: any; doc: any; selJoint: string | null }) {
+  const joints = (rig.skeleton?.joints || []) as any[];
+  const depths = useMemo(() => jointDepths(rig), [rig]);
+  const roles = (rig.skeleton?.roles || {}) as Record<string, string>;
+  const roleOf: Record<string, string> = {};
+  for (const [role, id] of Object.entries(roles)) {
+    if (!roleOf[id]) roleOf[id] = role;
+    else if (role !== 'root') roleOf[id] += '/' + role;
+  }
+  return (
+    <div className="card joint-card">
+      <div className="card-h">Joints<span className="grow" /><span className="faint mono">{joints.length}</span></div>
+      <div className="layer-list">
+        {joints.map((j) => (
+          <button type="button" key={j.id} className={'layer-row mrow jrow ' + (selJoint === j.id ? 'sel' : '')}
+            style={{ paddingLeft: 10 + depths[j.id] * 14 }}
+            onClick={() => selectJoint(selJoint === j.id ? null : j.id)}
+            aria-pressed={selJoint === j.id}
+            title={`joint ${j.id} · node ${j.node}`}>
+            <span className="vicon"><span className="dot" style={{ background: selJoint === j.id ? 'var(--accent)' : 'var(--faint)' }} /></span>
+            <span className="lname">{j.name || j.id}</span>
+            {roleOf[j.id] && <span className="vtag">{roleOf[j.id]}</span>}
+          </button>
+        ))}
+        {!joints.length && <div className="faint" style={{ padding: '8px 12px' }}>No joints</div>}
+      </div>
+    </div>
+  );
+}
+
+function JointPoseSection({ jointId, rig, doc }: { jointId: string; rig: any; doc: any }) {
+  const anim = useM((s) => s.anim);
+  const clipId = useM((s) => s.clipId);
+  const frame = useM((s) => s.frame);
+  const joint = (rig.skeleton?.joints || []).find((j: any) => j.id === jointId);
+  if (!joint) return null;
+  const clip = anim && clipId ? (anim.clips || []).find((c: any) => c.id === clipId) : null;
+  const channels = clip ? sampledChannels({ anim, clipId, frame }) : {};
+  let rot: number[], pos: number[], scl: number[];
+  if (clip) {
+    rot = [channels[`joint:${jointId}.rx`] ?? 0, channels[`joint:${jointId}.ry`] ?? 0, channels[`joint:${jointId}.rz`] ?? 0];
+    pos = [channels[`joint:${jointId}.tx`] ?? 0, channels[`joint:${jointId}.ty`] ?? 0, channels[`joint:${jointId}.tz`] ?? 0];
+    scl = [channels[`joint:${jointId}.sx`] ?? 1, channels[`joint:${jointId}.sy`] ?? 1, channels[`joint:${jointId}.sz`] ?? 1];
+  } else {
+    const node = doc.nodes?.[joint.node];
+    const bind = joint.bind || {
+      t: node?.translation || [0, 0, 0],
+      r: node?.rotation || [0, 0, 0, 1],
+      s: node?.scale || [1, 1, 1],
+    };
+    const e = R3M.eulerDegFromQuat(bind.r || [0, 0, 0, 1]);
+    rot = e; pos = bind.t || [0, 0, 0]; scl = bind.s || [1, 1, 1];
+  }
+  const modeNote = clip ? `Editing keys at frame ${frame} of clip “${clip.id}”.` : 'Editing the bind pose stored in the rig sidecar.';
+  return (
+    <div className="section">
+      <div className="section-t">Pose<span className="grow" /><span className="faint mono">{jointId}</span></div>
+      <Vec3Row label="Rotation°" values={rot} step={5} onCommit={(v) => poseJointProps(jointId, { rx: v[0], ry: v[1], rz: v[2] })} />
+      <Vec3Row label="Offset" values={pos} step={0.05} onCommit={(v) => poseJointProps(jointId, { tx: v[0], ty: v[1], tz: v[2] })} />
+      <Vec3Row label="Scale" values={scl} step={0.05} onCommit={(v) => poseJointProps(jointId, { sx: v[0], sy: v[1], sz: v[2] })} />
+      <p className="faint vnote">{modeNote}</p>
+    </div>
   );
 }

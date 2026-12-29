@@ -795,6 +795,11 @@ button.tool-row:hover { background: var(--bg-2); }
 .mside .mrow .vicon { width: 18px; }
 .mside .mrow .lname { font-size: 12px; }
 .mside .row > label { width: 52px; }
+.mside button.jrow { width: 100%; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.model-timeline { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 10; display: flex; align-items: center; gap: 8px; padding: 5px 9px; background: var(--bg); border-radius: 10px; box-shadow: var(--shadow); }
+.model-clip { height: 26px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); padding: 0 6px; font-size: 11.5px; }
+.model-scrub { width: 200px; accent-color: var(--sel); }
+.model-frame { font-size: 11px; color: var(--muted); min-width: 74px; text-align: right; font-variant-numeric: tabular-nums; }
 .num-field { padding: 0 5px; gap: 3px; }
 .num-field .k { width: 10px; color: var(--faint); }
 .num-field input[type=number] { -moz-appearance: textfield; appearance: textfield; }

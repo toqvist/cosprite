@@ -17,18 +17,98 @@ export function loadMesh(input, opts = {}) {
   const { worlds, parentOf } = computeWorldMatrices(json);
   const paths = nodePaths(json);
   const rawNodes = json.nodes || [];
+  const skins = (json.skins || []).map((skin, si) => {
+    const joints = (skin.joints || []).map((j) => {
+      if (!Number.isInteger(j) || j < 0 || j >= rawNodes.length) throw new MeshError('bad-skin', `skin ${si} references missing joint node ${j}`);
+      return j;
+    });
+    let inverseBind;
+    if (skin.inverseBindMatrices != null) {
+      inverseBind = readAccessor(json, skin.inverseBindMatrices, buffers);
+      if (inverseBind.length !== joints.length * 16) {
+        throw new MeshError('bad-skin', `skin ${si} has ${joints.length} joints but ${inverseBind.length / 16} inverse bind matrices`);
+      }
+    } else {
+      inverseBind = new Float64Array(joints.length * 16);
+      for (let j = 0; j < joints.length; j++) { inverseBind[j * 16] = 1; inverseBind[j * 16 + 5] = 1; inverseBind[j * 16 + 10] = 1; inverseBind[j * 16 + 15] = 1; }
+    }
+    return { index: si, name: skin.name || `skin_${si}`, joints, inverseBind, skeleton: skin.skeleton ?? null };
+  });
   const nodes = rawNodes.map((node, index) => ({
     index,
     name: node.name || `node_${index}`,
     parent: parentOf[index] >= 0 ? parentOf[index] : null,
     path: paths[index],
     mesh: node.mesh ?? null,
+    skin: node.skin ?? null,
     translation: node.translation ? [...node.translation] : [0, 0, 0],
     rotation: node.rotation ? [...node.rotation] : [0, 0, 0, 1],
     scale: node.scale ? [...node.scale] : [1, 1, 1],
     localMatrix: nodeLocalMatrix(node),
     worldMatrix: worlds[index],
   }));
+
+  function readSkin(node, nodeIndex, attributes, vertexCount) {
+    const skin = skins[node.skin];
+    if (!skin) throw new MeshError('bad-skin', `node ${nodeIndex} references missing skin ${node.skin}`);
+    if (attributes.JOINTS_0 == null || attributes.WEIGHTS_0 == null) {
+      throw new MeshError('missing-skin-attributes', `node ${nodeIndex} uses skin ${node.skin} but its primitive has no JOINTS_0/WEIGHTS_0`);
+    }
+    const sets = [{ j: attributes.JOINTS_0, w: attributes.WEIGHTS_0 }];
+    if (attributes.JOINTS_1 != null && attributes.WEIGHTS_1 != null) sets.push({ j: attributes.JOINTS_1, w: attributes.WEIGHTS_1 });
+    const influenceCount = sets.length * 4;
+    const vertexJoints = new Uint32Array(vertexCount * influenceCount);
+    const vertexWeights = new Float64Array(vertexCount * influenceCount);
+    sets.forEach((set, si) => {
+      const jr = readAccessor(json, set.j, buffers);
+      const wr = readAccessor(json, set.w, buffers);
+      if (jr.length < vertexCount * 4 || wr.length < vertexCount * 4) {
+        throw new MeshError('bad-skin', `node ${nodeIndex} skin attributes have ${jr.length / 4} entries for ${vertexCount} vertices`);
+      }
+      for (let i = 0; i < vertexCount; i++) {
+        for (let k = 0; k < 4; k++) {
+          const ji = Math.trunc(jr[i * 4 + k]);
+          const w = wr[i * 4 + k];
+          if (!Number.isFinite(w) || w < 0) throw new MeshError('bad-skin', `node ${nodeIndex} vertex ${i} has an invalid skin weight`);
+          if (w !== 0 && (ji < 0 || ji >= skin.joints.length)) {
+            throw new MeshError('bad-skin', `node ${nodeIndex} vertex ${i} references missing skin joint ${ji}`);
+          }
+          vertexJoints[i * influenceCount + si * 4 + k] = Math.max(0, ji);
+          vertexWeights[i * influenceCount + si * 4 + k] = w;
+        }
+      }
+    });
+    return { skinIndex: node.skin, joints: skin.joints, inverseBind: skin.inverseBind, influenceCount, vertexJoints, vertexWeights };
+  }
+
+  function writeSkinnedVertex(skinData, mats, fallbackWorld, local, i, outP, outN, localNormals) {
+    const infl = skinData.influenceCount;
+    let sum = 0;
+    for (let k = 0; k < infl; k++) sum += skinData.vertexWeights[i * infl + k];
+    const localPos = [local[i * 3], local[i * 3 + 1], local[i * 3 + 2]];
+    if (!(sum > 1e-12)) {
+      const p = transformPoint(fallbackWorld, localPos);
+      outP[i * 3] = p[0]; outP[i * 3 + 1] = p[1]; outP[i * 3 + 2] = p[2];
+      if (outN && localNormals) {
+        const n = transformNormal(normalMatrix(fallbackWorld), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+        outN[i * 3] = n[0]; outN[i * 3 + 1] = n[1]; outN[i * 3 + 2] = n[2];
+      }
+      return;
+    }
+    const M = new Float64Array(16);
+    for (let k = 0; k < infl; k++) {
+      const w = skinData.vertexWeights[i * infl + k];
+      if (!w) continue;
+      const m = mats[skinData.vertexJoints[i * infl + k]];
+      for (let c = 0; c < 16; c++) M[c] += (w / sum) * m[c];
+    }
+    const p = transformPoint(M, localPos);
+    outP[i * 3] = p[0]; outP[i * 3 + 1] = p[1]; outP[i * 3 + 2] = p[2];
+    if (outN && localNormals) {
+      const n = transformNormal(normalMatrix(M), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+      outN[i * 3] = n[0]; outN[i * 3 + 1] = n[1]; outN[i * 3 + 2] = n[2];
+    }
+  }
 
   const primitives = [];
   const meshes = json.meshes || [];
@@ -46,19 +126,12 @@ export function loadMesh(input, opts = {}) {
       if (mode !== 4) throw new MeshError('unsupported-mode', `mesh ${node.mesh} primitive ${pIndex} uses mode ${mode}; only TRIANGLES (4) is supported`);
       const rawPositions = readAccessor(json, attributes.POSITION, buffers);
       const vertexCount = Math.floor(rawPositions.length / 3);
-      const positions = new Float64Array(vertexCount * 3);
-      for (let i = 0; i < vertexCount; i++) {
-        const p = transformPoint(world, [rawPositions[i * 3], rawPositions[i * 3 + 1], rawPositions[i * 3 + 2]]);
-        positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
-      }
-      let normals = null;
+      const localPositions = Float64Array.from(rawPositions.subarray(0, vertexCount * 3));
+      let localNormals = null;
       if (attributes.NORMAL != null) {
         const raw = readAccessor(json, attributes.NORMAL, buffers);
-        normals = new Float64Array(vertexCount * 3);
-        for (let i = 0; i < vertexCount; i++) {
-          const n = transformNormal(n3, [raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
-          normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
-        }
+        if (raw.length < vertexCount * 3) throw new MeshError('bad-accessor', `primitive ${pIndex} has too few normals for ${vertexCount} vertices`);
+        localNormals = Float64Array.from(raw.subarray(0, vertexCount * 3));
       }
       let uvs = null;
       if (attributes.TEXCOORD_0 != null) {
@@ -75,6 +148,25 @@ export function loadMesh(input, opts = {}) {
         indices = new Uint32Array(vertexCount);
         for (let i = 0; i < vertexCount; i++) indices[i] = i;
       }
+      const skinned = node.skin != null;
+      const skinData = skinned ? readSkin(node, nodeIndex, attributes, vertexCount) : null;
+      const positions = new Float64Array(vertexCount * 3);
+      const normals = localNormals ? new Float64Array(vertexCount * 3) : null;
+      if (skinned) {
+        const mats = skinData.joints.map((nodeIdx, j) => mulMat4(worlds[nodeIdx], skinData.inverseBind.subarray(j * 16, j * 16 + 16)));
+        for (let i = 0; i < vertexCount; i++) writeSkinnedVertex(skinData, mats, world, localPositions, i, positions, normals, localNormals);
+      } else {
+        for (let i = 0; i < vertexCount; i++) {
+          const p = transformPoint(world, [localPositions[i * 3], localPositions[i * 3 + 1], localPositions[i * 3 + 2]]);
+          positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
+        }
+        if (localNormals) {
+          for (let i = 0; i < vertexCount; i++) {
+            const n = transformNormal(n3, [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+            normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
+          }
+        }
+      }
       const materialIndex = prim.material ?? null;
       const material = materialIndex != null && materials[materialIndex] ? materials[materialIndex] : fallback;
       primitives.push({
@@ -90,13 +182,18 @@ export function loadMesh(input, opts = {}) {
         indices,
         materialIndex,
         material,
+        localPositions,
+        localNormals,
+        skinned,
+        skinIndex: node.skin ?? null,
+        skin: skinData,
       });
     }
   });
 
   const model = {
     json, bin, buffers,
-    nodes, primitives, materials,
+    nodes, primitives, materials, skins,
     textures: json.textures || [],
     images: json.images || [],
     extensionsRequired: json.extensionsRequired || [],

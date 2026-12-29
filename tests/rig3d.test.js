@@ -1,0 +1,430 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { PNG } from 'pngjs';
+import { loadMesh } from '../shared/mesh/model.js';
+import { cubeDoc } from './helpers/mesh-fixtures.js';
+import {
+  skinnedGLB, skinnedDoc, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip,
+} from './helpers/rig3d-fixtures.js';
+import {
+  createRig3d, parseRig3d, stringifyRig3d, validateRig3d, describeRig3d,
+} from '../shared/rig3d/model.js';
+import {
+  createAnim3d, parseAnim3d, stringifyAnim3d, validateAnim3d, sampleClip, clipFrame, findClip,
+} from '../shared/rig3d/clips.js';
+import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
+import { analyzeRig3d } from '../shared/rig3d/analyze.js';
+import { applyOps } from '../shared/rig3d/api.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI = path.resolve(HERE, '..', 'bin', 'rig3d.mjs');
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rig3d-test-'));
+const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
+const modelOf = () => loadMesh(skinnedGLB());
+const near = (v, d = 6) => Number(Number(v).toFixed(d));
+
+function writeProject(dir) {
+  const glb = path.join(dir, 'body.glb');
+  const rig = path.join(dir, 'body.rig3d.json');
+  const anim = path.join(dir, 'body.anim3d.json');
+  fs.writeFileSync(glb, skinnedGLB());
+  fs.writeFileSync(rig, JSON.stringify(barRig(), null, 2));
+  fs.writeFileSync(anim, JSON.stringify(anim3d([bendClip(), cleanSpinClip(), brokenSpinClip()]), null, 2));
+  return { glb, rig, anim };
+}
+
+describe('rig3d sidecar format', () => {
+  it('creates, stringifies and parses a rig3d document with ordered keys', () => {
+    const rig = barRig();
+    const text = stringifyRig3d(rig);
+    expect(text.indexOf('"format"')).toBeLessThan(text.indexOf('"skeleton"'));
+    expect(text.indexOf('"skeleton"')).toBeLessThan(text.indexOf('"roles"'));
+    const parsed = parseRig3d(text);
+    expect(parsed).toEqual(rig);
+    const fresh = createRig3d({ gltf: 'body.glb' });
+    expect(fresh.format).toBe('cosprite/rig3d@1');
+    expect(fresh.gltf).toBe('body.glb');
+    expect(fresh.skeleton.joints).toEqual([]);
+    expect(validateRig3d(fresh, { model: { nodes: [] } }).ok).toBe(true);
+  });
+
+  it('rejects wrong format, duplicate joints, unknown parents, cycles and bad roles', () => {
+    expect(() => parseRig3d('{"format":"cosprite/rig@1"}')).toThrow(/format/);
+    const dup = barRig();
+    dup.skeleton.joints.push({ ...dup.skeleton.joints[0] });
+    expect(validateRig3d(dup, { model: { nodes: [{}, {}, {}] } }).errors.map((e) => e.code)).toContain('duplicate-joint');
+    const missingParent = barRig();
+    missingParent.skeleton.joints[1].parent = 'ghost';
+    const r1 = validateRig3d(missingParent, { model: { nodes: [{}, {}, {}] } });
+    expect(r1.errors.map((e) => e.code)).toContain('parent-unknown');
+    const cycle = barRig();
+    cycle.skeleton.joints[0].parent = 'tip';
+    const r2 = validateRig3d(cycle, { model: { nodes: [{}, {}, {}] } });
+    expect(r2.errors.map((e) => e.code)).toContain('joint-cycle');
+    const role = barRig();
+    role.skeleton.roles.head = 'nope';
+    const r3 = validateRig3d(role, { model: { nodes: [{}, {}, {}] } });
+    expect(r3.errors.map((e) => e.code)).toContain('role-unknown');
+  });
+
+  it('validates the joint node index against the glTF nodes', () => {
+    const rig = barRig();
+    rig.skeleton.joints[1].node = 9;
+    const r = validateRig3d(rig, { model: { nodes: [{}, {}, {}] } });
+    expect(r.errors.map((e) => e.code)).toContain('joint-node-missing');
+  });
+
+  it('describes a rig with joint depths and a stable hash', () => {
+    const a = describeRig3d(barRig());
+    const b = describeRig3d(barRig());
+    expect(a.joints).toEqual([
+      expect.objectContaining({ id: 'base', name: 'Base', parent: null, node: 1, depth: 0, length: 1 }),
+      expect.objectContaining({ id: 'tip', name: 'Tip', parent: 'base', node: 2, depth: 1, length: 1 }),
+    ]);
+    expect(a.joints[1].bind).toEqual({ t: [0, 1, 0], r: [0, 0, 0, 1], s: [1, 1, 1] });
+    expect(a.hash).toBe(b.hash);
+    expect(a.hash).toMatch(/^[0-9a-f]{8}$/);
+  });
+});
+
+describe('anim3d clips and sampling', () => {
+  it('parses, stringifies and validates clips and targets', () => {
+    const doc = anim3d([cleanSpinClip(), bendClip()]);
+    expect(parseAnim3d(stringifyAnim3d(doc))).toEqual(doc);
+    const res = validateAnim3d(doc, barRig());
+    expect(res.ok).toBe(true);
+    const bad = anim3d([{ id: 'c', length: 10, tracks: [{ target: 'bone:base.rotation', keys: [{ f: 0, v: 1 }] }] }]);
+    const r = validateAnim3d(bad, barRig());
+    expect(r.errors.map((e) => e.code)).toContain('bad-target');
+  });
+
+  it('rejects wrong format and bad fps', () => {
+    expect(() => parseAnim3d('{"format":"cosprite/anim3d@2"}')).toThrow(/format/);
+    const r = validateAnim3d({ format: 'cosprite/anim3d@1', fps: 0, clips: [] });
+    expect(r.errors.map((e) => e.code)).toContain('bad-fps');
+  });
+
+  it('samples keys with linear interpolation, loop wrap and clamping', () => {
+    const clip = bendClip('b', 90, 24);
+    expect(sampleClip(clip, 0)['joint:base.rx']).toBe(90);
+    expect(sampleClip(clip, 24)['joint:base.rx']).toBe(90);
+    const spin = cleanSpinClip();
+    expect(sampleClip(spin, 6)['joint:base.rx']).toBeCloseTo(90, 8);
+    expect(sampleClip(spin, 24)['joint:base.rx']).toBeCloseTo(0, 6);
+    expect(clipFrame(spin, 24)).toBe(0);
+    expect(sampleClip(spin, 24, { wrap: false })['joint:base.rx']).toBeCloseTo(360, 6);
+    expect(sampleClip(spin, -6)['joint:base.rx']).toBeCloseTo(270, 6);
+  });
+});
+
+describe('pose evaluation and skinning', () => {
+  it('skinned bar rotates deterministically: +90° about X moves vertex 2 to (-0.25, 0, 2)', () => {
+    const model = modelOf();
+    expect(model.skins.length).toBe(1);
+    expect(model.primitives[0].skinned).toBe(true);
+    expect(model.primitives[0].skin.joints).toEqual([1, 2]);
+    const ctx = prepareRig3d(model, barRig());
+    const rest = evaluatePose(ctx, {});
+    expect(rest.model.bounds.min.map((v) => near(v))).toEqual([-0.25, 0, 0]);
+    expect(rest.model.bounds.max.map((v) => near(v))).toEqual([0.25, 2, 0]);
+    const posed = evaluatePose(ctx, { 'joint:base.rx': 90 });
+    const p = posed.model.primitives[0].positions;
+    expect([near(p[6]), near(p[7]), near(p[8])]).toEqual([-0.25, 0, 2]);
+    const n = posed.model.primitives[0].normals;
+    expect([near(n[0]), near(n[1]), near(n[2])]).toEqual([0, -1, 0]);
+    const again = evaluatePose(ctx, { 'joint:base.rx': 90 });
+    expect(Array.from(again.model.primitives[0].positions)).toEqual(Array.from(p));
+  });
+
+  it('evaluates parent-to-child transforms and offsets in the parent frame', () => {
+    const ctx = prepareRig3d(modelOf(), barRig());
+    const pose = evaluatePose(ctx, { 'joint:base.rx': 90 });
+    // Base rotates about X: tip origin (0,1,0) becomes (0,0,1).
+    expect(pose.joints.tip.worldPos.map((v) => near(v))).toEqual([0, 0, 1]);
+    // Moving the child through its own offset ty=0.5 stays along the rotated parent's Y axis.
+    const moved = evaluatePose(ctx, { 'joint:base.rx': 90, 'joint:tip.ty': 0.5 });
+    expect(moved.joints.tip.worldPos.map((v) => near(v))).toEqual([0, 0, 1.5]);
+  });
+
+  it('solves two-bone IK toward a target and respects mix', () => {
+    const rig = barRig();
+    rig.ik = [{ id: 'reach', joints: ['base', 'tip'], target: [1, 0, 0], bend: [0, 0, 1] }];
+    const ctx = prepareRig3d(modelOf(), rig);
+    const pose = evaluatePose(ctx, {});
+    expect(pose.ik.reach.reached).toBe(true);
+    expect(pose.ik.reach.tip[0]).toBeCloseTo(1, 4);
+    expect(pose.ik.reach.tip[1]).toBeCloseTo(0, 4);
+    expect(pose.ik.reach.tip[2]).toBeCloseTo(0, 4);
+    expect(pose.joints.tip.worldPos[2]).toBeGreaterThan(0);
+    const halfRig = barRig();
+    halfRig.ik = [{ id: 'reach', joints: ['base', 'tip'], target: [1, 0, 0], bend: [0, 0, 1], mix: 0 }];
+    const rest = evaluatePose(prepareRig3d(modelOf(), halfRig), {});
+    expect(rest.joints.tip.worldPos.map((v) => near(v))).toEqual([0, 1, 0]);
+  });
+
+  it('clamps a joint limit constraint at evaluation', () => {
+    const rig = barRig();
+    rig.constraints = [{ type: 'limit', joint: 'base', channel: 'rx', min: -30, max: 30 }];
+    const pose = evaluatePose(prepareRig3d(modelOf(), rig), { 'joint:base.rx': 90 });
+    expect(pose.joints.tip.worldPos[1]).toBeCloseTo(Math.cos(Math.PI / 6), 5);
+    expect(pose.joints.tip.worldPos[2]).toBeCloseTo(0.5, 5);
+  });
+
+  it('evaluates a clip frame deterministically', () => {
+    const anim = anim3d([cleanSpinClip(), bendClip()]);
+    const a = evaluateFrame(modelOf(), barRig(), anim, 'spin', 6);
+    const b = evaluateFrame(modelOf(), barRig(), anim, 'spin', 6);
+    expect(a.channels['joint:base.rx']).toBe(90);
+    expect(a.joints.tip.worldPos.map((v) => near(v))).toEqual([0, 0, 1]);
+    expect(Array.from(a.model.primitives[0].positions)).toEqual(Array.from(b.model.primitives[0].positions));
+    const bend = evaluateFrame(modelOf(), barRig(), anim, 'bend', 12);
+    expect(bend.model.primitives[0].positions[8]).toBeCloseTo(2, 5);
+  });
+});
+
+describe('rig3d analysis', () => {
+  it('flags a broken loop seam but passes a clean 360° spin', () => {
+    const model = modelOf();
+    const anim = anim3d([cleanSpinClip(), brokenSpinClip()]);
+    const clean = analyzeRig3d(model, barRig(), anim, { clip: 'spin' });
+    expect(clean.ok).toBe(true);
+    expect(clean.warnings).toEqual([]);
+    expect(clean.clips.spin.loopSeam.poseDeg).toBe(0);
+    expect(clean.clips.spin.loopSeam.velocityDeg).toBe(0);
+    const broken = analyzeRig3d(model, barRig(), anim, { clip: 'broken' });
+    expect(broken.ok).toBe(true);
+    const warn = broken.warnings.find((w) => w.code === 'loop-seam');
+    expect(warn).toBeTruthy();
+    expect(warn.clip).toBe('broken');
+    expect(broken.clips.broken.loopSeam.poseDeg).toBeCloseTo(90, 4);
+    expect(broken.clips.broken.loopSeam.poseDist).toBeCloseTo(Math.SQRT2, 3);
+  });
+
+  it('reports unweighted vertices and weight sums that do not add to 1', () => {
+    const bad = loadMesh(skinnedGLB({ unweighted: 1, badSum: 0 }));
+    const rep = analyzeRig3d(bad, barRig(), null, {});
+    expect(rep.ok).toBe(true);
+    expect(rep.weights).toMatchObject({ skinnedPrimitives: 1, vertices: 4, unweighted: 1, badSums: 1 });
+    expect(rep.warnings.map((w) => w.code)).toEqual(expect.arrayContaining(['unweighted-vertex', 'weight-sum']));
+    const good = analyzeRig3d(modelOf(), barRig(), null, {});
+    expect(good.weights).toMatchObject({ unweighted: 0, badSums: 0 });
+  });
+
+  it('reports skeleton errors and exits false when the rig is invalid', () => {
+    const rig = barRig();
+    rig.skeleton.joints[1].parent = 'ghost';
+    const rep = analyzeRig3d(modelOf(), rig, null, {});
+    expect(rep.ok).toBe(false);
+    expect(rep.errors.map((e) => e.code)).toContain('parent-unknown');
+  });
+
+  it('reports root motion distance, root drift and spike pops in clips', () => {
+    const model = modelOf();
+    const rig = barRig();
+    const doc = anim3d([
+      {
+        id: 'jump', length: 10, loop: false,
+        tracks: [
+          { target: 'joint:base.tx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 10, interp: 'linear' }] },
+          { target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 5, v: 0, interp: 'linear' }, { f: 6, v: 80, interp: 'linear' }, { f: 10, v: 80, interp: 'linear' }] },
+        ],
+      },
+      {
+        id: 'drift', length: 10, loop: true,
+        tracks: [{ target: 'joint:base.tx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] }],
+      },
+    ]);
+    const rep = analyzeRig3d(model, rig, doc, { clip: 'jump' });
+    expect(rep.clips.jump.rootMotion.distance).toBeCloseTo(10, 4);
+    expect(rep.warnings.some((w) => w.code === 'pop')).toBe(true);
+    const drift = analyzeRig3d(model, rig, doc, { clip: 'drift' });
+    expect(drift.warnings.some((w) => w.code === 'root-drift')).toBe(true);
+  });
+});
+
+describe('rig3d ops', () => {
+  const state = () => ({ doc: skinnedDoc().json, bin: null, buffers: [skinnedDoc().bin], rig: barRig(), anim: anim3d([]), gltfName: 'body.glb' });
+
+  it('applies ops on a deep copy and leaves the input untouched on failure', () => {
+    const s = state();
+    const before = JSON.stringify(s.rig);
+    expect(() => applyOps(s, [
+      { op: 'addJoint', id: 'extra', parent: 'tip', bind: { t: [0, 1, 0] } },
+      { op: 'setKey', clip: 'missing', target: 'joint:base.rx', keys: [{ f: 0, v: 0 }] },
+    ])).toThrow(/op 1 \(setKey\): unknown clip/);
+    expect(JSON.stringify(s.rig)).toBe(before);
+    expect(s.rig.skeleton.joints.length).toBe(2);
+    const res = applyOps(s, [
+      { op: 'addJoint', id: 'extra', parent: 'tip', bind: { t: [0, 1, 0] } },
+      { op: 'addClip', id: 'idle', length: 12, loop: true },
+      { op: 'setKey', clip: 'idle', target: 'joint:base.rx', keys: [{ f: 0, v: 0 }, { f: 12, v: 0 }] },
+    ]);
+    expect(res.results).toEqual(['extra', 'idle', 'joint:base.rx']);
+    expect(res.state.rig.skeleton.joints.map((j) => j.id)).toEqual(['base', 'tip', 'extra']);
+    expect(res.state.anim.clips[0].id).toBe('idle');
+    expect(s.rig.skeleton.joints.length).toBe(2);
+  });
+
+  it('supports addJoint, bindJoint, addIK, addConstraint and bake', () => {
+    const s = state();
+    const res = applyOps(s, [
+      { op: 'addJoint', id: 'upper', parent: 'base', bind: { t: [0, 1, 0] } },
+      { op: 'addJoint', id: 'lower', parent: 'upper', bind: { t: [0, 1, 0] } },
+      { op: 'bindJoint', id: 'lower', parent: 'upper', bind: { t: [0, 1, 0], r: [0, 0, 0, 1] } },
+      { op: 'addIK', id: 'arm', joints: ['upper', 'lower'], target: [1, 1, 0], bend: [0, 0, 1] },
+      { op: 'addConstraint', type: 'limit', joint: 'upper', channel: 'rx', min: -20, max: 20 },
+      { op: 'addClip', id: 'wave', length: 8, loop: true },
+      { op: 'setKey', clip: 'wave', target: 'joint:upper.rx', keys: [{ f: 0, v: 0 }, { f: 4, v: 20 }, { f: 8, v: 0 }] },
+      { op: 'bake', clip: 'wave', every: 2 },
+    ]);
+    expect(res.state.rig.ik[0]).toMatchObject({ id: 'arm', joints: ['upper', 'lower'], target: [1, 1, 0] });
+    expect(res.state.rig.constraints[0]).toMatchObject({ type: 'limit', joint: 'upper', channel: 'rx', min: -20, max: 20 });
+    expect(res.state.anim.clips[0].tracks[0].keys.map((k) => k.f)).toEqual([0, 2, 4, 6, 8]);
+    expect(res.state.anim.clips[0].tracks[0].keys[2].v).toBe(20);
+  });
+
+  it('auto-rigs a cube from landmarks, binds skin weights and passes analysis', () => {
+    const { json, bin } = cubeDoc();
+    const s = { doc: json, bin, buffers: [new Uint8Array(bin)], rig: null, anim: null, gltfName: 'cube.glb' };
+    const landmarks = {
+      hips: [0, 0.6, 0], chest: [0, 0.8, 0], neck: [0, 0.9, 0], head: [0, 1.0, 0],
+      shoulder_l: [0.5, 0.8, 0], elbow_l: [0.6, 0.6, 0], wrist_l: [0.6, 0.4, 0],
+      shoulder_r: [-0.5, 0.8, 0], elbow_r: [-0.6, 0.6, 0], wrist_r: [-0.6, 0.4, 0],
+      hip_l: [0.2, 0.5, 0], knee_l: [0.2, 0.25, 0.1], ankle_l: [0.2, 0, 0], toe_l: [0.2, 0, 0.1],
+      hip_r: [-0.2, 0.5, 0], knee_r: [-0.2, 0.25, 0.1], ankle_r: [-0.2, 0, 0], toe_r: [-0.2, 0, 0.1],
+    };
+    const res = applyOps(s, [{ op: 'autoRig', landmarks }]);
+    const rig = res.state.rig;
+    expect(rig.skeleton.roles).toMatchObject({ root: 'root', hips: 'hips', head: 'head', arm_l: expect.arrayContaining(['upperarm_l']), leg_r: expect.arrayContaining(['thigh_r']) });
+    expect(rig.ik.map((x) => x.id)).toEqual(['leg_l', 'leg_r']);
+    expect(rig.controls.map((x) => x.id)).toEqual(['foot_ctrl_l', 'foot_ctrl_r']);
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    expect(model.skins.length).toBe(1);
+    expect(model.primitives[0].skinned).toBe(true);
+    const rep = analyzeRig3d(model, rig, null, {});
+    expect(rep.ok).toBe(true);
+    expect(rep.weights.unweighted).toBe(0);
+    expect(rep.weights.badSums).toBe(0);
+    // Rigid bind to one joint writes a single-joint skin.
+    const bound = applyOps(res.state, [{ op: 'bind', node: 'Cube', joint: 'head' }]);
+    const m2 = loadMesh(bound.state.doc, { buffers: bound.state.buffers });
+    expect(m2.primitives[0].skin.joints).toEqual([bound.state.rig.skeleton.joints.find((j) => j.id === 'head').node]);
+  });
+});
+
+describe('bin/rig3d.mjs CLI', () => {
+  it('prints info for a model with rig and clips', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const res = runCli(['info', glb, '--json']);
+    expect(res.status).toBe(0);
+    const info = JSON.parse(res.stdout);
+    expect(info.format).toBe('glb');
+    expect(info.rig.format).toBe('cosprite/rig3d@1');
+    expect(info.rig.joints.map((j) => j.id)).toEqual(['base', 'tip']);
+    expect(info.anim.clips.map((c) => c.id)).toEqual(['bend', 'spin', 'broken']);
+  });
+
+  it('applies ops atomically and leaves files byte-identical when an op fails', () => {
+    const dir = tmp();
+    const { glb, rig, anim } = writeProject(dir);
+    const beforeRig = fs.readFileSync(rig);
+    const beforeAnim = fs.readFileSync(anim);
+    const badOps = path.join(dir, 'bad.json');
+    fs.writeFileSync(badOps, JSON.stringify([
+      { op: 'setKey', clip: 'missing', target: 'joint:base.rx', keys: [{ f: 0, v: 0 }] },
+    ]));
+    const bad = runCli(['apply', glb, badOps]);
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toMatch(/op 0 \(setKey\): unknown clip "missing"/);
+    expect(fs.readFileSync(rig).equals(beforeRig)).toBe(true);
+    expect(fs.readFileSync(anim).equals(beforeAnim)).toBe(true);
+
+    const ops = path.join(dir, 'ops.json');
+    fs.writeFileSync(ops, JSON.stringify([
+      { op: 'addClip', id: 'idle', length: 24, loop: true },
+      { op: 'setKey', clip: 'idle', target: 'joint:base.rx', keys: [{ f: 0, v: 0 }, { f: 24, v: 0 }] },
+      { op: 'addJoint', id: 'extra', parent: 'tip', bind: { t: [0, 1, 0] } },
+    ]));
+    const ok = runCli(['apply', glb, ops]);
+    expect(ok.status).toBe(0);
+    const out = JSON.parse(ok.stdout);
+    expect(out.wrote.rig).toBe(rig);
+    expect(out.wrote.anim).toBe(anim);
+    expect(JSON.parse(fs.readFileSync(rig, 'utf8')).skeleton.joints.map((j) => j.id)).toEqual(['base', 'tip', 'extra']);
+    const clips = JSON.parse(fs.readFileSync(anim, 'utf8')).clips.map((c) => c.id);
+    expect(clips).toContain('idle');
+    expect(JSON.parse(ok.stdout).checks.rig.ok).toBe(true);
+  });
+
+  it('analyzes clips and flags the broken loop while passing the clean one', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const bad = runCli(['analyze', glb, '--clip', 'broken', '--json']);
+    expect(bad.status).toBe(0);
+    const badRep = JSON.parse(bad.stdout);
+    expect(badRep.ok).toBe(true);
+    expect(badRep.warnings.map((w) => w.code)).toContain('loop-seam');
+    expect(badRep.clips.broken.loopSeam.poseDeg).toBeCloseTo(90, 4);
+    const clean = runCli(['analyze', glb, '--clip', 'spin', '--json']);
+    expect(clean.status).toBe(0);
+    expect(JSON.parse(clean.stdout).warnings).toEqual([]);
+    const missing = runCli(['analyze', glb, '--clip', 'nope']);
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toMatch(/no clip "nope"/);
+  });
+
+  it('analyze exits 1 when the skeleton or weights have errors', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const badRig = path.join(dir, 'bad.rig3d.json');
+    const rig = barRig();
+    rig.skeleton.joints[1].parent = 'ghost';
+    fs.writeFileSync(badRig, JSON.stringify(rig));
+    const res = runCli(['analyze', glb, '--rig', badRig]);
+    expect(res.status).toBe(1);
+    expect(res.stdout).toMatch(/parent-unknown/);
+  });
+
+  it('renders a posed frame and contact sheets deterministically', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const outA = path.join(dir, 'frameA.png');
+    const outB = path.join(dir, 'frameB.png');
+    const a = runCli(['render', glb, outA, '--clip', 'bend', '--frame', '12', '--size', '32']);
+    expect(a.status).toBe(0);
+    const b = runCli(['render', glb, outB, '--clip', 'bend', '--frame', '12', '--size', '32']);
+    expect(b.status).toBe(0);
+    expect(fs.readFileSync(outA).equals(fs.readFileSync(outB))).toBe(true);
+    const png = PNG.sync.read(fs.readFileSync(outA));
+    expect(png.width).toBeGreaterThan(0);
+    expect(png.height).toBeGreaterThan(0);
+    const sheet = path.join(dir, 'sheet.png');
+    const s = runCli(['render', glb, sheet, '--clip', 'bend', '--sheets', '--every', '6', '--size', '24']);
+    expect(s.status).toBe(0);
+    const spng = PNG.sync.read(fs.readFileSync(sheet));
+    expect(spng.width).toBeGreaterThan(png.width);
+    const rest = path.join(dir, 'rest.png');
+    const r = runCli(['render', glb, rest, '--clip', 'spin', '--frame', '0', '--size', '32']);
+    expect(r.status).toBe(0);
+    // The 90° bent bar is visibly different from the rest pose.
+    expect(fs.readFileSync(outA).equals(fs.readFileSync(rest))).toBe(false);
+  });
+
+  it('fails clearly on a missing rig or malformed ops file', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const noRig = runCli(['render', glb, path.join(dir, 'x.png'), '--rig', path.join(dir, 'missing.rig3d.json')]);
+    expect(noRig.status).toBe(1);
+    expect(noRig.stderr).toMatch(/rig file not found/);
+    const badJson = path.join(dir, 'notjson.json');
+    fs.writeFileSync(badJson, '{oops');
+    const res = runCli(['apply', glb, badJson]);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/error:/);
+  });
+});

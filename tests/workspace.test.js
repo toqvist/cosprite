@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { resolveIn, kindOf, listTree, agentGuide, seedSamples, ensureWorkspace } from '../server/workspace.mjs';
 import { parseSprite } from '../shared/spritefmt.js';
 import { ENGINES } from '../server/projects.mjs';
+import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
+import { sceneContext } from '../shared/scene3d/export.js';
+import { loadMeshFromFile } from '../shared/mesh/io.js';
+import { validateMesh } from '../shared/mesh/validate.js';
 
 let root;
 beforeAll(() => {
@@ -110,11 +114,27 @@ describe('sample project', () => {
     const dst = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-sample-')));
     await seedSamples(dst, appDir);
     for (const f of ['characters/ninja/ninja.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
-      'effects/rain-near.sprite.json', 'audio/music/rooftop-theme.mp3', 'fonts/rooftop-3x5.fnt', 'palettes/neon-rooftop.gpl', 'data/fight-cues.json']) {
+      'effects/rain-near.sprite.json', 'audio/music/rooftop-theme.mp3', 'fonts/rooftop-3x5.fnt', 'palettes/neon-rooftop.gpl', 'data/fight-cues.json',
+      'models/ninja.glb', 'models/neon-rooftop-3d.scene3d.json', 'models/neon-rooftop-3d.glb']) {
       expect(fs.existsSync(path.join(dst, f)), f).toBe(true);
     }
     const ninja = parseSprite(fs.readFileSync(path.join(dst, 'characters/ninja/ninja.sprite.json'), 'utf8'));
     expect(ninja.tags.map((t) => t.name)).toContain('wall-run');
+  });
+  it('ships a valid 3D rooftop demo in the sample models folder', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const modelsDir = path.join(dir, 'models');
+    const scenePath = path.join(modelsDir, 'neon-rooftop-3d.scene3d.json');
+    const scene = parseScene3d(fs.readFileSync(scenePath, 'utf8'));
+    const check = validateScene3d(scene, sceneContext(scenePath));
+    expect(check.errors).toEqual([]);
+    expect(check.ok).toBe(true);
+    expect(scene.instances.some((i) => i.model === 'ninja.glb')).toBe(true);
+    for (const f of fs.readdirSync(modelsDir).filter((n) => n.endsWith('.glb'))) {
+      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: true });
+      expect(result.errors, f).toEqual([]);
+      expect(result.warnings, f).toEqual([]);
+    }
   });
   it('every scene object points at a sprite that exists, with a real animation tag', async () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');

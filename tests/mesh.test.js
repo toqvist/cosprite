@@ -63,6 +63,20 @@ describe('glTF loading', () => {
     expect(model.bounds.max.map((v) => Number(v.toFixed(6)))).toEqual([2.5, 3.5, 0.5]);
   });
 
+  it('keeps transformed normals unit under non-unit node scales', () => {
+    const model = loadMesh(cubeGLB({
+      scale: [2, 0.5, 3],
+      rotation: [0, Math.SQRT1_2, 0, Math.SQRT1_2],
+    }));
+    const normals = model.primitives[0].normals;
+    for (let i = 0; i < normals.length; i += 3) {
+      expect(Math.hypot(normals[i], normals[i + 1], normals[i + 2])).toBeCloseTo(1, 6);
+    }
+    // Front face (+Z) rotated +90° about Y faces +X; the scale must not change direction or length.
+    expect(Array.from(normals.slice(0, 3)).map((v) => Number(v.toFixed(6)))).toEqual([1, 0, 0]);
+    expect(validateMesh(model).errors).toEqual([]);
+  });
+
   it('round-trips through serializeGLB and writeMesh', () => {
     const { json, bin } = cubeDoc();
     const glb = serializeGLB(json, bin);

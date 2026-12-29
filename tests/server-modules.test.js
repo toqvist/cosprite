@@ -17,7 +17,7 @@ describe('skills', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-skills-'));
     await seedSkills(root, '/app');
     const names = (await listSkills(root)).map((s) => s.name);
-    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-gen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
+    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-gen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'rig3d-animate', 'rig3d-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
     // 3D and Codex-only skills live under .agents/skills; their CLI placeholder is filled in.
     const meshSkill = fs.readFileSync(path.join(root, '.agents/skills/mesh-handbook/SKILL.md'), 'utf8');
     expect(meshSkill).toContain('node "/app/bin/mesh.mjs" info');

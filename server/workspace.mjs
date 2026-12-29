@@ -29,6 +29,7 @@ export function kindOf(name) {
   if (n.endsWith('.sprite.json')) return 'sprite';
   if (n.endsWith('.scene.json')) return 'scene';
   if (n.endsWith('.vector.json')) return 'vector';
+  if (n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
   const ext = n.split('.').pop();
   for (const [kind, exts] of Object.entries(KINDS)) if (exts.includes(ext)) return kind;
   return 'file';
@@ -117,6 +118,7 @@ export function renderSprite(doc, { frame = 0, scale = 1, sheet = false } = {}) 
 export function agentGuide(appDir, meta, engine) {
   const cli = path.join(appDir, 'bin', 'sprite.mjs');
   const meshCli = path.join(appDir, 'bin', 'mesh.mjs');
+  const rig3dCli = path.join(appDir, 'bin', 'rig3d.mjs');
   const layout = engine ? Object.entries(engine.folders).map(([k, v]) => `- ${k}: \`${v}/\``).join('\n') : '';
   const project = meta && engine ? `
 ## This project: ${meta.name} (${engine.name})
@@ -139,6 +141,7 @@ editor (the user sees your change immediately and can undo it), so prefer small,
 - \`*.scene.json\` — a composition: sprites placed inside a game viewport (e.g. SNES 256×224).
 - \`*.vector.json\` — a vector drawing (shapes, paths, gradients), optionally rigged and animated.
 - \`*.glb\` / \`*.gltf\` — 3D models in glTF 2.0 (see "3D models" below).
+- \`*.rig3d.json\` / \`*.anim3d.json\` — a model's rig (skeleton, roles, IK) and animation clips.
 - \`*.png\` — plain images (references, exports). \`exports/\` holds exported sheets and GIFs.
 
 ## Sprite format (\`cosprite/sprite@1\`)
@@ -199,6 +202,24 @@ back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. 
 check the model before finishing. Generated models keep their raw download in \`generated/\` and a
 \`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
 The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
+
+## 3D rigs and animation (\`.rig3d.json\`, \`.anim3d.json\`)
+Rig and clip data live in sidecars next to the model: \`<model>.rig3d.json\` (\`cosprite/rig3d@1\`) and
+\`<model>.anim3d.json\` (\`cosprite/anim3d@1\`). The \`.glb\` keeps the mesh and skin weights; the rig
+sidecar holds joints, roles, two-bone IK, limits and controls; the clips sidecar holds keyed joint
+channels (\`joint:<id>.rx|ry|rz|tx|ty|tz|sx|sy|sz\`).
+\`\`\`sh
+node "${rig3dCli}" info    <model.glb|gltf> [--json]
+node "${rig3dCli}" apply   <model.glb|gltf> <ops.json> [--rig rig3d.json] [--anim anim3d.json] [--out out.glb] [--dry]
+node "${rig3dCli}" analyze <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] [--clip ID] [--json]
+node "${rig3dCli}" render  <model.glb|gltf> [out.png] [--rig rig3d.json] [--anim anim3d.json]
+                           [--clip ID] [--frame N|--sheets|--turntable N] [--size S]
+\`\`\`
+Ops are atomic: a failing op changes no file. Use \`autoRig\` with landmarks or \`addJoint\`/\`bindJoint\`
+to build a skeleton, \`addIK\` for two-bone IK, \`addClip\`/\`setKey\` for animation, and \`bake\` to
+sample IK into keys. \`analyze\` reports skeleton validity, unweighted vertices, weight sums, pops,
+root motion, foot slide and loop seams. The \`rig3d-build\` and \`rig3d-animate\` skills explain the
+workflows.
 
 ## Helper CLI
 Use the bundled CLI instead of hand-writing large pixel grids where it helps:

@@ -278,6 +278,44 @@ export function renderFourView(model, { size = 256, background = 'transparent', 
   });
 }
 
+/** Render a contact sheet of different posed models (an animation sheet) with one shared frame. */
+export function renderSheet(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', columns = 4, yaw = 0 } = {}) {
+  if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderSheet needs at least one model');
+  if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (const model of models) {
+    const b = model?.bounds;
+    if (!b || !b.min || !b.max || [...b.min, ...b.max].some((v) => !Number.isFinite(v))) {
+      throw new MeshError('no-bounds', 'cannot render a mesh without finite bounds');
+    }
+    for (let c = 0; c < 3; c++) { min[c] = Math.min(min[c], b.min[c]); max[c] = Math.max(max[c], b.max[c]); }
+  }
+  const size3 = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+  const maxDim = Math.max(size3[0], size3[1], size3[2]);
+  if (!(maxDim > 0)) throw new MeshError('zero-bounds', 'cannot render a mesh with zero-size bounds');
+  const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  const frame = { center, ppu: size / (maxDim * 1.1) };
+  const bg = parseBackground(background);
+  const cols = Math.max(1, Math.floor(columns));
+  const rows = Math.ceil(models.length / cols);
+  const width = cols * size, height = rows * size;
+  const sheet = new Uint8ClampedArray(width * height * 4);
+  if (bg) {
+    for (let i = 0; i < width * height; i++) {
+      sheet[i * 4] = bg[0]; sheet[i * 4 + 1] = bg[1]; sheet[i * 4 + 2] = bg[2]; sheet[i * 4 + 3] = 255;
+    }
+  }
+  models.forEach((model, i) => {
+    const px = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame });
+    const ox = (i % cols) * size, oy = Math.floor(i / cols) * size;
+    for (let y = 0; y < size; y++) {
+      const row = (oy + y) * width + ox;
+      sheet.set(px.subarray(y * size * 4, (y + 1) * size * 4), row * 4);
+    }
+  });
+  return encodePng(sheet, width, height);
+}
+
 /** Render a turntable contact sheet PNG: `frames` evenly spaced views around +Y, `columns` per row. */
 export function renderTurntable(model, { frames = 8, size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4 } = {}) {
   const count = Math.max(1, Math.floor(frames));

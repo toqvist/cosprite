@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { cubeGLB, cubeGLTF, cubeExternalGLTF } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
-import { openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs } from '../src/model3d/mstore.ts';
+import { openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs, setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint } from '../src/model3d/mstore.ts';
+import { skinnedGLB, barRig, anim3d, cleanSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene } from '../src/model3d/load.ts';
 
@@ -37,7 +38,10 @@ beforeEach(() => {
   mset({
     path: null, format: null, doc: null, model: null, bin: null, buffers: null,
     past: [], future: [], savedText: '', saveState: 'saved', error: null,
-    sel: [], view: 'persp', wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
+    sel: [], selJoint: null, view: 'persp', wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
+    rigPath: null, rig: null, rigSaved: '', rigError: null,
+    animPath: null, anim: null, animSaved: '', animError: null,
+    posed: null, clipId: null, frame: 0, playing: false,
   });
 });
 
@@ -155,6 +159,101 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(writes.length).toBe(before + 1);
     const saved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
     expect(saved.nodes[0].translation).toEqual([2, 0, 0]);
+  });
+
+  it('opens rig and clip sidecars, poses frames, keys pose edits and saves them', async () => {
+    served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('models/body.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
+    served.set('models/body.anim3d.json', { text: JSON.stringify(anim3d([cleanSpinClip(), bendClip()]), null, 2) });
+    expect(await openModel('models/body.glb')).toBe(true);
+    let s = mget();
+    expect(s.rig.skeleton.joints.map((j) => j.id)).toEqual(['base', 'tip']);
+    expect(s.anim.clips.map((c) => c.id)).toEqual(['spin', 'bend']);
+    expect(s.clipId).toBe('spin');
+    expect(s.posed.bounds.max.map((v) => Number(v.toFixed(4)))).toEqual([0.25, 2, 0]);
+
+    // The bend clip holds a 90° rotation about X: the top edge moves to z=2, y=0.
+    setClipId('bend');
+    s = mget();
+    expect(s.clipId).toBe('bend');
+    expect(s.posed.bounds.min.map((v) => Number(v.toFixed(4)))).toEqual([-0.25, 0, 0]);
+    expect(s.posed.bounds.max.map((v) => Number(v.toFixed(4)))).toEqual([0.25, 0, 2]);
+
+    // Scrubbing the spin clip to frame 6 puts base at 90° (z extent 2).
+    setClipId('spin');
+    setFrame(6);
+    s = mget();
+    expect(s.frame).toBe(6);
+    expect(s.posed.bounds.max.map((v) => Number(v.toFixed(4)))).toEqual([0.25, 0, 2]);
+
+    // Editing a joint field while a clip is active sets a key on the clip.
+    selectJoint('base');
+    poseJointProps('base', { rx: 45 });
+    s = mget();
+    expect(s.past.length).toBe(1);
+    expect(s.anim.clips.find((c) => c.id === 'spin').tracks.map((t) => t.target)).toEqual(['joint:base.rx']);
+    expect(Number(sampledChannels(s)['joint:base.rx'].toFixed(4))).toBe(45);
+    expect(s.posed.bounds.max.map((v) => Number(v.toFixed(4)))).toEqual([0.25, 1.4142, 1.4142]);
+
+    await saveModel();
+    expect(writes.map((w) => w.path)).toEqual(['models/body.anim3d.json']);
+    const savedAnim = JSON.parse(writes[0].content);
+    const spin = savedAnim.clips.find((c) => c.id === 'spin');
+    expect(spin.tracks[0].keys.find((k) => k.f === 6).v).toBe(45);
+    expect(mget().saveState).toBe('saved');
+
+    // Undo and redo move between the original 90° key and the 45° key.
+    modelUndo();
+    expect(Number(sampledChannels(mget())['joint:base.rx'].toFixed(4))).toBe(90);
+    modelRedo();
+    expect(Number(sampledChannels(mget())['joint:base.rx'].toFixed(4))).toBe(45);
+
+    // Playback advances one frame and wraps at the clip length.
+    setFrame(23);
+    setPlaying(true);
+    advanceFrame();
+    expect(mget().frame).toBe(0);
+    expect(mget().playing).toBe(true);
+    setPlaying(false);
+  });
+
+  it('edits the bind pose when no clip is selected and saves the rig sidecar', async () => {
+    served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('models/body.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
+    expect(await openModel('models/body.glb')).toBe(true);
+    expect(mget().anim).toBeNull();
+    expect(mget().clipId).toBeNull();
+    poseJointProps('base', { rx: 90 });
+    const s = mget();
+    expect(s.rig.skeleton.joints[0].bind.r.map((v) => Number(v.toFixed(4)))).toEqual([0.7071, 0, 0, 0.7071]);
+    expect(s.posed.bounds.max.map((v) => Number(v.toFixed(4)))).toEqual([0.25, 0, 2]);
+    await saveModel();
+    expect(writes.map((w) => w.path)).toEqual(['models/body.rig3d.json']);
+    expect(JSON.parse(writes[0].content).skeleton.joints[0].bind.r.map((v) => Number(v.toFixed(4)))).toEqual([0.7071, 0, 0, 0.7071]);
+  });
+
+  it('reloads an external rig or clip sidecar edit as one undoable step', async () => {
+    served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('models/body.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
+    served.set('models/body.anim3d.json', { text: JSON.stringify(anim3d([cleanSpinClip()]), null, 2) });
+    await openModel('models/body.glb');
+    const rig = barRig();
+    rig.skeleton.joints[0].name = 'Base Renamed';
+    served.set('models/body.rig3d.json', { text: JSON.stringify(rig, null, 2) });
+    expect(await onModelFs('models/body.rig3d.json')).toBe(true);
+    let s = mget();
+    expect(s.rig.skeleton.joints[0].name).toBe('Base Renamed');
+    expect(s.past.length).toBe(1);
+    expect(await onModelFs('models/body.rig3d.json')).toBe(false);
+    modelUndo();
+    expect(mget().rig.skeleton.joints[0].name).toBe('Base');
+
+    const anim = anim3d([cleanSpinClip(), bendClip()]);
+    served.set('models/body.anim3d.json', { text: JSON.stringify(anim, null, 2) });
+    expect(await onModelFs('models/body.anim3d.json')).toBe(true);
+    s = mget();
+    expect(s.anim.clips.map((c) => c.id)).toEqual(['spin', 'bend']);
+    expect(s.clipId).toBe('spin');
   });
 
   it('commits plain document edits with shared validation usable in the browser', () => {

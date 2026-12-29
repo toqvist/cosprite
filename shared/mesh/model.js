@@ -132,6 +132,60 @@ export function meshBounds(primitives) {
   return { min, max, size, center };
 }
 
+/** Editable local TRS of a node. A node with `matrix` is decomposed so edits can write TRS fields. */
+export function nodeTRS(node) {
+  if (!node || typeof node !== 'object') throw new MeshError('bad-node', 'node does not exist');
+  if (Array.isArray(node.matrix) && node.matrix.length === 16) return decomposeTRS(Float64Array.from(node.matrix));
+  return {
+    translation: node.translation ? [...node.translation] : [0, 0, 0],
+    rotation: node.rotation ? [...node.rotation] : [0, 0, 0, 1],
+    scale: node.scale ? [...node.scale] : [1, 1, 1],
+  };
+}
+
+/**
+ * Copy of a glTF document with one node's local TRS patched. Only the nodes array and the edited
+ * node are cloned, so history snapshots share the rest of the document. A `matrix` node becomes
+ * TRS on its first edit.
+ */
+export function setNodeTRS(json, index, patch = {}) {
+  const nodes = json?.nodes || [];
+  if (!Number.isInteger(index) || index < 0 || index >= nodes.length) {
+    throw new MeshError('bad-node', `node ${index} does not exist`);
+  }
+  const base = nodeTRS(nodes[index]);
+  const pick = (value, fallback, len, name) => {
+    if (value == null) return fallback;
+    if (!Array.isArray(value) || value.length !== len || value.some((v) => !Number.isFinite(Number(v)))) {
+      throw new MeshError('bad-transform', `${name} must be ${len} finite numbers`);
+    }
+    return value.map(Number);
+  };
+  const translation = pick(patch.translation, base.translation, 3, 'translation');
+  const rotation = pick(patch.rotation, base.rotation, 4, 'rotation');
+  const qlen = Math.hypot(...rotation);
+  const normalized = qlen > 0 ? rotation.map((v) => v / qlen) : [0, 0, 0, 1];
+  const scale = pick(patch.scale, base.scale, 3, 'scale');
+  const node = { ...nodes[index], translation, rotation: normalized, scale };
+  delete node.matrix;
+  return { ...json, nodes: nodes.map((n, i) => (i === index ? node : n)) };
+}
+
+/** World-space bounds of the primitives that belong to the given node indices. */
+export function boundsForNodes(model, indices) {
+  const set = indices instanceof Set ? indices : new Set(indices || []);
+  return meshBounds((model?.primitives || []).filter((p) => set.has(p.nodeIndex)));
+}
+
+/** Serialize an editable glTF document as `.glb` bytes or `.gltf` text. */
+export function serializeMesh(doc, { format = 'glb', bin = null } = {}) {
+  if (format === 'gltf') return stringifyGLTF(doc);
+  if (format !== 'glb') throw new MeshError('bad-format', `unknown mesh format "${format}" (use glb or gltf)`);
+  const copy = JSON.parse(JSON.stringify(doc));
+  if (copy.buffers?.length === 1 && bin) delete copy.buffers[0].uri;
+  return serializeGLB(copy, bin);
+}
+
 export function meshStats(model) {
   const prims = model.primitives || [];
   let vertices = 0, triangles = 0;

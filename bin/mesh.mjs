@@ -2,7 +2,8 @@
 // CLI for agents (and humans) to inspect, validate and render glTF 2.0 meshes.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadMeshFromFile } from '../shared/mesh/io.js';
+import { loadMeshFromFile, writeMeshDocument } from '../shared/mesh/io.js';
+import { transformMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { renderFourView, renderTurntable, VIEW_ORDER } from '../shared/mesh/render.js';
 
@@ -23,6 +24,8 @@ const help = `mesh <command>
            [--size S] [--background transparent|#rrggbb] [--wireframe]
            Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
            --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
+  transform <in.glb|gltf> [out] [--scale S|x,y,z] [--rotate rx,ry,rz] [--translate x,y,z]
+            [--pivot origin|feet|center]      out defaults to in; format follows the output extension
   help
 
 Only glTF 2.0 .glb and .gltf files are supported. Render previews to .studio/tmp/ so they stay out
@@ -118,6 +121,31 @@ if (cmd === 'info') {
   } catch (e) {
     die(`error: ${e.message}`);
   }
+} else if (cmd === 'transform') {
+  const file = pos[0] || die(help);
+  const out = pos[1] || file;
+  if (!/\.(glb|gltf)$/i.test(out)) die('error: output must be .glb or .gltf');
+  const vecFlag = (name) => {
+    const v = flags[name];
+    if (v == null || v === true) return undefined;
+    const parts = String(v).split(',').map((s) => Number(s.trim()));
+    if (parts.length === 1 && Number.isFinite(parts[0])) return parts[0];
+    if (parts.length === 3 && parts.every(Number.isFinite)) return parts;
+    return die(`error: --${name} must be a number or three numbers x,y,z`);
+  };
+  let model;
+  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  const pivot = flags.pivot && flags.pivot !== true ? String(flags.pivot) : 'origin';
+  let doc;
+  try {
+    doc = transformMesh(model, { scale: vecFlag('scale'), rotate: vecFlag('rotate'), translate: vecFlag('translate'), pivot });
+  } catch (e) { die(`error: ${e.message}`); }
+  const format = path.extname(out).toLowerCase() === '.gltf' ? 'gltf' : 'glb';
+  try {
+    writeMeshDocument(out, doc, { format, bin: model.bin, buffers: model.buffers });
+    const after = loadMeshFromFile(out);
+    console.log(`wrote ${out}: bounds size ${vec(after.bounds?.size)}  min (${vec(after.bounds?.min)})  max (${vec(after.bounds?.max)})`);
+  } catch (e) { die(`error: ${e.message}`); }
 } else {
   die(help);
 }

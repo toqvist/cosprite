@@ -36,6 +36,8 @@ Run from the project folder; add `--json` for structured output.
 {{MESH}} info <model.glb> [--json]
 {{MESH}} validate <model.glb> [--watertight] [--json]
 {{MESH}} render <model.glb> .studio/tmp/<name>.png [--size 512] [--views four] [--wireframe]
+{{MESH}} transform <model.glb> [out.glb|out.gltf] [--scale S|x,y,z] [--rotate x,y,z] \
+          [--translate x,y,z] [--pivot origin|feet|center]
 ```
 
 1. **`info`** prints bounds, size, pivot offset, triangle and vertex counts, nodes, materials,
@@ -71,7 +73,8 @@ side, that the model stands on its pivot at the bottom, that the front faces the
 
 Do not hand-edit binary `.glb` chunks or patch geometry in the editor without a reason. Prefer
 the authoring source or re-export from it with the right scale, origin and normals. Small
-transforms can be applied through the shared library (`transformMesh`) by later tooling; the
+transforms go through `mesh.mjs transform` (scale, rotate in degrees, translate, and pivot
+`origin|feet|center`); it rewrites the glTF and turns root `matrix` nodes into TRS. The
 `info` and `validate` checks are the acceptance gate for any mesh you import or generate.
 
 Keep preview renders in `.studio/tmp/` so they do not clutter the user's asset browser. Render

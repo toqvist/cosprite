@@ -380,6 +380,37 @@ export function defaultMaterial() {
   return { ...DEFAULT_MATERIAL, baseColorFactor: [...DEFAULT_MATERIAL.baseColorFactor], textureIndices: [] };
 }
 
+/** Euler XYZ angles in radians from a GLB quaternion, matching the rotation order `trsMatrix` builds. */
+export function quatToEuler(q) {
+  let [x, y, z, w] = q;
+  const len = Math.hypot(x, y, z, w);
+  if (len > 0) { x /= len; y /= len; z /= len; w /= len; } else { x = y = z = 0; w = 1; }
+  const m00 = 1 - 2 * (y * y + z * z);
+  const m01 = 2 * (x * y - w * z);
+  const m02 = 2 * (x * z + w * y);
+  const m10 = 2 * (x * y + w * z);
+  const m11 = 1 - 2 * (x * x + z * z);
+  const m12 = 2 * (y * z - w * x);
+  const m22 = 1 - 2 * (x * x + y * y);
+  const ey = Math.asin(Math.max(-1, Math.min(1, m02)));
+  if (Math.abs(m02) > 1 - 1e-9) return [Math.atan2(m10, m11), ey, 0];
+  return [Math.atan2(-m12, m22), ey, Math.atan2(-m01, m00)];
+}
+
+/** Quaternion `[x,y,z,w]` from Euler XYZ angles in radians (rotation order X then Y then Z). */
+export function eulerToQuat(euler) {
+  const [ex, ey, ez] = euler || [0, 0, 0];
+  const c1 = Math.cos(ex / 2), s1 = Math.sin(ex / 2);
+  const c2 = Math.cos(ey / 2), s2 = Math.sin(ey / 2);
+  const c3 = Math.cos(ez / 2), s3 = Math.sin(ez / 2);
+  return [
+    s1 * c2 * c3 + c1 * s2 * s3,
+    c1 * s2 * c3 - s1 * c2 * s3,
+    c1 * c2 * s3 + s1 * s2 * c3,
+    c1 * c2 * c3 - s1 * s2 * s3,
+  ];
+}
+
 /** Decompose a TRS matrix (column-major 4×4) back into translation, quaternion and scale. */
 export function decomposeTRS(m) {
   const clean = (v) => { const r = Number(v.toFixed(12)); return Object.is(r, -0) ? 0 : r; };

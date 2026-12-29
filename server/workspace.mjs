@@ -188,6 +188,8 @@ node "${meshCli}" info     <model.glb|gltf> [--json]                  # bounds, 
 node "${meshCli}" validate <model.glb|gltf> [--watertight] [--json]   # exits 1 on errors
 node "${meshCli}" render   <model.glb|gltf> [out.png] [--views four|front,right,back,left]
                            [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
+node "${meshCli}" transform <model.glb|gltf> [out] [--scale S|x,y,z] [--rotate x,y,z]
+                           [--translate x,y,z] [--pivot origin|feet|center]
 \`\`\`
 Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
 extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /

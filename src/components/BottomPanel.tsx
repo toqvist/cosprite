@@ -5,6 +5,7 @@ import Timeline from './Timeline';
 import AssetDrawer from './AssetBrowser';
 import * as A from '../actions';
 import { stepZoom } from './SpriteCanvas';
+import { useM } from '../model3d/mstore';
 
 /**
  * One docked panel under the canvas. Its tab strip is always visible: click a tab to open the
@@ -17,12 +18,15 @@ export default function BottomPanel() {
   const doc = useStore((s) => s.doc), scene = useStore((s) => s.scene);
   const frame = useStore((s) => s.frame), playing = useStore((s) => s.playing);
   const zoom = useStore((s) => s.zoom);
-  const saveState = useStore((s) => (s.view === 'sprite' ? s.saveState : s.sceneSaveState));
+  const msave = useM((s) => s.saveState), mmodel = useM((s) => s.model);
+  const saveState0 = useStore((s) => (s.view === 'sprite' ? s.saveState : s.sceneSaveState));
+  const saveState = view === 'model' ? msave : saveState0;
   const tree = useStore((s) => s.tree);
   const hasTimeline = view === 'sprite' && !!doc;
   const cur = hasTimeline ? tab : 'assets';
   const count = countAssets(tree);
   const facts = view === 'sprite' && doc ? `${doc.width}×${doc.height} px · ${doc.layers.length} layer${doc.layers.length > 1 ? 's' : ''}`
+    : view === 'model' && mmodel ? `${mmodel.stats.triangles.toLocaleString()} triangles${mmodel.bounds ? ` · ${mmodel.bounds.size.map((v) => Number(v.toFixed(2))).join(' × ')}` : ''}`
     : view === 'scene' && scene ? `${scene.viewport.width}×${scene.viewport.height} · ${scene.objects.length} objects` : '';
 
   const tabBtn = (id: 'timeline' | 'assets', label: string, icon: React.ReactNode, extra?: React.ReactNode, kbd?: string) => (
@@ -69,6 +73,6 @@ export default function BottomPanel() {
 
 function countAssets(nodes: any[]): number {
   let n = 0;
-  for (const x of nodes) { if (x.type === 'file' && (x.kind === 'sprite' || x.kind === 'scene' || x.kind === 'vector' || x.kind === 'image')) n++; if (x.children) n += countAssets(x.children); }
+  for (const x of nodes) { if (x.type === 'file' && (x.kind === 'sprite' || x.kind === 'scene' || x.kind === 'vector' || x.kind === 'image' || x.kind === 'model')) n++; if (x.children) n += countAssets(x.children); }
   return n;
 }

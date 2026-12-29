@@ -2,7 +2,7 @@
 import {
   MeshError, parseMesh, resolveBuffers, resolveImages, readAccessor, computeWorldMatrices, nodePaths,
   rootNodes, extractMaterials, linkMaterialTextures, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
-  decomposeTRS, transformPoint, normalMatrix, transformNormal, serializeGLB, stringifyGLTF,
+  decomposeTRS, transformPoint, normalMatrix, transformNormalPreserveLength, serializeGLB, stringifyGLTF,
 } from './gltf.js';
 
 /**
@@ -93,7 +93,7 @@ export function loadMesh(input, opts = {}) {
       const p = transformPoint(fallbackWorld, localPos);
       outP[i * 3] = p[0]; outP[i * 3 + 1] = p[1]; outP[i * 3 + 2] = p[2];
       if (outN && localNormals) {
-        const n = transformNormal(normalMatrix(fallbackWorld), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+        const n = transformNormalPreserveLength(normalMatrix(fallbackWorld), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
         outN[i * 3] = n[0]; outN[i * 3 + 1] = n[1]; outN[i * 3 + 2] = n[2];
       }
       return;
@@ -108,7 +108,7 @@ export function loadMesh(input, opts = {}) {
     const p = transformPoint(M, localPos);
     outP[i * 3] = p[0]; outP[i * 3 + 1] = p[1]; outP[i * 3 + 2] = p[2];
     if (outN && localNormals) {
-      const n = transformNormal(normalMatrix(M), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+      const n = transformNormalPreserveLength(normalMatrix(M), [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
       outN[i * 3] = n[0]; outN[i * 3 + 1] = n[1]; outN[i * 3 + 2] = n[2];
     }
   }
@@ -165,7 +165,7 @@ export function loadMesh(input, opts = {}) {
         }
         if (localNormals) {
           for (let i = 0; i < vertexCount; i++) {
-            const n = transformNormal(n3, [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
+            const n = transformNormalPreserveLength(n3, [localNormals[i * 3], localNormals[i * 3 + 1], localNormals[i * 3 + 2]]);
             normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
           }
         }

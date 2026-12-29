@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ENGINES } from '../../server/projects.mjs';
-import { serializeGLB, transformPoint, normalMatrix, transformNormal } from '../mesh/gltf.js';
+import { serializeGLB, transformPoint, normalMatrix, transformNormalPreserveLength } from '../mesh/gltf.js';
 import { loadMeshFromFile } from '../mesh/io.js';
 import { meshBounds } from '../mesh/model.js';
 import {
@@ -67,7 +67,7 @@ export function composeScene(sceneInput, ctx) {
       if (prim.normals) {
         normals = new Float64Array(prim.normals.length);
         for (let i = 0; i + 2 < prim.normals.length; i += 3) {
-          const n = transformNormal(n3, [prim.normals[i], prim.normals[i + 1], prim.normals[i + 2]]);
+          const n = transformNormalPreserveLength(n3, [prim.normals[i], prim.normals[i + 1], prim.normals[i + 2]]);
           normals[i] = n[0]; normals[i + 1] = n[1]; normals[i + 2] = n[2];
         }
       }

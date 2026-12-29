@@ -481,6 +481,23 @@ export function transformNormal(n3, n) {
   ];
 }
 
+/**
+ * Transform a normal by an inverse-transpose normal matrix and restore the input normal's length,
+ * removing the length change introduced by scale. Malformed non-unit source normals keep their
+ * length so validation can still report them.
+ */
+export function transformNormalPreserveLength(n3, n) {
+  const [x, y, z] = n;
+  const rx = n3[0] * x + n3[1] * y + n3[2] * z;
+  const ry = n3[3] * x + n3[4] * y + n3[5] * z;
+  const rz = n3[6] * x + n3[7] * y + n3[8] * z;
+  const srcLen = Math.hypot(x, y, z);
+  const dstLen = Math.hypot(rx, ry, rz);
+  if (!(srcLen > 0 && dstLen > 0)) return [rx, ry, rz];
+  const scale = srcLen / dstLen;
+  return [rx * scale, ry * scale, rz * scale];
+}
+
 // ---------------------------------------------------------------------------------------
 // Materials
 

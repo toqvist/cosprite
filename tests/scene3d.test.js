@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { loadMesh } from '../shared/mesh/model.js';
+import { validateMesh } from '../shared/mesh/validate.js';
 import {
   SCENE3D_FORMAT, Scene3dError, createScene3d, parseScene3d, stringifyScene3d, normalizeRef,
   validateScene3d, describeScene3d,
@@ -402,6 +403,31 @@ describe('scene3d composition and export', () => {
     expect(parsed.bounds.min).toEqual([-1, 0, -1]);
     expect(parsed.bounds.max).toEqual([1, 2, 1]);
     expect(parsed.bounds.size).toEqual([2, 2, 2]);
+  });
+
+  it('exports unit normals for non-unit and non-uniform instance scales that pass mesh validation', () => {
+    const { dir, file } = makeProject((s) => {
+      s.instances[0].transform = { p: [0, 0, 0], r: [0, 0, 0, 1], s: [2, 0.5, 3] };
+      s.instances[1].transform = { p: [3, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [0.5, 2, 1] };
+    });
+    const out = path.join(dir, 'scaled.glb');
+    const report = exportScene(file, out);
+    expect(report.ok).toBe(true);
+    const model = loadMesh(fs.readFileSync(out));
+    const validation = validateMesh(model);
+    expect(validation.ok).toBe(true);
+    expect(validation.errors).toEqual([]);
+    for (const prim of model.primitives) {
+      for (let i = 0; i < prim.normals.length; i += 3) {
+        expect(Math.hypot(prim.normals[i], prim.normals[i + 1], prim.normals[i + 2])).toBeCloseTo(1, 5);
+      }
+    }
+    const composed = composeScene(parseScene3d(fs.readFileSync(file, 'utf8')), sceneContext(file));
+    for (const prim of composed.primitives) {
+      for (let i = 0; i < prim.normals.length; i += 3) {
+        expect(Math.hypot(prim.normals[i], prim.normals[i + 1], prim.normals[i + 2])).toBeCloseTo(1, 5);
+      }
+    }
   });
 
   it('writes a single GLB file deterministically and rejects invalid scenes without writing', () => {

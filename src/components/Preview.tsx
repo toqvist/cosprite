@@ -162,7 +162,7 @@ function PreviewBody({ path, kind, close }: { path: string; kind: AssetKind; clo
         <button className="btn" onClick={() => api.post('/api/reveal', { path })}><I.folder size={14} />Show in Finder</button>
         <button className="btn" onClick={() => { addRef(path, true); close(); }}><I.sparkle size={14} />Use in chat</button>
         {extra}
-        {(kind === 'sprite' || kind === 'scene') && <button className="btn primary" onClick={() => { close(); openPath(path); set({ assetsFull: false }); }}>Open</button>}
+        {(kind === 'sprite' || kind === 'scene' || (kind === 'model' && /\.(glb|gltf)$/i.test(path))) && <button className="btn primary" onClick={() => { close(); openPath(path); set({ assetsFull: false }); }}>Open</button>}
       </div>
     </div>
   );

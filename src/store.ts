@@ -1,13 +1,14 @@
 import { create } from 'zustand';
-import { api, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
+import { api, bytesToBase64, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
 import { parseSprite, stringifySprite, fromHex, createSprite, createScene } from '../shared/spritefmt.js';
 import type { SpriteDoc, Rect } from './lib/ops';
 import { withCel } from './lib/ops';
 import { sampleFilm, FILM_DISMISSED_KEY } from './lib/firstOpen';
 import { openVector, onVectorFs, vundo, vredo, vget, setVectorToast } from './vector/vstore';
+import { openModel, onModelFs, modelUndo, modelRedo, mget, saveModel, flushModelSave, setModelToast } from './model3d/mstore';
 
 export type Tool = 'pencil' | 'eraser' | 'fill' | 'line' | 'rect' | 'ellipse' | 'picker' | 'select' | 'move' | 'hand';
-export type View = 'sprite' | 'scene' | 'vector' | 'image';
+export type View = 'sprite' | 'scene' | 'vector' | 'image' | 'model';
 
 export interface SceneObject {
   id: string; name: string; sprite: string; x: number; y: number; scale: number; flipX: boolean; flipY: boolean;
@@ -96,6 +97,7 @@ export function toggleBottom(tab: 'timeline' | 'assets', force?: boolean) {
 
 export function toast(text: string) { set({ toast: { text, id: Date.now() } }); }
 setVectorToast(toast);
+setModelToast(toast);
 
 // ---------------------------------------------------------------------------------------
 // Workspace
@@ -129,10 +131,13 @@ export async function boot(): Promise<{ film: string | null } | undefined> {
   if (lastVector && all.some((n) => n.path === lastVector)) { try { await openVector(lastVector); } catch {} }
   const lastImage = safeLocal('lastImage');
   if (lastImage && all.some((n) => n.path === lastImage)) set({ imagePath: lastImage });
+  const lastModel = safeLocal('lastModel');
+  if (lastModel && all.some((n) => n.path === lastModel)) await openModel(lastModel);
   if (v === 'image') setView('image');
   else if (v === 'scene' && get().scene) setView('scene');
   else if (v === 'vector' && vget().doc) setView('vector');
-  else if (v) saveLocal('view', v === 'vector' ? 'sprite' : v);
+  else if (v === 'model' && mget().doc) setView('model');
+  else if (v) saveLocal('view', v === 'vector' || v === 'model' ? 'sprite' : v);
   return { film };
 }
 
@@ -149,6 +154,7 @@ export async function openPath(path: string) {
   if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) return openImage(path);
   if (path.endsWith('.sprite.json')) return openSprite(path);
   if (path.endsWith('.scene.json')) return openScene(path);
+  if (/\.(glb|gltf)$/i.test(path)) { await openModel(path); setView('model'); return; }
 }
 
 export async function openSprite(path: string) {
@@ -194,6 +200,10 @@ export async function onFsEvent(ev: { event: string; path: string }) {
   if (['add', 'unlink', 'addDir', 'unlinkDir'].includes(ev.event)) refreshTree();
   else if (ev.event === 'change') refreshTree();
   if (ev.event === 'unlink' || ev.event === 'unlinkDir') return;
+  if (/\.(glb|gltf)$/i.test(ev.path)) {
+    if (await onModelFs(ev.path)) { set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } })); toast('Model updated on disk. ⌘Z to undo the change.'); }
+    return;
+  }
   if (ev.path.endsWith('.vector.json')) {
     if (await onVectorFs(ev.path)) { set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } })); toast('Drawing updated on disk. ⌘Z to undo the change.'); }
     return;
@@ -277,6 +287,7 @@ export const redraw = () => set((s) => ({ renderTick: s.renderTick + 1 }));
 export function undo() {
   const s = get();
   if (s.view === 'vector') return vundo();
+  if (s.view === 'model') return modelUndo();
   if (s.view === 'scene') return sceneUndo();
   if (!s.past.length || !s.doc) return;
   const doc = s.past[s.past.length - 1];
@@ -286,6 +297,7 @@ export function undo() {
 export function redo() {
   const s = get();
   if (s.view === 'vector') return vredo();
+  if (s.view === 'model') return modelRedo();
   if (s.view === 'scene') return sceneRedo();
   if (!s.future.length || !s.doc) return;
   const doc = s.future[0];
@@ -366,6 +378,25 @@ export async function newScene(dir: string, name: string, preset: { id: string; 
   await api.write(path, JSON.stringify(createScene(preset), null, 2) + '\n');
   await refreshTree();
   await openScene(path);
+}
+
+/** Import a dropped .glb/.gltf into the project's model folder and open it in the 3D tab. */
+export async function importModelFile(file: File) {
+  const name = (file.name || 'model.glb').trim().replace(/[\\/:*?"<>|]/g, '-');
+  const ext = name.toLowerCase().endsWith('.glb') ? '.glb' : name.toLowerCase().endsWith('.gltf') ? '.gltf' : '';
+  if (!ext) return toast('Only .glb and .gltf models can be imported');
+  const stem = name.slice(0, -ext.length) || 'model';
+  const folder = folderFor('model') || 'models';
+  const exists = new Set(flatten(get().tree).map((n) => n.path));
+  let rel = `${folder}/${stem}${ext}`;
+  for (let n = 2; exists.has(rel); n++) rel = `${folder}/${stem} ${n}${ext}`;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (ext === '.glb') await api.writeBinary(rel, bytesToBase64(bytes));
+  else await api.write(rel, new TextDecoder().decode(bytes));
+  await refreshTree();
+  await openModel(rel);
+  setView('model');
+  toast(`Imported ${rel}`);
 }
 
 // ---------------------------------------------------------------------------------------

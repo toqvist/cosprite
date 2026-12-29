@@ -488,6 +488,7 @@ select.btn { padding: 0 6px; }
 .presets button { padding: 8px 4px; border-radius: 6px; background: var(--bg-2); color: var(--muted); font-weight: 500; }
 .presets button.on { background: var(--primary); color: var(--on-primary); }
 .toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); z-index: 200; padding: 8px 12px; border-radius: 8px; background: #1E1E1E; box-shadow: var(--shadow); color: #fff; font-size: 12px; display: flex; gap: 8px; align-items: center; animation: rise .2s ease-out; }
+.toast.above-toolbar { bottom: 132px; }
 .toast svg { color: #7ee2a0 !important; }
 @keyframes rise { from { transform: translate(-50%, 8px); opacity: 0; } }
 .drop-hint { position: absolute; inset: 12px; border: 2px dashed var(--sel); border-radius: 12px; background: var(--sel-sub); color: var(--sel); z-index: 50; display: grid; place-items: center; font-size: 14px; font-weight: 600; pointer-events: none; }
@@ -784,6 +785,21 @@ button.tool-row:hover { background: var(--bg-2); }
 .model-view { position: relative; width: 100%; height: 100%; }
 .model-view canvas { display: block; cursor: grab; }
 .model-hint { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); font-size: 11px; color: var(--faint); pointer-events: none; }
+.model-stage { position: absolute; inset: 0; }
+.model-stage canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.model-stage canvas:active { cursor: grabbing; }
+.model-error .muted { max-width: 420px; user-select: text; }
+.model-toolbar .seg button { height: 28px; padding: 0 9px; font-size: 11.5px; }
+.tbar-btn.tbar-txt { width: auto; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; }
+.mside .mrow { gap: 5px; padding-right: 8px; }
+.mside .mrow .vicon { width: 18px; }
+.mside .mrow .lname { font-size: 12px; }
+.mside .row > label { width: 52px; }
+.num-field { padding: 0 5px; gap: 3px; }
+.num-field .k { width: 10px; color: var(--faint); }
+.num-field input[type=number] { -moz-appearance: textfield; appearance: textfield; }
+.num-field input[type=number]::-webkit-inner-spin-button,
+.num-field input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .text-view { width: 100%; height: 100%; overflow: auto; background: var(--bg); }
 .text-md { padding: 18px 24px; font-size: 13px; line-height: 1.6; user-select: text; }
 .code-view { margin: 0; padding: 12px 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.6; color: var(--text); user-select: text; }

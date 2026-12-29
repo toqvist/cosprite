@@ -1,0 +1,115 @@
+// The 3D viewport: interactive orbit camera over the shared normalised model, with the fixed
+// front/right/back/left views matching `bin/mesh.mjs render`, picking, grid/axes and selection.
+import React, { useEffect, useRef, useState } from 'react';
+import { useM, mget, mset } from './mstore';
+import { MM } from './lib';
+import { I } from '../components/Icons';
+
+export default function ModelCanvas() {
+  const path = useM((s) => s.path);
+  const doc = useM((s) => s.doc);
+  const model = useM((s) => s.model);
+  const error = useM((s) => s.error);
+  const view = useM((s) => s.view);
+  const wireframe = useM((s) => s.wireframe);
+  const grid = useM((s) => s.grid);
+  const axes = useM((s) => s.axes);
+  const fit = useM((s) => s.fit);
+  const sel = useM((s) => s.sel);
+  const host = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<any>(null);
+  const [ready, setReady] = useState(0);
+  const [glError, setGlError] = useState('');
+
+  // A fresh viewer per opened file keeps camera framing and the view preset predictable.
+  useEffect(() => {
+    if (!doc || !model || !host.current) return;
+    let cancelled = false;
+    let viewer: any = null;
+    setGlError('');
+    import('../lib/model3d').then(({ createViewer }) => {
+      if (cancelled || !host.current) return;
+      try { viewer = createViewer(host.current, { autoRotate: false }); }
+      catch (e) { setGlError(String((e as Error)?.message || e)); return; }
+      viewer.onPick = (hit: any, shift: boolean) => {
+        const st = mget();
+        if (!hit || hit.nodeIndex == null) { if (!shift) mset({ sel: [] }); return; }
+        const n = hit.nodeIndex as number;
+        mset({ sel: shift ? (st.sel.includes(n) ? st.sel.filter((x) => x !== n) : [...st.sel, n]) : [n] });
+      };
+      const st = mget();
+      viewer.setGrid(st.grid);
+      viewer.setAxes(st.axes);
+      viewer.setWireframe(st.wireframe);
+      viewer.setView(st.view);
+      viewerRef.current = viewer;
+      // handy from the browser console (and for automated UI checks), like window.cospriteVector
+      (window as any).cospriteModel = { get: mget, set: mset, viewer: () => viewerRef.current };
+      setReady((r) => r + 1);
+    }).catch((e) => setGlError(String((e as Error)?.message || e)));
+    return () => {
+      cancelled = true;
+      if (viewer) viewer.dispose();
+      if (viewerRef.current === viewer) viewerRef.current = null;
+    };
+  }, [path, !!doc]);
+
+  // Rebuild the three.js geometry whenever the document changes (a transform edit moves vertices).
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !model || !doc) return;
+    let cancelled = false;
+    import('./load').then(async ({ buildTHREEScene }) => {
+      const first = !viewer.content;
+      const { object, bounds } = await buildTHREEScene(model, { wireframe: mget().wireframe });
+      if (cancelled || viewerRef.current !== viewer) {
+        object.traverse((c: any) => { c.geometry?.dispose?.(); c.material?.dispose?.(); });
+        return;
+      }
+      viewer.setContent(object, { bounds, frame: first });
+    }).catch((e) => setGlError(String((e as Error)?.message || e)));
+    return () => { cancelled = true; };
+  }, [model, doc, ready]);
+
+  useEffect(() => { if (viewerRef.current?.content) viewerRef.current.setView(view); }, [view, ready]);
+  useEffect(() => { viewerRef.current?.setWireframe(wireframe); }, [wireframe, ready]);
+  useEffect(() => { viewerRef.current?.setGrid(grid); }, [grid, ready]);
+  useEffect(() => { viewerRef.current?.setAxes(axes); }, [axes, ready]);
+  useEffect(() => { if (fit) viewerRef.current?.frame(); }, [fit]);
+
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !model) return;
+    if (!sel.length) { viewer.setSelectionBox(null); return; }
+    const b = MM.boundsForNodes(model, sel);
+    viewer.setSelectionBox(b && Number.isFinite(b.min?.[0]) ? { min: b.min, max: b.max } : null);
+  }, [sel, model, ready]);
+
+  if (error) {
+    return (
+      <div className="empty model-error">
+        <div>
+          <I.closeCircle size={36} />
+          <h2>Can’t open this model</h2>
+          <p className="muted">{error}</p>
+        </div>
+      </div>
+    );
+  }
+  if (glError) {
+    return (
+      <div className="empty">
+        <div>
+          <I.closeCircle size={36} />
+          <h2>Can’t start the 3D view</h2>
+          <p className="muted">{glError}</p>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="model-stage" ref={host}>
+      {!ready && <span className="model-hint">Loading 3D view…</span>}
+    </div>
+  );
+}

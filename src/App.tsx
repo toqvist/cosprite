@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useStore, boot, onFsEvent, set, get, save, saveScene, undo, redo, fitZoom, toggleBottom } from './store';
+import { useStore, boot, onFsEvent, set, get, save, saveScene, undo, redo, fitZoom, toggleBottom, importModelFile } from './store';
 import { connectEvents, onEvent } from './lib/api';
 import SpriteCanvas, { isTyping, stepZoom } from './components/SpriteCanvas';
 import SceneComposer, { SceneBottomBar, SceneInspector } from './components/SceneComposer';
@@ -21,6 +21,10 @@ import VectorCanvas from './vector/VectorCanvas';
 import { ImageView } from './components/ImageView';
 import { VectorToolbar, VectorInspector, RigBar, exportVectorDialog } from './vector/VectorPanels';
 import { useV, saveVector } from './vector/vstore';
+import ModelCanvas from './model3d/ModelCanvas';
+import ModelInspector from './model3d/ModelInspector';
+import { ModelToolbar } from './model3d/ModelToolbar';
+import { useM, saveModel } from './model3d/mstore';
 
 const TOOL_KEYS: Record<string, Tool> = { b: 'pencil', p: 'pencil', e: 'eraser', g: 'fill', l: 'line', u: 'rect', o: 'ellipse', i: 'picker', m: 'select', v: 'move', h: 'hand' };
 
@@ -30,6 +34,7 @@ export default function App() {
   const bottomOpen = useStore((s) => s.bottomOpen), bottomTab = useStore((s) => s.bottomTab), rightOpen = useStore((s) => s.rightOpen), agentOpen = useStore((s) => s.agentOpen);
   const toast = useStore((s) => s.toast);
   const vdoc = useV((s) => s.doc);
+  const mdoc = useM((s) => s.doc), merror = useM((s) => s.error);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageW, setStageW] = useState(1200);
   const [hidden, setHidden] = useState(false);
@@ -75,7 +80,7 @@ export default function App() {
       if (isTyping(e)) return;
       if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
       if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } })); return; }
+      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } })); return; }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'e') { e.preventDefault(); if (s.view === 'sprite') exportDialog(); if (s.view === 'vector') exportVectorDialog(); return; }
       if (e.key === 'Tab' && !mod) { e.preventDefault(); setHidden((h) => !h); return; }
       if (e.key === '?') { shortcutsDialog(); return; }
@@ -127,7 +132,7 @@ export default function App() {
   }, []);
 
   const showRight = rightOpen && !hidden && stageW >= 420;
-  const hasDoc = view === 'image' || (view === 'sprite' && !!doc) || (view === 'scene' && !!scene) || (view === 'vector' && !!vdoc);
+  const hasDoc = view === 'image' || (view === 'sprite' && !!doc) || (view === 'scene' && !!scene) || (view === 'vector' && !!vdoc) || (view === 'model' && (!!mdoc || !!merror));
 
   return (
     <div className="app">
@@ -140,17 +145,18 @@ export default function App() {
             {view === 'sprite' && doc && <SpriteCanvas />}
             {view === 'scene' && scene && <SceneComposer />}
             {view === 'vector' && vdoc && <VectorCanvas />}
+            {view === 'model' && (mdoc || merror) && <ModelCanvas />}
             {view === 'image' && <ImageView />}
             {!hasDoc && (
               <div className="empty">
                 <div>
                   {booted && booted !== 'ok' ? <><I.closeCircle size={36} /><h2>Can’t reach the cosprite server</h2><p className="muted">{booted}</p></> : <>
-                    <I.sprite size={36} />
-                    <h2>{view === 'sprite' ? 'Open or create a sprite' : view === 'vector' ? 'Open or create a vector drawing' : 'Open or create a scene'}</h2>
-                    <p className="muted" style={{ marginBottom: 16 }}>Open Assets, drop a PNG anywhere, or ask Claude to draw one.</p>
+                    {view === 'model' ? <I.cube size={36} /> : <I.sprite size={36} />}
+                    <h2>{view === 'sprite' ? 'Open or create a sprite' : view === 'vector' ? 'Open or create a vector drawing' : view === 'model' ? 'Open a 3D model' : 'Open or create a scene'}</h2>
+                    <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets, or drop a .glb or .gltf model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
                       <button className="btn" onClick={() => toggleBottom('assets', true)}>Browse assets</button>
-                      <button className="btn primary" onClick={() => newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite')}>New {view === 'vector' ? 'drawing' : view}</button>
+                      {view !== 'model' && <button className="btn primary" onClick={() => newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite')}>New {view === 'vector' ? 'drawing' : view}</button>}
                     </div>
                   </>}
                 </div>
@@ -159,8 +165,9 @@ export default function App() {
             {!hidden && view === 'sprite' && doc && <ToolRail />}
             {!hidden && view === 'vector' && vdoc && <VectorToolbar />}
             {!hidden && view === 'vector' && vdoc && vdoc.rig && <RigBar />}
+            {!hidden && view === 'model' && mdoc && <ModelToolbar />}
             {!hidden && view === 'scene' && scene && <SceneBottomBar />}
-            {!hidden && hasDoc && view !== 'vector' && view !== 'image' && <ZoomControl />}
+            {!hidden && hasDoc && view !== 'vector' && view !== 'image' && view !== 'model' && <ZoomControl />}
             {!hidden && film && <FilmCard path={film} onClose={dismissFilm} />}
             {!hidden && !agentOpen && <button className="float-toggle left" onClick={() => { set({ agentOpen: true }); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 60); }} title="Show the chat (⌘J)" aria-label="Show the chat"><I.sidebarLeft size={16} /></button>}
             {!hidden && !rightOpen && view !== 'image' && hasDoc && <button className="float-toggle right" onClick={() => set({ rightOpen: true })} title="Show layers & properties (⌘2)" aria-label="Show layers and properties"><I.sidebarRight size={16} /></button>}
@@ -171,8 +178,9 @@ export default function App() {
         {showRight && view === 'sprite' && doc && <Inspector />}
         {showRight && view === 'scene' && scene && <SceneInspector />}
         {showRight && view === 'vector' && vdoc && <VectorInspector />}
+        {showRight && view === 'model' && mdoc && <ModelInspector />}
       </div>
-      {toast && <div className="toast" key={toast.id}><I.checkCircle size={16} style={{ color: 'var(--green)' }} />{toast.text}</div>}
+      {toast && <div className={'toast' + (view === 'model' ? ' above-toolbar' : '')} key={toast.id}><I.checkCircle size={16} style={{ color: 'var(--green)' }} />{toast.text}</div>}
       <GenJobs />
       <Tour />
       <MenuHost />
@@ -195,6 +203,7 @@ function StageDrop() {
       if (inAgent(e) || !e.dataTransfer?.files.length) return;
       e.preventDefault();
       for (const f of Array.from(e.dataTransfer.files)) {
+        if (/\.(glb|gltf)$/i.test(f.name)) { await importModelFile(f); continue; }
         if (get().view === 'vector') { const V = await import('./vector/vops'); if (/svg/.test(f.type) || f.name.endsWith('.svg')) await V.importSVGFile(f); else if (f.type.startsWith('image/')) await V.traceFile(f, { colors: 8, detail: 5, dropBackground: true }); continue; }
         if (f.type.startsWith('image/')) await A.importImage(f);
       }
@@ -202,5 +211,5 @@ function StageDrop() {
     window.addEventListener('dragenter', enter); window.addEventListener('dragleave', leave); window.addEventListener('dragover', over); window.addEventListener('drop', drop);
     return () => { window.removeEventListener('dragenter', enter); window.removeEventListener('dragleave', leave); window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
   }, []);
-  return on ? <div className="drop-hint">{get().view === 'vector' ? 'Drop an SVG to import it, or a picture to trace it' : 'Drop to import as a new sprite'}</div> : null;
+  return on ? <div className="drop-hint">{get().view === 'model' ? 'Drop a .glb or .gltf model to import it' : get().view === 'vector' ? 'Drop an SVG to import it, or a picture to trace it' : 'Drop to import as a new sprite'}</div> : null;
 }

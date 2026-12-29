@@ -1,7 +1,7 @@
 // Node-only file helpers for the mesh library and CLI.
 import fs from 'node:fs';
 import path from 'node:path';
-import { MeshError } from './gltf.js';
+import { MeshError, serializeGLB, stringifyGLTF } from './gltf.js';
 import { loadMesh, writeMesh } from './model.js';
 
 /** `'glb'`, `'gltf'` or null from a file extension. */
@@ -39,6 +39,50 @@ export function loadMeshFromFile(file) {
   model.file = file;
   model.format = kind;
   return model;
+}
+
+/**
+ * Write an editable glTF document as `.glb` or `.gltf`. `buffers` are the resolved buffer bytes
+ * (from a loaded model); `bin` is an optional GLB BIN chunk. External `.gltf` buffers are copied
+ * beside the output when the output folder differs, and a buffer without a URI gets a sibling
+ * `.bin`, so the written file always loads on its own.
+ */
+export function writeMeshDocument(file, doc, { format = meshKind(file), bin = null, buffers = null } = {}) {
+  const abs = path.resolve(file);
+  const dir = path.dirname(abs);
+  fs.mkdirSync(dir, { recursive: true });
+  const outDoc = JSON.parse(JSON.stringify(doc));
+  const resolved = buffers || [];
+  if (format === 'glb') {
+    if ((outDoc.buffers || []).length > 1) throw new MeshError('multi-buffer', 'GLB output supports a single buffer');
+    let chunk = bin;
+    if (outDoc.buffers?.length === 1) {
+      if (!chunk) chunk = resolved[0];
+      if (!chunk) throw new MeshError('missing-buffer', 'cannot write GLB: buffer bytes are missing');
+      delete outDoc.buffers[0].uri;
+    }
+    fs.writeFileSync(abs, serializeGLB(outDoc, chunk || null));
+    return abs;
+  }
+  if (format !== 'gltf') throw new MeshError('bad-format', `unknown mesh format "${format}" (use glb or gltf)`);
+  const stem = path.basename(abs).replace(/\.gltf$/i, '');
+  (outDoc.buffers || []).forEach((b, i) => {
+    if (!b.uri) {
+      const bytes = resolved[i] || (outDoc.buffers.length === 1 ? bin : null);
+      if (!bytes) throw new MeshError('missing-buffer', `buffer ${i} has no data to write`);
+      const name = outDoc.buffers.length === 1 ? `${stem}.bin` : `${stem}.${i}.bin`;
+      fs.writeFileSync(path.join(dir, name), bytes);
+      b.uri = name;
+    } else if (!b.uri.startsWith('data:')) {
+      const bytes = resolved[i];
+      if (!bytes) return;
+      const target = resolveRelative(dir, decodeURIComponent(b.uri));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bytes);
+    }
+  });
+  fs.writeFileSync(abs, stringifyGLTF(outDoc));
+  return abs;
 }
 
 /** Write a model or glTF document; returns the written path. */

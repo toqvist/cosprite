@@ -1,5 +1,5 @@
-// 3D preview: glTF/GLB, OBJ and MagicaVoxel models in a small orbit viewer (drag to rotate,
-// scroll to zoom). Loaded on demand so three.js only downloads when someone previews a model.
+// Shared three.js viewer for the 3D tab and the small model preview dialog. Loaded on demand so
+// three.js only downloads when someone looks at a model.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -7,21 +7,229 @@ import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { api } from './api';
 import { readVox } from './formats';
 
-export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: string) => void): Promise<() => void> {
-  const W = host.clientWidth, H = host.clientHeight;
+export type ViewName = 'persp' | 'front' | 'right' | 'back' | 'left';
+
+// Camera positions for the four orthographic views used by bin/mesh.mjs render (glTF +Y up):
+// front looks from +Z toward -Z, right from +X, back from -Z, left from -X.
+const VIEW_DIRS: Record<Exclude<ViewName, 'persp'>, [number, number, number]> = {
+  front: [0, 0, 1],
+  right: [1, 0, 0],
+  back: [0, 0, -1],
+  left: [-1, 0, 0],
+};
+const PERSP_DIR: [number, number, number] = [1.3, 0.9, 1.6];
+
+export interface PickHit { nodeIndex: number | null; primitiveIndex: number | null }
+
+export interface Viewer {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  controls: OrbitControls;
+  content: THREE.Object3D | null;
+  view: ViewName;
+  wireframe: boolean;
+  gridVisible: boolean;
+  axesVisible: boolean;
+  onPick?: (hit: PickHit | null, shift: boolean) => void;
+  setContent(object: THREE.Object3D | null, opts?: { bounds?: { min: number[]; max: number[] } | null; frame?: boolean }): void;
+  setView(view: ViewName): void;
+  setWireframe(on: boolean): void;
+  setGrid(on: boolean): void;
+  setAxes(on: boolean): void;
+  setSelectionBox(bounds: { min: number[]; max: number[] } | null): void;
+  frame(): void;
+  dispose(): void;
+}
+
+const toBox = (b: { min: number[]; max: number[] }): THREE.Box3 =>
+  new THREE.Box3(new THREE.Vector3(b.min[0], b.min[1], b.min[2]), new THREE.Vector3(b.max[0], b.max[1], b.max[2]));
+
+const finiteBounds = (b: any): b is { min: number[]; max: number[] } =>
+  !!b && Array.isArray(b.min) && Array.isArray(b.max) &&
+  b.min.length === 3 && b.max.length === 3 &&
+  [...b.min, ...b.max].every((v) => typeof v === 'number' && Number.isFinite(v));
+
+function disposeObject(obj: THREE.Object3D) {
+  obj.traverse((c: any) => {
+    c.geometry?.dispose?.();
+    const m = c.material;
+    if (Array.isArray(m)) m.forEach((x) => x?.dispose?.());
+    else m?.dispose?.();
+  });
+}
+
+/** Create the renderer, lights, controls and reusable grid/axes helpers inside `host`. */
+export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } = {}): Viewer {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-  renderer.setPixelRatio(window.devicePixelRatio); renderer.setSize(W, H);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   host.appendChild(renderer.domElement);
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(40, W / H, 0.01, 5000);
   scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.6));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(3, 5, 4); scene.add(sun);
+  const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+  sun.position.set(3, 5, 4);
+  scene.add(sun);
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 5000);
   const controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.2;
-  renderer.domElement.addEventListener('pointerdown', () => { controls.autoRotate = false; }, { once: true });
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.autoRotate = !!opts.autoRotate;
+  controls.autoRotateSpeed = 1.2;
+  if (opts.autoRotate) renderer.domElement.addEventListener('pointerdown', () => { controls.autoRotate = false; }, { once: true });
 
+  const resize = () => {
+    const w = Math.max(1, host.clientWidth), h = Math.max(1, host.clientHeight);
+    renderer.setSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+  const ro = new ResizeObserver(resize);
+  ro.observe(host);
+  resize();
+
+  let bounds: { min: number[]; max: number[] } | null = null;
+  let box = new THREE.Box3();
+  let grid: THREE.GridHelper | null = null;
+  let axes: THREE.AxesHelper | null = null;
+  let selection: THREE.Box3Helper | null = null;
+  let content: THREE.Object3D | null = null;
+  let raf = 0;
+
+  const viewer: Viewer = {
+    renderer, scene, camera, controls,
+    content: null, view: 'persp', wireframe: false, gridVisible: false, axesVisible: false,
+    setContent(object, o = {}) {
+      if (content && content !== object) { scene.remove(content); disposeObject(content); }
+      content = object;
+      viewer.content = object;
+      if (object) scene.add(object);
+      if (o.bounds && finiteBounds(o.bounds)) {
+        bounds = { min: [...o.bounds.min], max: [...o.bounds.max] };
+      } else if (object) {
+        const b = new THREE.Box3().setFromObject(object);
+        if (!b.isEmpty() && b.min.toArray().every(Number.isFinite) && b.max.toArray().every(Number.isFinite)) {
+          bounds = { min: b.min.toArray(), max: b.max.toArray() };
+        } else bounds = null;
+      } else bounds = null;
+      rebuildHelpers();
+      if (o.frame) viewer.frame();
+    },
+    setView(view) {
+      viewer.view = view;
+      viewer.frame();
+    },
+    setWireframe(on) {
+      viewer.wireframe = !!on;
+      content?.traverse((c: any) => { if (c.isMesh && c.material && !Array.isArray(c.material)) c.material.wireframe = viewer.wireframe; });
+    },
+    setGrid(on) {
+      viewer.gridVisible = !!on;
+      if (grid) grid.visible = viewer.gridVisible;
+    },
+    setAxes(on) {
+      viewer.axesVisible = !!on;
+      if (axes) axes.visible = viewer.axesVisible;
+    },
+    setSelectionBox(b) {
+      if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
+      if (!b || !finiteBounds(b)) return;
+      selection = new THREE.Box3Helper(toBox(b), 0x0c8ce9);
+      (selection.material as any).depthTest = false;
+      selection.renderOrder = 5;
+      scene.add(selection);
+    },
+    frame() {
+      if (!bounds) return;
+      box = toBox(bounds);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z);
+      if (!(maxDim > 0) || !Number.isFinite(maxDim)) return;
+      const radius = Math.max(0.5 * Math.hypot(size.x, size.y, size.z), maxDim * 0.5, 1e-4);
+      const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+      const dist = (radius / Math.sin(halfFov)) * 1.15 * Math.max(1, 1 / Math.max(camera.aspect, 0.01));
+      const dir = viewer.view === 'persp' ? PERSP_DIR : VIEW_DIRS[viewer.view];
+      const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+      camera.position.set(center.x + (dir[0] / len) * dist, center.y + (dir[1] / len) * dist, center.z + (dir[2] / len) * dist);
+      camera.up.set(0, 1, 0);
+      camera.near = Math.max(radius / 1000, 0.0001);
+      camera.far = Math.max(dist + radius * 50, radius * 100);
+      camera.updateProjectionMatrix();
+      controls.target.copy(center);
+      controls.update();
+    },
+    dispose() {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onDown);
+      renderer.domElement.removeEventListener('pointerup', onUp);
+      if (content) { scene.remove(content); disposeObject(content); content = null; }
+      if (grid) { scene.remove(grid); grid.geometry.dispose(); (grid.material as any).dispose?.(); grid = null; }
+      if (axes) { scene.remove(axes); axes.geometry.dispose(); (axes.material as any).dispose?.(); axes = null; }
+      if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
+      controls.dispose();
+      renderer.dispose();
+      renderer.domElement.remove();
+    },
+  };
+
+  function rebuildHelpers() {
+    if (grid) { scene.remove(grid); grid.geometry.dispose(); (grid.material as any).dispose?.(); grid = null; }
+    if (axes) { scene.remove(axes); axes.geometry.dispose(); (axes.material as any).dispose?.(); axes = null; }
+    if (!bounds) return;
+    const b = toBox(bounds);
+    const size = b.getSize(new THREE.Vector3());
+    const center = b.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z) || 1;
+    const pow = Math.pow(10, Math.floor(Math.log10(maxDim)));
+    const step = Math.max(pow / 2, 1e-6);
+    const span = Math.max(step * 10, maxDim * 2);
+    const divisions = Math.max(2, Math.min(40, Math.round(span / step)));
+    grid = new THREE.GridHelper(span, divisions, 0x5a5a5a, 0x3a3a3a);
+    (grid.material as any).transparent = true;
+    (grid.material as any).opacity = 0.55;
+    grid.position.set(center.x, 0, center.z);
+    grid.visible = viewer.gridVisible;
+    scene.add(grid);
+    axes = new THREE.AxesHelper(Math.max(maxDim * 0.6, step));
+    axes.visible = viewer.axesVisible;
+    scene.add(axes);
+  }
+
+  // Picking: a click (not a drag) raycasts the content; the hit carries its glTF node index.
+  let down: { x: number; y: number } | null = null;
+  const raycaster = new THREE.Raycaster();
+  const onDown = (e: PointerEvent) => { down = { x: e.clientX, y: e.clientY }; };
+  const onUp = (e: PointerEvent) => {
+    if (!down) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    down = null;
+    if (moved > 4 || !viewer.onPick) return;
+    if (!content) { viewer.onPick(null, e.shiftKey); return; }
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(content.children, true);
+    const hit = hits.find((h: any) => h.object?.userData?.nodeIndex != null) || hits[0];
+    if (!hit) { viewer.onPick(null, e.shiftKey); return; }
+    const ud = (hit.object as any).userData || {};
+    viewer.onPick({ nodeIndex: ud.nodeIndex ?? null, primitiveIndex: ud.primitiveIndex ?? null }, e.shiftKey);
+  };
+  renderer.domElement.addEventListener('pointerdown', onDown);
+  renderer.domElement.addEventListener('pointerup', onUp);
+
+  const loop = () => { controls.update(); renderer.render(scene, camera); raf = requestAnimationFrame(loop); };
+  loop();
+  return viewer;
+}
+
+/** Preview dialog model viewer (glTF, OBJ, MagicaVoxel) with slow auto-rotation until touched. */
+export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: string) => void): Promise<() => void> {
+  const viewer = createViewer(host, { autoRotate: true });
   const ext = path.split('.').pop()!.toLowerCase();
   let obj: THREE.Object3D;
+  let bounds: { min: number[]; max: number[] } | null = null;
   if (ext === 'vox') {
     const v = await readVox(path);
     const geo = new THREE.BoxGeometry(1, 1, 1);
@@ -31,7 +239,7 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
     v.voxels.forEach((p, i) => { m.setPosition(p.x, p.z, -p.y); mesh.setMatrixAt(i, m); mesh.setColorAt(i, col.setHex(v.palette[(p.c - 1) & 255])); });
     mesh.computeBoundingBox?.(); mesh.computeBoundingSphere?.();
     obj = mesh;
-    (obj as any).__bounds = new THREE.Box3(new THREE.Vector3(-0.5, -0.5, -v.size[1] + 0.5), new THREE.Vector3(v.size[0] - 0.5, v.size[2] - 0.5, 0.5));
+    bounds = { min: [-0.5, -0.5, -v.size[1] + 0.5], max: [v.size[0] - 0.5, v.size[2] - 0.5, 0.5] };
     onInfo?.(`${v.size.join('×')} voxels · ${v.voxels.length} filled`);
   } else if (ext === 'obj') {
     obj = new OBJLoader().parse(await (await fetch(api.fileUrl(path, Date.now()))).text());
@@ -44,17 +252,21 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
       const clock = new THREE.Clock(); (obj as any).__tick = () => mixer.update(clock.getDelta());
     }
   }
-  scene.add(obj);
-  // frame the model
-  const box: THREE.Box3 = (obj as any).__bounds || new THREE.Box3().setFromObject(obj); const size = box.getSize(new THREE.Vector3()); const center = box.getCenter(new THREE.Vector3());
+  // Centre preview content on the origin so auto-rotation spins around the model.
+  const box = bounds ? toBox(bounds) : new THREE.Box3().setFromObject(obj);
+  const center = box.getCenter(new THREE.Vector3());
   obj.position.sub(center);
-  const r = Math.max(size.x, size.y, size.z) || 1;
-  camera.position.set(r * 1.3, r * 0.9, r * 1.6); camera.near = r / 100; camera.far = r * 100; camera.updateProjectionMatrix();
-  controls.target.set(0, 0, 0);
-  if (ext !== 'vox') { let tris = 0; obj.traverse((c: any) => { if (c.isMesh) tris += (c.geometry.index ? c.geometry.index.count : c.geometry.attributes.position.count) / 3; }); onInfo?.(`${Math.round(tris).toLocaleString()} triangles · ${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)}`); }
-
-  let raf = 0;
-  const loop = () => { controls.update(); (obj as any).__tick?.(); renderer.render(scene, camera); raf = requestAnimationFrame(loop); };
-  loop();
-  return () => { cancelAnimationFrame(raf); controls.dispose(); renderer.dispose(); renderer.domElement.remove(); };
+  const size = box.getSize(new THREE.Vector3());
+  if (bounds) bounds = { min: bounds.min.map((v, i) => v - [center.x, center.y, center.z][i]), max: bounds.max.map((v, i) => v - [center.x, center.y, center.z][i]) };
+  viewer.setContent(obj, { bounds: bounds || (box.isEmpty() ? null : { min: box.min.toArray().map((v, i) => v - [center.x, center.y, center.z][i]), max: box.max.toArray().map((v, i) => v - [center.x, center.y, center.z][i]) }), frame: true });
+  if (ext !== 'vox') {
+    let tris = 0;
+    obj.traverse((c: any) => { if (c.isMesh) tris += (c.geometry.index ? c.geometry.index.count : c.geometry.attributes.position.count) / 3; });
+    onInfo?.(`${Math.round(tris).toLocaleString()} triangles · ${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)}`);
+  }
+  const tick = () => { (obj as any).__tick?.(); };
+  let tickRaf = 0;
+  const pump = () => { tick(); tickRaf = requestAnimationFrame(pump); };
+  pump();
+  return () => { cancelAnimationFrame(tickRaf); viewer.dispose(); };
 }

@@ -9,6 +9,7 @@ import { uid } from '../../shared/spritefmt.js';
 import { addRef, useAgents } from '../agentStore';
 import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
+import { useM } from '../model3d/mstore';
 import { ASSET_KINDS } from '../lib/api';
 import { sheetImportDialog, generateInChat } from './Generate';
 
@@ -146,22 +147,27 @@ function flat(nodes: TreeNode[], out: TreeNode[] = []) { for (const n of nodes) 
 function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
   const spritePath = useStore((s) => s.spritePath), scenePath = useStore((s) => s.scenePath), view = useStore((s) => s.view), imagePath = useStore((s) => s.imagePath);
   const vpath = useV((s) => s.path);
+  const mpath = useM((s) => s.path);
   const touched = useStore((s) => s.agentTouched);
   const refs = useAgents((a) => a.refs);
   return (
     <div className="grid-assets">
       {items.map((n) => {
         const t = touched[n.path];
+        const activate = (e: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }) => {
+          const add = !!(e.shiftKey || e.metaKey || e.ctrlKey);
+          addRef(n.path, false, add);
+          if (add) return; // multi-select only collects references
+          if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json') || (n.kind === 'model' && /\.(glb|gltf)$/i.test(n.path))) { openPath(n.path); onOpen(); }
+          else previewAsset(n.path, n.kind); // everything else opens in its preview
+        };
         return (
-          <div key={n.path + (t || '')} className={'acard ' + ((view === 'sprite' ? spritePath : view === 'vector' ? vpath : view === 'image' ? imagePath : scenePath) === n.path ? 'sel ' : '') + (refs.includes(n.path) ? 'ref ' : '') + (t && Date.now() - t < 3000 ? 'touched' : '')} title={n.path}
+          <div key={n.path + (t || '')} className={'acard ' + ((view === 'sprite' ? spritePath : view === 'vector' ? vpath : view === 'model' ? mpath : view === 'image' ? imagePath : scenePath) === n.path ? 'sel ' : '') + (refs.includes(n.path) ? 'ref ' : '') + (t && Date.now() - t < 3000 ? 'touched' : '')} title={n.path}
+            role="button" tabIndex={0} aria-label={n.name}
             draggable={n.kind === 'sprite'} onDragStart={(e) => { e.dataTransfer.setData('application/x-sprite', n.path); e.dataTransfer.effectAllowed = 'copy'; }}
-            onClick={(e) => {
-              const add = e.shiftKey || e.metaKey || e.ctrlKey;
-              addRef(n.path, false, add);
-              if (add) return; // multi-select only collects references
-              if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json')) { openPath(n.path); onOpen(); }
-              else previewAsset(n.path, n.kind); // everything else opens in its preview
-            }} onContextMenu={(e) => fileMenu(e, n)}>
+            onClick={(e) => activate(e)}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(e); } }}
+            onContextMenu={(e) => fileMenu(e, n)}>
             <button className="aref" title="Use as reference in chat (⇧-click to add)" onClick={(e) => { e.stopPropagation(); addRef(n.path, true, e.shiftKey || e.metaKey || e.ctrlKey); }}><I.sparkle size={13} /></button>
             <div className={'athumb ' + (n.kind === 'audio' || n.kind === 'tracker' ? 'sound' : ['text', 'code', 'font', 'model', 'tilemap', 'palette'].includes(n.kind || '') ? 'plain' : 'checker')}>
               <AssetThumb path={n.path} kind={n.kind} />
@@ -179,7 +185,7 @@ function fileMenu(e: React.MouseEvent, n: TreeNode) {
   e.preventDefault();
   const ext = n.name.match(/(\.sprite\.json|\.scene\.json|\.[a-z0-9]+)$/i)?.[0] || '';
   openMenu(e, [
-    ...(n.kind === 'sprite' || n.kind === 'scene' || n.path.endsWith('.vector.json') ? [{ label: 'Open', onClick: () => openPath(n.path) }] : []),
+    ...(n.kind === 'sprite' || n.kind === 'scene' || n.path.endsWith('.vector.json') || (n.kind === 'model' && /\.(glb|gltf)$/i.test(n.path)) ? [{ label: 'Open', onClick: () => openPath(n.path) }] : []),
     ...(n.kind === 'sprite' ? [{ label: 'Add to current scene', onClick: () => { addSpriteToScene(n.path); setView('scene'); } }] : []),
     ...(n.kind === 'aseprite' ? [{ label: 'Import as sprite', onClick: async () => { const r = await api.post<{ path: string }>('/api/import-aseprite', { path: n.path }); await refreshTree(); openPath(r.path); } }] : []),
     ...(n.kind !== 'sprite' && n.kind !== 'scene' ? [{ label: 'Preview', onClick: () => previewAsset(n.path, n.kind) }] : []),

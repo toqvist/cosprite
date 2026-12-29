@@ -5,8 +5,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
-import { parseGLB, serializeGLB, MeshError } from '../shared/mesh/gltf.js';
-import { loadMesh, transformMesh, writeMesh } from '../shared/mesh/model.js';
+import { parseGLB, serializeGLB, MeshError, eulerToQuat, quatToEuler, trsMatrix } from '../shared/mesh/gltf.js';
+import { loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { renderFourView, renderTurntable, projectPoint, VIEW_ORDER } from '../shared/mesh/render.js';
@@ -293,6 +293,58 @@ describe('mesh transform and write helpers', () => {
     const moved = transformMesh(model, { pivot: 'feet' });
     expect(moved.nodes[0].translation.map((v) => Number(v.toFixed(6)))).toEqual([0, 0, 0]);
   });
+
+  it('edits one node TRS on a copy, decomposing matrix nodes and keeping other nodes intact', () => {
+    const doc = JSON.parse(cubeGLTF());
+    doc.nodes.push({ name: 'Empty' });
+    const edited = setNodeTRS(doc, 0, { translation: [2, 0, 0] });
+    expect(doc.nodes[0].translation).toBeUndefined(); // original untouched
+    expect(edited.nodes[0].translation).toEqual([2, 0, 0]);
+    expect(edited.nodes[1]).toBe(doc.nodes[1]);
+    const bounds = loadMesh(JSON.stringify(edited)).bounds;
+    expect(bounds.min.map((v) => Number(v.toFixed(6)))).toEqual([1.5, 0, -0.5]);
+    expect(bounds.max.map((v) => Number(v.toFixed(6)))).toEqual([2.5, 1, 0.5]);
+    // A matrix node is shown as TRS and converted on its first edit.
+    const m = trsMatrix([1, 2, 3], eulerToQuat([0, 0, Math.PI / 2]), [2, 2, 2]);
+    const matDoc = { ...JSON.parse(cubeGLTF()), nodes: [{ name: 'M', mesh: 0, matrix: Array.from(m) }] };
+    const trs = nodeTRS(matDoc.nodes[0]);
+    expect(trs.translation.map((v) => Number(v.toFixed(6)))).toEqual([1, 2, 3]);
+    expect(trs.scale.map((v) => Number(v.toFixed(6)))).toEqual([2, 2, 2]);
+    const converted = setNodeTRS(matDoc, 0, { translation: [4, 0, 0] });
+    expect(converted.nodes[0].matrix).toBeUndefined();
+    expect(converted.nodes[0].translation).toEqual([4, 0, 0]);
+    expect(converted.nodes[0].scale).toEqual([2, 2, 2]);
+    // Editing a missing node or with a non-finite value is refused.
+    expect(() => setNodeTRS(doc, 9, {})).toThrow(/node 9/);
+    expect(() => setNodeTRS(doc, 0, { scale: [1, NaN, 1] })).toThrow(/scale/);
+  });
+
+  it('reports bounds for selected nodes and serializes edited documents', () => {
+    const model = loadMesh(multiNodeGLB());
+    const baseOnly = boundsForNodes(model, [0]);
+    expect(baseOnly.min.map((v) => Number(v.toFixed(6)))).toEqual([1.5, 0, -0.5]);
+    expect(baseOnly.max.map((v) => Number(v.toFixed(6)))).toEqual([2.5, 1, 0.5]);
+    const both = boundsForNodes(model, [0, 1]);
+    expect(both.max.map((v) => Number(v.toFixed(6)))).toEqual([2.5, 3.5, 0.5]);
+    expect(boundsForNodes(model, [])).toBeNull();
+    const doc = JSON.parse(cubeGLTF());
+    const edited = setNodeTRS(doc, 0, { translation: [3, 0, 0] });
+    const text = serializeMesh(edited, { format: 'gltf' });
+    const reModel = loadMesh(text);
+    expect(reModel.bounds.min[0]).toBeCloseTo(2.5, 6);
+  });
+
+  it('converts between quaternions and Euler XYZ angles round-trip', () => {
+    for (const e of [[0, 0, 0], [Math.PI / 2, 0, 0], [0, Math.PI / 2, 0], [0, 0, Math.PI / 2], [0.3, -0.7, 1.1], [-0.2, 1.2, 0.4]]) {
+      const q = eulerToQuat(e);
+      const back = quatToEuler(q);
+      for (let i = 0; i < 3; i++) expect(back[i]).toBeCloseTo(e[i], 9);
+      // The quaternion must rotate points the same way as the TRS matrix helper.
+      const m = trsMatrix([0, 0, 0], q, [1, 1, 1]);
+      expect(Math.hypot(m[0], m[4], m[8])).toBeCloseTo(1, 9);
+    }
+    expect(eulerToQuat([0, 0, Math.PI / 2]).map((v) => Number(v.toFixed(6)))).toEqual([0, 0, 0.707107, 0.707107]);
+  });
 });
 
 describe('mesh CLI', () => {
@@ -396,5 +448,50 @@ describe('mesh CLI', () => {
     expect(help.stdout).toContain('validate');
     expect(help.stdout).toContain('render');
     expect(runCli([]).status).toBe(0);
+  });
+
+  it('transform scales, pivots and round-trips glb and gltf files', () => {
+    const dir = tmp();
+    const src = path.join(dir, 'cube.glb');
+    fs.writeFileSync(src, cubeGLB());
+    const scaled = path.join(dir, 'scaled.glb');
+    const r = runCli(['transform', src, scaled, '--scale', '2']);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('bounds size 2, 2, 2');
+    const scaledModel = loadMeshFromFile(scaled);
+    expect(scaledModel.bounds.size).toEqual([2, 2, 2]);
+    expect(scaledModel.stats.triangles).toBe(12);
+
+    // pivot feet moves the bottom centre to the origin: a cube raised 2 units drops back to y = 0.
+    const high = path.join(dir, 'high.glb');
+    fs.writeFileSync(high, cubeGLB({ translation: [0, 2, 0] }));
+    expect(loadMeshFromFile(high).bounds.min[1]).toBe(2);
+    const feet = path.join(dir, 'feet.gltf');
+    expect(runCli(['transform', high, feet, '--pivot', 'feet']).status).toBe(0);
+    const feetModel = loadMeshFromFile(feet);
+    expect(feetModel.bounds.min[1]).toBeCloseTo(0, 6);
+    expect(feetModel.bounds.size).toEqual([1, 1, 1]);
+    expect(fs.existsSync(path.join(dir, 'feet.bin'))).toBe(true); // .gltf got its sibling bin
+
+    // External-buffer .gltf -> .glb into a new folder -> .gltf again, re-parsing cleanly each time.
+    const { gltf, bin } = cubeExternalGLTF();
+    const ext = path.join(dir, 'src', 'ext.gltf');
+    fs.mkdirSync(path.dirname(ext), { recursive: true });
+    fs.writeFileSync(ext, gltf);
+    fs.writeFileSync(path.join(dir, 'src', 'cube.bin'), bin);
+    const outGlb = path.join(dir, 'out', 'nested', 'moved.glb');
+    expect(runCli(['transform', ext, outGlb, '--translate', '1,0,0']).status).toBe(0);
+    const moved = loadMeshFromFile(outGlb);
+    expect(moved.bounds.min.map((v) => Number(v.toFixed(6)))).toEqual([0.5, 0, -0.5]);
+    const outGltf = path.join(dir, 'out', 'nested', 'moved.gltf');
+    expect(runCli(['transform', outGlb, outGltf]).status).toBe(0);
+    const roundTrip = loadMeshFromFile(outGltf);
+    expect(roundTrip.bounds.size).toEqual([1, 1, 1]);
+    expect(roundTrip.bounds.min[0]).toBeCloseTo(0.5, 6);
+    expect(roundTrip.stats.triangles).toBe(12);
+
+    // Bad output format and bad pivot are refused with exit 1.
+    expect(runCli(['transform', src, path.join(dir, 'x.obj')]).status).toBe(1);
+    expect(runCli(['transform', src, scaled, '--pivot', 'elbow']).status).toBe(1);
   });
 });

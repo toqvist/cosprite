@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// CLI for agents (and humans) to inspect, validate and render glTF 2.0 meshes.
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadMeshFromFile } from '../shared/mesh/io.js';
+import { validateMesh } from '../shared/mesh/validate.js';
+import { renderFourView, renderTurntable, VIEW_ORDER } from '../shared/mesh/render.js';
+
+const [cmd, ...rest] = process.argv.slice(2);
+const flags = {}; const pos = [];
+for (let i = 0; i < rest.length; i++) {
+  if (rest[i].startsWith('--')) { const k = rest[i].slice(2); const v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true; flags[k] = v; }
+  else pos.push(rest[i]);
+}
+const die = (m, code = 1) => { console.error(m); process.exit(code); };
+const r = (v, d = 4) => Number(Number(v).toFixed(d));
+const vec = (v, d = 4) => v ? v.map((x) => r(x, d)).join(', ') : '—';
+
+const help = `mesh <command>
+  info     <file.glb|gltf> [--json]                 bounds, triangles, nodes, materials, textures, extensions
+  validate <file.glb|gltf> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
+  render   <file.glb|gltf> [out.png] [--views four|front,right,back,left] [--turntable N]
+           [--size S] [--background transparent|#rrggbb] [--wireframe]
+           Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
+           --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
+  help
+
+Only glTF 2.0 .glb and .gltf files are supported. Render previews to .studio/tmp/ so they stay out
+of the asset browser. The four views look along -Z (front), -X (right), +Z (back) and +X (left).`;
+
+if (!cmd || cmd === 'help' || flags.help) { console.log(help); process.exit(0); }
+
+if (cmd === 'info') {
+  const file = pos[0] || die(help);
+  let model;
+  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  const b = model.bounds;
+  const info = {
+    file,
+    format: model.format,
+    stats: model.stats,
+    bounds: b,
+    nodes: model.nodes.map((n) => ({ index: n.index, name: n.name, parent: n.parent, path: n.path, mesh: n.mesh })),
+    materials: model.materials.map((m) => ({ index: m.index, name: m.name, textured: m.textured, baseColorFactor: m.baseColorFactor, textureIndices: m.textureIndices })),
+    textures: model.textures.length,
+    images: model.images.length,
+    extensionsRequired: model.extensionsRequired,
+    extensionsUsed: model.extensionsUsed,
+  };
+  if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
+  const s = model.stats;
+  console.log(`${path.basename(file)}: ${s.triangles} triangles, ${s.vertices} vertices, ${s.nodes} nodes, ${s.meshes} meshes, ${s.materials} materials, ${s.textures} textures`);
+  if (b) {
+    console.log(`  bounds size ${vec(b.size)}  min (${vec(b.min)})  max (${vec(b.max)})`);
+    console.log(`  pivot offset (${r(b.center[0])}, ${r(b.min[1])}, ${r(b.center[2])})`);
+  } else console.log('  bounds: none');
+  if (model.extensionsRequired.length) console.log(`  extensions required: ${model.extensionsRequired.join(', ')}`);
+  if (model.extensionsUsed.length) console.log(`  extensions used: ${model.extensionsUsed.join(', ')}`);
+  for (const n of model.nodes) {
+    console.log(`  node ${n.index} "${n.name}"${n.path.length > 1 ? ` path ${n.path.join('/')}` : ''}${n.mesh != null ? ` mesh ${n.mesh}` : ''}`);
+  }
+  for (const m of model.materials) {
+    console.log(`  material ${m.index} "${m.name}"${m.textured ? ' textured' : ' untextured'} rgba(${m.baseColorFactor.map((v) => r(v, 3)).join(', ')})`);
+  }
+} else if (cmd === 'validate') {
+  const file = pos[0] || die(help);
+  let model;
+  try { model = loadMeshFromFile(file); } catch (e) {
+    const out = { ok: false, errors: [{ code: e.code || 'load-error', path: 'file', message: e.message }], warnings: [], stats: null };
+    if (flags.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(`error ${out.errors[0].code}: ${e.message}`);
+    process.exit(1);
+  }
+  const result = validateMesh(model, { watertight: !!flags.watertight });
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    if (result.ok) console.log(`ok ${path.basename(file)}: ${result.stats.triangles} triangles, ${result.stats.vertices} vertices`);
+    else console.log(`invalid ${path.basename(file)}: ${result.errors.length} error(s), ${result.warnings.length} warning(s)`);
+    for (const e of result.errors) console.log(`  error ${e.code} [${e.path}]: ${e.message}`);
+    for (const w of result.warnings) console.log(`  warning ${w.code} [${w.path}]: ${w.message}`);
+  }
+  process.exit(result.ok ? 0 : 1);
+} else if (cmd === 'render') {
+  const file = pos[0] || die(help);
+  let model;
+  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  const size = flags.size != null && flags.size !== true ? Number(flags.size) : 256;
+  if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
+  const background = flags.background && flags.background !== true ? String(flags.background) : 'transparent';
+  const wireframe = !!flags.wireframe;
+  const stem = path.basename(file).replace(/\.(glb|gltf)$/i, '');
+  const dir = path.dirname(path.resolve(file));
+  try {
+    if (flags.turntable != null) {
+      const frames = flags.turntable === true ? 8 : Number(flags.turntable);
+      if (!Number.isInteger(frames) || frames < 1 || frames > 64) die('error: --turntable must be an integer between 1 and 64');
+      const columns = flags.columns != null && flags.columns !== true ? Number(flags.columns) : 4;
+      const cols = Math.max(1, Math.min(frames, Number.isInteger(columns) && columns > 0 ? columns : 4));
+      const rows = Math.ceil(frames / cols);
+      const out = pos[1] || path.join(dir, `${stem}.turntable.png`);
+      const png = renderTurntable(model, { frames, size, background, wireframe, columns: cols });
+      fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+      fs.writeFileSync(out, png);
+      console.log(`wrote ${out} (${cols * size}x${rows * size})`);
+    } else {
+      const raw = flags.views == null || flags.views === true || flags.views === 'four' ? VIEW_ORDER : String(flags.views).split(',').map((v) => v.trim());
+      for (const v of raw) if (!VIEW_ORDER.includes(v)) die(`error: unknown view "${v}" (use four or ${VIEW_ORDER.join(', ')})`);
+      if (!raw.length) die('error: no views given');
+      const cols = raw.length <= 1 ? 1 : 2;
+      const rows = Math.ceil(raw.length / cols);
+      const out = pos[1] || path.join(dir, `${stem}.four-view.png`);
+      const png = renderFourView(model, { size, background, wireframe, views: raw });
+      fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+      fs.writeFileSync(out, png);
+      console.log(`wrote ${out} (${cols * size}x${rows * size})`);
+    }
+  } catch (e) {
+    die(`error: ${e.message}`);
+  }
+} else {
+  die(help);
+}

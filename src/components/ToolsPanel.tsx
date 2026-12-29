@@ -47,9 +47,13 @@ function Skills({ onDone }: { onDone: () => void }) {
   const chosen = useAgents((a) => a.skills);
   const [open, setOpen] = useState<string | null>(null);
   useEffect(() => { loadSkills(); }, []);
+  const skillFile = (p: string) => {
+    const m = /[\\/]((?:\.agents|\.claude)[\\/]skills[\\/].*)$/.exec(p);
+    return m ? m[1].split('\\').join('/') : p;
+  };
   return (
     <div className="tools-body">
-      <p className="tools-intro">Skills teach Claude a way of working. These ship with cosprite and live in this project’s <span className="mono">.claude/skills</span>, so Claude Code uses them natively.</p>
+      <p className="tools-intro">Skills teach agents a way of working. These ship with cosprite and live in this project’s <span className="mono">.agents/skills</span> and <span className="mono">.claude/skills</span>, so the agent CLIs use them natively.</p>
       {list.map((s: Skill) => (
         <div key={s.name} className={'tool-card ' + (open === s.name ? 'open' : '')}>
           <button className="tool-row" onClick={() => setOpen(open === s.name ? null : s.name)}>
@@ -61,14 +65,14 @@ function Skills({ onDone }: { onDone: () => void }) {
             <div className="tool-detail">
               <div className="tool-actions">
                 <button className="btn small primary" onClick={() => { addSkill(s.name); onDone(); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 50); }}>{chosen.includes(s.name) ? 'In your message' : 'Use in chat'}</button>
-                <button className="btn small" onClick={() => api.post('/api/reveal', { path: '.claude/skills/' + s.name + '/SKILL.md' })}>Show in Finder</button>
+                <button className="btn small" onClick={() => api.post('/api/reveal', { path: skillFile(s.path) })}>Show in Finder</button>
               </div>
               <div className="md tool-md" dangerouslySetInnerHTML={{ __html: md(s.body.slice(0, 8000)) }} />
             </div>
           )}
         </div>
       ))}
-      <button className="tool-ask" onClick={() => { onDone(); askClaude('Create a new Claude Code skill for this cosprite project in .claude/skills/<name>/SKILL.md (with name and description frontmatter). Ask me what the skill should do first.'); }}>
+      <button className="tool-ask" onClick={() => { onDone(); askClaude('Create a new agent skill for this cosprite project in .agents/skills/<name>/SKILL.md (with name and description frontmatter). Ask me what the skill should do first.'); }}>
         <I.sparkle size={14} /><span><b>Ask Claude to make a skill</b><span>Describe a way of working and Claude writes the SKILL.md</span></span>
       </button>
     </div>

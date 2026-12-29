@@ -1,0 +1,240 @@
+// Normalised triangle mesh model built from glTF 2.0, plus bounds, stats, transform and write helpers.
+import {
+  MeshError, parseMesh, resolveBuffers, readAccessor, computeWorldMatrices, nodePaths,
+  rootNodes, extractMaterials, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
+  decomposeTRS, transformPoint, normalMatrix, transformNormal, serializeGLB, stringifyGLTF,
+} from './gltf.js';
+
+/**
+ * Load a `.glb` buffer, `.gltf` text/object or parsed document into a world-space triangle model.
+ * Options: `readUri(uri, index)` resolves external buffers, `buffers` supplies them directly.
+ */
+export function loadMesh(input, opts = {}) {
+  const { json, bin } = parseMesh(input);
+  const buffers = resolveBuffers(json, { bin, buffers: opts.buffers, readUri: opts.readUri });
+  const materials = extractMaterials(json);
+  const fallback = defaultMaterial();
+  const { worlds, parentOf } = computeWorldMatrices(json);
+  const paths = nodePaths(json);
+  const rawNodes = json.nodes || [];
+  const nodes = rawNodes.map((node, index) => ({
+    index,
+    name: node.name || `node_${index}`,
+    parent: parentOf[index] >= 0 ? parentOf[index] : null,
+    path: paths[index],
+    mesh: node.mesh ?? null,
+    translation: node.translation ? [...node.translation] : [0, 0, 0],
+    rotation: node.rotation ? [...node.rotation] : [0, 0, 0, 1],
+    scale: node.scale ? [...node.scale] : [1, 1, 1],
+    localMatrix: nodeLocalMatrix(node),
+    worldMatrix: worlds[index],
+  }));
+
+  const primitives = [];
+  const meshes = json.meshes || [];
+  rawNodes.forEach((node, nodeIndex) => {
+    if (node.mesh == null) return;
+    const mesh = meshes[node.mesh];
+    if (!mesh) throw new MeshError('invalid-mesh', `node ${nodeIndex} references missing mesh ${node.mesh}`);
+    const world = worlds[nodeIndex];
+    const n3 = normalMatrix(world);
+    for (let pIndex = 0; pIndex < (mesh.primitives || []).length; pIndex++) {
+      const prim = mesh.primitives[pIndex];
+      const attributes = prim.attributes || {};
+      if (attributes.POSITION == null) throw new MeshError('missing-position', `mesh ${node.mesh} primitive ${pIndex} has no POSITION attribute`);
+      const mode = prim.mode ?? 4;
+      if (mode !== 4) throw new MeshError('unsupported-mode', `mesh ${node.mesh} primitive ${pIndex} uses mode ${mode}; only TRIANGLES (4) is supported`);
+      const rawPositions = readAccessor(json, attributes.POSITION, buffers);
+      const vertexCount = Math.floor(rawPositions.length / 3);
+      const positions = new Float64Array(vertexCount * 3);
+      for (let i = 0; i < vertexCount; i++) {
+        const p = transformPoint(world, [rawPositions[i * 3], rawPositions[i * 3 + 1], rawPositions[i * 3 + 2]]);
+        positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
+      }
+      let normals = null;
+      if (attributes.NORMAL != null) {
+        const raw = readAccessor(json, attributes.NORMAL, buffers);
+        normals = new Float64Array(vertexCount * 3);
+        for (let i = 0; i < vertexCount; i++) {
+          const n = transformNormal(n3, [raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
+          normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
+        }
+      }
+      let uvs = null;
+      if (attributes.TEXCOORD_0 != null) {
+        const raw = readAccessor(json, attributes.TEXCOORD_0, buffers);
+        const uvCount = Math.floor(raw.length / 2);
+        uvs = new Float64Array(uvCount * 2);
+        for (let i = 0; i < uvCount; i++) { uvs[i * 2] = raw[i * 2]; uvs[i * 2 + 1] = raw[i * 2 + 1]; }
+      }
+      let indices;
+      if (prim.indices != null) {
+        const raw = readAccessor(json, prim.indices, buffers);
+        indices = Uint32Array.from(raw);
+      } else {
+        indices = new Uint32Array(vertexCount);
+        for (let i = 0; i < vertexCount; i++) indices[i] = i;
+      }
+      const materialIndex = prim.material ?? null;
+      const material = materialIndex != null && materials[materialIndex] ? materials[materialIndex] : fallback;
+      primitives.push({
+        index: primitives.length,
+        nodeIndex,
+        nodeName: nodes[nodeIndex].name,
+        nodePath: paths[nodeIndex],
+        meshIndex: node.mesh,
+        primitiveIndex: pIndex,
+        positions,
+        normals,
+        uvs,
+        indices,
+        materialIndex,
+        material,
+      });
+    }
+  });
+
+  const model = {
+    json, bin, buffers,
+    nodes, primitives, materials,
+    textures: json.textures || [],
+    images: json.images || [],
+    extensionsRequired: json.extensionsRequired || [],
+    extensionsUsed: json.extensionsUsed || [],
+  };
+  model.bounds = meshBounds(primitives);
+  model.stats = meshStats(model);
+  return model;
+}
+
+/** Axis-aligned bounds of world-space primitive positions, or null when there are none. */
+export function meshBounds(primitives) {
+  let any = false, nan = false;
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (const prim of primitives || []) {
+    const pos = prim.positions;
+    for (let i = 0; i + 2 < pos.length; i += 3) {
+      any = true;
+      for (let c = 0; c < 3; c++) {
+        const v = pos[i + c];
+        if (!Number.isFinite(v)) { nan = true; continue; }
+        if (v < min[c]) min[c] = v;
+        if (v > max[c]) max[c] = v;
+      }
+    }
+  }
+  if (!any) return null;
+  if (nan || min.some((v) => !Number.isFinite(v)) || max.some((v) => !Number.isFinite(v))) {
+    return { min: [NaN, NaN, NaN], max: [NaN, NaN, NaN], size: [NaN, NaN, NaN], center: [NaN, NaN, NaN] };
+  }
+  const size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+  const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  return { min, max, size, center };
+}
+
+export function meshStats(model) {
+  const prims = model.primitives || [];
+  let vertices = 0, triangles = 0;
+  for (const p of prims) {
+    vertices += Math.floor(p.positions.length / 3);
+    triangles += Math.floor(p.indices.length / 3);
+  }
+  return {
+    nodes: (model.nodes || []).length,
+    meshes: (model.json?.meshes || []).length,
+    primitives: prims.length,
+    vertices,
+    triangles,
+    materials: (model.materials || []).length,
+    textures: (model.textures || []).length,
+    images: (model.images || []).length,
+  };
+}
+
+export function pivotPoint(bounds, pivot = 'origin') {
+  if (!bounds || !bounds.min || !Number.isFinite(bounds.min[0])) return null;
+  if (pivot === 'origin') return [0, 0, 0];
+  if (pivot === 'center') return [...bounds.center];
+  if (pivot === 'feet') return [bounds.center[0], bounds.min[1], bounds.center[2]];
+  throw new MeshError('bad-pivot', `unknown pivot "${pivot}" (use origin, feet or center)`);
+}
+
+const DEG = Math.PI / 180;
+
+function rotationMatrix(deg) {
+  const [rx, ry, rz] = deg.map((v) => (Number(v) || 0) * DEG);
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+  const mx = new Float64Array([1, 0, 0, 0, 0, cx, sx, 0, 0, -sx, cx, 0, 0, 0, 0, 1]);
+  const my = new Float64Array([cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1]);
+  const mz = new Float64Array([cz, sz, 0, 0, -sz, cz, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  // Applied X, then Y, then Z.
+  return mulMat4(mz, mulMat4(my, mx));
+}
+
+function translationMatrix(t) {
+  return new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, t[0], t[1], t[2], 1]);
+}
+
+function scaleMatrix(s) {
+  return new Float64Array([s[0], 0, 0, 0, 0, s[1], 0, 0, 0, 0, s[2], 0, 0, 0, 0, 1]);
+}
+
+function vec3Option(value, name, fallback) {
+  if (value == null) return [...fallback];
+  if (typeof value === 'number') return [value, value, value];
+  if (!Array.isArray(value) || value.length !== 3 || value.some((v) => !Number.isFinite(Number(v)))) {
+    throw new MeshError('bad-option', `${name} must be a number or three numbers`);
+  }
+  return value.map(Number);
+}
+
+/**
+ * Return a copy of a glTF document with scale/rotate/translate applied in world space and an
+ * optional pivot moved to the origin first. Accepts a loaded model or a glTF JSON document.
+ */
+export function transformMesh(input, options = {}) {
+  const model = input && input.json && input.primitives ? input : null;
+  const json = model ? model.json : input;
+  if (!json || typeof json !== 'object') throw new MeshError('bad-input', 'transformMesh expects a glTF document or loaded model');
+  const scale = vec3Option(options.scale, 'scale', [1, 1, 1]);
+  const rotate = vec3Option(options.rotate, 'rotate', [0, 0, 0]);
+  const translate = vec3Option(options.translate, 'translate', [0, 0, 0]);
+  const pivot = options.pivot || 'origin';
+  const bounds = options.bounds || (model ? model.bounds : null);
+  let pivotOffset = [0, 0, 0];
+  if (pivot !== 'origin') {
+    const known = bounds || loadMesh(json, options).bounds;
+    const point = pivotPoint(known, pivot);
+    if (!point) throw new MeshError('no-bounds', `cannot pivot "${pivot}" a mesh without finite bounds`);
+    pivotOffset = point;
+  }
+  let W = mulMat4(translationMatrix(translate), mulMat4(rotationMatrix(rotate), scaleMatrix(scale)));
+  if (pivot !== 'origin') W = mulMat4(W, translationMatrix([-pivotOffset[0], -pivotOffset[1], -pivotOffset[2]]));
+  const out = JSON.parse(JSON.stringify(json));
+  const { parentOf } = computeWorldMatrices(out);
+  for (const r of rootNodes(out, parentOf)) {
+    const node = out.nodes?.[r];
+    if (!node) continue;
+    const next = mulMat4(W, nodeLocalMatrix(node));
+    const trs = decomposeTRS(next);
+    delete node.matrix;
+    node.translation = trs.translation;
+    node.rotation = trs.rotation;
+    node.scale = trs.scale;
+  }
+  return out;
+}
+
+/** Serialize a glTF document (or loaded model) as GLB bytes or `.gltf` JSON text. */
+export function writeMesh(input, { format = 'glb', bin = null } = {}) {
+  const model = input && input.json && input.primitives ? input : null;
+  const doc = JSON.parse(JSON.stringify(model ? model.json : input));
+  if (format === 'gltf') return stringifyGLTF(doc);
+  if (format !== 'glb') throw new MeshError('bad-format', `unknown mesh format "${format}" (use glb or gltf)`);
+  let bytes = bin || model?.bin || null;
+  if (!bytes && model?.buffers?.length === 1) bytes = model.buffers[0];
+  if (bytes && doc.buffers?.length === 1) delete doc.buffers[0].uri;
+  return serializeGLB(doc, bytes);
+}

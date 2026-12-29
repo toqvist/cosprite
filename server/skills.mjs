@@ -1,6 +1,6 @@
-// Skills: SKILL.md folders from ~/.claude/skills and <workspace>/.claude/skills, plus the
-// built-in sprite skills and the bundled skill folders (skills/) this app seeds into the workspace
-// on startup.
+// Skills: SKILL.md folders from <workspace>/.agents/skills and <workspace>/.claude/skills, plus the
+// built-in sprite skills and the bundled skill folders (skills/ and skills-3d/) the app seeds into
+// the workspace on startup.
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -37,11 +37,15 @@ async function scan(dir, source) {
 }
 
 /**
- * The skills cosprite ships (seeded into <project>/.claude/skills) plus any the project adds.
+ * The skills cosprite ships plus any the project adds. Newer skills live in <project>/.agents/skills
+ * and older ones in <project>/.claude/skills; merge by name, with .agents winning on duplicates.
  * Personal skills in ~/.claude/skills stay available to Claude natively but aren't listed here.
  */
 export async function listSkills(root) {
-  return (await scan(path.join(root, '.claude', 'skills'), 'workspace')).sort((a, b) => a.name.localeCompare(b.name));
+  const byName = new Map();
+  for (const s of await scan(path.join(root, '.claude', 'skills'), 'workspace')) byName.set(s.name, s);
+  for (const s of await scan(path.join(root, '.agents', 'skills'), 'workspace')) byName.set(s.name, s);
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -258,7 +262,7 @@ export async function refreshSkill(file, cli) {
   const text = await fsp.readFile(file, 'utf8');
   const next = text
     .replace(/node "([^"]*\/bin\/sprite\.mjs)"/g, (m, p) => (p === cli || fs.existsSync(p) ? m : `node "${cli}"`))
-    .replace(/node "([^"]*\/bin\/(vector|rig)\.mjs)"/g, (m, p, name) => { const want = path.join(path.dirname(cli), name + '.mjs'); return p === want || fs.existsSync(p) ? m : `node "${want}"`; })
+    .replace(/node "([^"]*\/bin\/(vector|rig|mesh|rig3d|scene)\.mjs)"/g, (m, p, name) => { const want = path.join(path.dirname(cli), name + '.mjs'); return p === want || fs.existsSync(p) ? m : `node "${want}"`; })
     .replace(/sprite-studio\/(sprite|scene)@1/g, 'cosprite/$1@1')
     .replace(/Sprite Studio/g, 'cosprite');
   if (next !== text) await fsp.writeFile(file, next);
@@ -284,8 +288,9 @@ export async function seedSkills(root, appDir) {
     } else await refreshSkill(file, cli);
   }
   await seedBundledSkills(dir, appDir);
-  // Codex-only skills go where Codex finds project skills natively (<project>/.agents/skills).
+  // Codex-only and 3D skills go where agents find project skills natively (<project>/.agents/skills).
   await seedBundledSkills(path.join(root, '.agents', 'skills'), appDir, CODEX_BUNDLED_DIR);
+  await seedBundledSkills(path.join(root, '.agents', 'skills'), appDir, SKILLS_3D_DIR);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -298,6 +303,8 @@ export async function seedSkills(root, appDir) {
 export const BUNDLED_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills');
 /** Skills only Codex can use (it has a built-in image_gen tool), seeded into <project>/.agents/skills. */
 export const CODEX_BUNDLED_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills-codex');
+/** 3D skills seeded into <project>/.agents/skills. */
+export const SKILLS_3D_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills-3d');
 const MANIFEST = '.cosprite-skill.json';
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
@@ -312,6 +319,9 @@ export function renderSkillText(text, appDir) {
   return text
     .replace(/\{\{VECTOR\}\}/g, `node "${path.join(appDir, 'bin', 'vector.mjs')}"`)
     .replace(/\{\{RIG\}\}/g, `node "${path.join(appDir, 'bin', 'rig.mjs')}"`)
+    .replace(/\{\{MESH\}\}/g, `node "${path.join(appDir, 'bin', 'mesh.mjs')}"`)
+    .replace(/\{\{RIG3D\}\}/g, `node "${path.join(appDir, 'bin', 'rig3d.mjs')}"`)
+    .replace(/\{\{SCENE3D\}\}/g, `node "${path.join(appDir, 'bin', 'scene.mjs')}"`)
     .replace(/\{\{APP\}\}/g, appDir);
 }
 

@@ -13,11 +13,22 @@ describe('skills', () => {
     expect(meta).toEqual({ name: 'x', description: 'Use when: a "b"' });
     expect(body.trim()).toBe('# Body');
   });
-  it('seeds the sprite, vector and rig skills and lists only project skills', async () => {
+  it('seeds the sprite, vector, rig, codex and 3D skills and lists project skills from both folders', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-skills-'));
     await seedSkills(root, '/app');
     const names = (await listSkills(root)).map((s) => s.name);
-    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
+    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
+    // 3D and Codex-only skills live under .agents/skills; their CLI placeholder is filled in.
+    const meshSkill = fs.readFileSync(path.join(root, '.agents/skills/mesh-handbook/SKILL.md'), 'utf8');
+    expect(meshSkill).toContain('node "/app/bin/mesh.mjs" info');
+    expect(meshSkill).not.toContain('{{');
+    expect(fs.existsSync(path.join(root, '.claude/skills/mesh-handbook'))).toBe(false);
+    // When the same skill name appears in both folders, .agents wins.
+    fs.mkdirSync(path.join(root, '.claude/skills/mesh-handbook'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.claude/skills/mesh-handbook/SKILL.md'), '---\nname: mesh-handbook\ndescription: old\n---\nold copy');
+    const merged = (await listSkills(root)).find((s) => s.name === 'mesh-handbook');
+    expect(merged.path).toContain('.agents/skills/mesh-handbook');
+    expect(merged.body).toContain('3D mesh handbook');
     // bundled folders come with their references, CLI paths filled in
     const ops = fs.readFileSync(path.join(root, '.claude/skills/vector-handbook/references/rig-ops.md'), 'utf8');
     expect(ops).toContain('node "/app/bin/rig.mjs" apply');

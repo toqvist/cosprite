@@ -116,6 +116,7 @@ export function renderSprite(doc, { frame = 0, scale = 1, sheet = false } = {}) 
 
 export function agentGuide(appDir, meta, engine) {
   const cli = path.join(appDir, 'bin', 'sprite.mjs');
+  const meshCli = path.join(appDir, 'bin', 'mesh.mjs');
   const layout = engine ? Object.entries(engine.folders).map(([k, v]) => `- ${k}: \`${v}/\``).join('\n') : '';
   const project = meta && engine ? `
 ## This project: ${meta.name} (${engine.name})
@@ -137,6 +138,7 @@ editor (the user sees your change immediately and can undo it), so prefer small,
 - \`*.sprite.json\` — a sprite: layers × frames of pixels, plus palette, animation tags and pivot.
 - \`*.scene.json\` — a composition: sprites placed inside a game viewport (e.g. SNES 256×224).
 - \`*.vector.json\` — a vector drawing (shapes, paths, gradients), optionally rigged and animated.
+- \`*.glb\` / \`*.gltf\` — 3D models in glTF 2.0 (see "3D models" below).
 - \`*.png\` — plain images (references, exports). \`exports/\` holds exported sheets and GIFs.
 
 ## Sprite format (\`cosprite/sprite@1\`)
@@ -176,6 +178,21 @@ Layers are drawn bottom (first) to top (last). Keep palettes small and deliberat
 }
 \`\`\`
 \`x\`/\`y\` are the top-left of the sprite in viewport pixels; later objects draw on top.
+
+## 3D models (\`.glb\`, \`.gltf\`)
+3D assets are glTF 2.0 files: binary \`.glb\` (preferred) or \`.gltf\` JSON with an embedded
+\`data:\` buffer or a sibling \`.bin\`. Put models in the project's models folder (shown in the
+folder list above) and keep preview renders in \`.studio/tmp/\`.
+\`\`\`sh
+node "${meshCli}" info     <model.glb|gltf> [--json]                  # bounds, triangles, nodes, materials
+node "${meshCli}" validate <model.glb|gltf> [--watertight] [--json]   # exits 1 on errors
+node "${meshCli}" render   <model.glb|gltf> [out.png] [--views four|front,right,back,left]
+                           [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
+\`\`\`
+Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
+extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
+back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. Read the PNG to
+check the model before finishing. The \`mesh-handbook\` skill explains the workflow.
 
 ## Helper CLI
 Use the bundled CLI instead of hand-writing large pixel grids where it helps:

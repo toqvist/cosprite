@@ -54,6 +54,26 @@ describe('agent guide', () => {
     expect(g).toContain('This project: Test (Godot)');
     expect(g).toContain('art/characters/');
     expect(g).toContain('assets/audio/sfx/');
+    expect(g).toContain('art/models/');
+  });
+  it('documents 3D glTF models and the mesh CLI', () => {
+    const g = agentGuide('/app', null, null);
+    expect(g).toContain('## 3D models');
+    expect(g).toContain('*.glb');
+    expect(g).toContain('node "/app/bin/mesh.mjs" info');
+    expect(g).toContain('node "/app/bin/mesh.mjs" validate');
+    expect(g).toContain('node "/app/bin/mesh.mjs" render');
+    expect(g).toContain('mesh-handbook');
+  });
+  it('gives every engine layout a models folder', () => {
+    expect(Object.fromEntries(Object.entries(ENGINES).map(([id, e]) => [id, e.folders.models]))).toEqual({
+      none: 'models',
+      godot: 'art/models',
+      unity: 'Assets/Art/Models',
+      unreal: 'Content/Art/Models',
+      gamemaker: 'models',
+      phaser: 'public/assets/models',
+    });
   });
 });
 
@@ -109,11 +129,12 @@ describe('seeded skills after the app folder moves', () => {
     const { refreshSkill } = await import('../server/skills.mjs');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosprite-skill-'));
     const file = path.join(dir, 'SKILL.md');
-    fs.writeFileSync(file, 'my note\n`node "/gone/sprite-studio/bin/sprite.mjs" info x` in sprite-studio/sprite@1\n');
+    fs.writeFileSync(file, 'my note\n`node "/gone/sprite-studio/bin/sprite.mjs" info x` in sprite-studio/sprite@1\n`node "/gone/cosprite/bin/mesh.mjs" info y`\n');
     await refreshSkill(file, '/new/cosprite/bin/sprite.mjs');
     const text = fs.readFileSync(file, 'utf8');
     expect(text).toContain('my note');
     expect(text).toContain('node "/new/cosprite/bin/sprite.mjs" info x');
+    expect(text).toContain('node "/new/cosprite/bin/mesh.mjs" info y');
     expect(text).toContain('cosprite/sprite@1');
     expect(text).not.toContain('sprite-studio');
   });

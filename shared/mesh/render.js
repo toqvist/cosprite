@@ -1,0 +1,289 @@
+// Deterministic software rasterizer for loaded meshes: fixed orthographic views, z-buffer,
+// orthographic camera framed from bounds, fixed top-left directional light. Pure JS + pngjs.
+import { PNG } from 'pngjs';
+import { MeshError } from './gltf.js';
+
+export const VIEW_ORDER = ['front', 'right', 'back', 'left'];
+
+const VIEW_FORWARD = {
+  front: [0, 0, -1],
+  right: [-1, 0, 0],
+  back: [0, 0, 1],
+  left: [1, 0, 0],
+};
+
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const normalize = (v) => {
+  const len = Math.hypot(v[0], v[1], v[2]);
+  return len > 0 ? [v[0] / len, v[1] / len, v[2] / len] : [0, 0, 0];
+};
+const LIGHT = normalize([-0.4, 0.7, -0.6]); // top-left light in front of the model (view space: right, up, toward camera)
+
+/** Camera basis for a named orthographic view (glTF +Y up). */
+export function viewBasis(view) {
+  const forward = VIEW_FORWARD[view];
+  if (!forward) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+  const up = [0, 1, 0];
+  const right = normalize(cross(forward, up));
+  const up2 = normalize(cross(right, forward));
+  return { forward, right, up: up2 };
+}
+
+export function parseBackground(background = 'transparent') {
+  if (background == null) return null;
+  if (background === 'transparent' || background === 'none') return null;
+  const m = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(String(background).trim());
+  if (!m) throw new MeshError('bad-background', `bad background "${background}" (use transparent or #rrggbb)`);
+  let hex = m[1];
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+  return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+}
+
+function camera(center, ppu, size, yaw = 0) {
+  return { center, ppu, half: size / 2, cos: Math.cos(yaw), sin: Math.sin(yaw), yaw };
+}
+
+function makeProjector(basis, cam) {
+  const { center, ppu, half, cos, sin, yaw } = cam;
+  const { right, up, forward } = basis;
+  return (p) => {
+    let x = p[0] - center[0], y = p[1] - center[1], z = p[2] - center[2];
+    if (yaw) { const xr = x * cos + z * sin; const zr = -x * sin + z * cos; x = xr; z = zr; }
+    return [
+      half + (x * right[0] + y * right[1] + z * right[2]) * ppu,
+      half - (x * up[0] + y * up[1] + z * up[2]) * ppu,
+      x * forward[0] + y * forward[1] + z * forward[2],
+    ];
+  };
+}
+
+function normalToView(n, basis, cam) {
+  let x = n[0], y = n[1], z = n[2];
+  if (cam.yaw) { const xr = x * cam.cos + z * cam.sin; const zr = -x * cam.sin + z * cam.cos; x = xr; z = zr; }
+  return [
+    x * basis.right[0] + y * basis.right[1] + z * basis.right[2],
+    x * basis.up[0] + y * basis.up[1] + z * basis.up[2],
+    x * basis.forward[0] + y * basis.forward[1] + z * basis.forward[2],
+  ];
+}
+
+/** Project a world point for a view; exported for orientation checks. */
+export function projectPoint(point, view, { center, ppu, size, yaw = 0 }) {
+  const basis = viewBasis(view);
+  const cam = camera(center, ppu, size, yaw);
+  const [x, y, depth] = makeProjector(basis, cam)(point);
+  return { x, y, depth };
+}
+
+function frameFor(model, size, turntable) {
+  const b = model.bounds;
+  if (!b || !b.min || !b.max || b.min.some((v) => !Number.isFinite(v)) || b.max.some((v) => !Number.isFinite(v))) {
+    throw new MeshError('no-bounds', 'cannot render a mesh without finite bounds');
+  }
+  const maxDim = Math.max(b.size[0], b.size[1], b.size[2]);
+  if (!(maxDim > 0)) throw new MeshError('zero-bounds', 'cannot render a mesh with zero-size bounds');
+  let extent = maxDim;
+  if (turntable) {
+    const rx = Math.max(Math.abs(b.min[0] - b.center[0]), Math.abs(b.max[0] - b.center[0]));
+    const rz = Math.max(Math.abs(b.min[2] - b.center[2]), Math.abs(b.max[2] - b.center[2]));
+    extent = Math.max(maxDim, 2 * Math.hypot(rx, rz));
+  }
+  return { center: b.center, ppu: size / (extent * 1.1) };
+}
+
+function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = false, yaw = 0, center, ppu }) {
+  const pixels = new Uint8ClampedArray(size * size * 4);
+  if (bg) {
+    for (let i = 0; i < size * size; i++) {
+      pixels[i * 4] = bg[0]; pixels[i * 4 + 1] = bg[1]; pixels[i * 4 + 2] = bg[2]; pixels[i * 4 + 3] = 255;
+    }
+  }
+  const zbuf = new Float64Array(size * size).fill(Infinity);
+  const basis = viewBasis(view);
+  const cam = camera(center, ppu, size, yaw);
+  const project = makeProjector(basis, cam);
+  const triangles = [];
+
+  for (const prim of model.primitives || []) {
+    const pos = prim.positions, idx = prim.indices, normals = prim.normals;
+    const material = prim.material || { baseColorFactor: [1, 1, 1, 1] };
+    for (let t = 0; t + 2 < idx.length; t += 3) {
+      const ia = idx[t], ib = idx[t + 1], ic = idx[t + 2];
+      const vcount = pos.length / 3;
+      if (ia >= vcount || ib >= vcount || ic >= vcount) continue;
+      const p0 = project([pos[ia * 3], pos[ia * 3 + 1], pos[ia * 3 + 2]]);
+      const p1 = project([pos[ib * 3], pos[ib * 3 + 1], pos[ib * 3 + 2]]);
+      const p2 = project([pos[ic * 3], pos[ic * 3 + 1], pos[ic * 3 + 2]]);
+      const [x0, y0, z0] = p0, [x1, y1, z1] = p1, [x2, y2, z2] = p2;
+      const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+      if (!Number.isFinite(area) || Math.abs(area) < 1e-12) continue;
+      let vn = null;
+      if (normals) {
+        vn = [
+          normalToView([normals[ia * 3], normals[ia * 3 + 1], normals[ia * 3 + 2]], basis, cam),
+          normalToView([normals[ib * 3], normals[ib * 3 + 1], normals[ib * 3 + 2]], basis, cam),
+          normalToView([normals[ic * 3], normals[ic * 3 + 1], normals[ic * 3 + 2]], basis, cam),
+        ];
+      }
+      const ax = pos[ib * 3] - pos[ia * 3], ay = pos[ib * 3 + 1] - pos[ia * 3 + 1], az = pos[ib * 3 + 2] - pos[ia * 3 + 2];
+      const bx = pos[ic * 3] - pos[ia * 3], by = pos[ic * 3 + 1] - pos[ia * 3 + 1], bz = pos[ic * 3 + 2] - pos[ia * 3 + 2];
+      const faceWorld = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+      const faceFlat = normalToView(faceWorld, basis, cam);
+      triangles.push({ x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material });
+    }
+  }
+
+  const invAreaFactor = (tri) => 1 / tri.area;
+  for (const tri of triangles) {
+    const { x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material } = tri;
+    const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+    const maxX = Math.min(size - 1, Math.ceil(Math.max(x0, x1, x2)));
+    const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+    const maxY = Math.min(size - 1, Math.ceil(Math.max(y0, y1, y2)));
+    if (minX > maxX || minY > maxY) continue;
+    const invArea = invAreaFactor(tri);
+    const factor = material.baseColorFactor || [1, 1, 1, 1];
+    for (let py = minY; py <= maxY; py++) {
+      const fy = py + 0.5;
+      for (let px = minX; px <= maxX; px++) {
+        const fx = px + 0.5;
+        const e0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * invArea;
+        if (e0 < -1e-9) continue;
+        const e1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * invArea;
+        if (e1 < -1e-9) continue;
+        const e2 = ((x0 - fx) * (y1 - fy) - (y0 - fy) * (x1 - fx)) * invArea;
+        if (e2 < -1e-9) continue;
+        const depth = e0 * z0 + e1 * z1 + e2 * z2;
+        const pi = py * size + px;
+        if (!(depth < zbuf[pi])) continue;
+        zbuf[pi] = depth;
+        let n = [0, 0, 0];
+        if (vn) {
+          n = [
+            e0 * vn[0][0] + e1 * vn[1][0] + e2 * vn[2][0],
+            e0 * vn[0][1] + e1 * vn[1][1] + e2 * vn[2][1],
+            e0 * vn[0][2] + e1 * vn[1][2] + e2 * vn[2][2],
+          ];
+          const len = Math.hypot(n[0], n[1], n[2]);
+          if (len > 1e-9) n = [n[0] / len, n[1] / len, n[2] / len];
+          else n = [0, 0, 0];
+        }
+        if (Math.hypot(n[0], n[1], n[2]) < 1e-9) {
+          const len = Math.hypot(faceFlat[0], faceFlat[1], faceFlat[2]);
+          n = len > 1e-9 ? [faceFlat[0] / len, faceFlat[1] / len, faceFlat[2] / len] : [0, 0, 0];
+        }
+        // Two-sided shading: flip normals facing away from the camera.
+        if (n[2] > 0) n = [-n[0], -n[1], -n[2]];
+        let brightness = 1;
+        if (shading !== 'flat') {
+          const lambert = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+          brightness = 0.25 + 0.75 * lambert;
+        }
+        const r = Math.max(0, Math.min(255, Math.round(factor[0] * 255 * brightness)));
+        const g = Math.max(0, Math.min(255, Math.round(factor[1] * 255 * brightness)));
+        const b = Math.max(0, Math.min(255, Math.round(factor[2] * 255 * brightness)));
+        const alpha = Math.max(0, Math.min(255, Math.round((factor[3] ?? 1) * 255)));
+        blendPixel(pixels, pi, r, g, b, alpha, bg);
+      }
+    }
+  }
+
+  if (wireframe) {
+    for (const tri of triangles) {
+      const a = [tri.x0, tri.y0, tri.z0], b = [tri.x1, tri.y1, tri.z1], c = [tri.x2, tri.y2, tri.z2];
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) drawLine(pixels, zbuf, size, p, q, bg);
+    }
+  }
+  return pixels;
+}
+
+function blendPixel(pixels, pi, r, g, b, alpha, bg) {
+  const o = pi * 4;
+  if (alpha >= 255) {
+    pixels[o] = r; pixels[o + 1] = g; pixels[o + 2] = b; pixels[o + 3] = 255;
+    return;
+  }
+  if (alpha <= 0) return;
+  const sa = alpha / 255;
+  if (bg) {
+    pixels[o] = Math.round(r * sa + bg[0] * (1 - sa));
+    pixels[o + 1] = Math.round(g * sa + bg[1] * (1 - sa));
+    pixels[o + 2] = Math.round(b * sa + bg[2] * (1 - sa));
+    pixels[o + 3] = 255;
+    return;
+  }
+  const da = pixels[o + 3] / 255;
+  const oa = sa + da * (1 - sa);
+  if (oa <= 0) return;
+  pixels[o] = Math.round((r * sa + pixels[o] * da * (1 - sa)) / oa);
+  pixels[o + 1] = Math.round((g * sa + pixels[o + 1] * da * (1 - sa)) / oa);
+  pixels[o + 2] = Math.round((b * sa + pixels[o + 2] * da * (1 - sa)) / oa);
+  pixels[o + 3] = Math.round(oa * 255);
+}
+
+function drawLine(pixels, zbuf, size, p, q, bg) {
+  const dx = q[0] - p[0], dy = q[1] - p[1];
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy))));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = Math.round(p[0] + dx * t);
+    const y = Math.round(p[1] + dy * t);
+    if (x < 0 || y < 0 || x >= size || y >= size) continue;
+    const depth = p[2] + (q[2] - p[2]) * t;
+    const pi = y * size + x;
+    if (depth > zbuf[pi] + 1e-9 && zbuf[pi] !== Infinity) continue;
+    const o = pi * 4;
+    pixels[o] = 24; pixels[o + 1] = 24; pixels[o + 2] = 24; pixels[o + 3] = 255;
+  }
+}
+
+function encodePng(pixels, width, height) {
+  const png = new PNG({ width, height });
+  png.data = Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+  return PNG.sync.write(png);
+}
+
+function composeSheet(model, { size, background, shading, wireframe, panels, columns, rows, turntable }) {
+  const bg = parseBackground(background);
+  const frame = frameFor(model, size, turntable);
+  const width = columns * size, height = rows * size;
+  const sheet = new Uint8ClampedArray(width * height * 4);
+  if (bg) {
+    for (let i = 0; i < width * height; i++) {
+      sheet[i * 4] = bg[0]; sheet[i * 4 + 1] = bg[1]; sheet[i * 4 + 2] = bg[2]; sheet[i * 4 + 3] = 255;
+    }
+  }
+  panels.forEach((panel, i) => {
+    const px = renderPanel(model, { size, view: panel.view, bg, shading, wireframe, yaw: panel.yaw || 0, ...frame });
+    const ox = (i % columns) * size, oy = Math.floor(i / columns) * size;
+    for (let y = 0; y < size; y++) {
+      const row = (oy + y) * width + ox;
+      sheet.set(px.subarray(y * size * 4, (y + 1) * size * 4), row * 4);
+    }
+  });
+  return encodePng(sheet, width, height);
+}
+
+/** Render the fixed four views as one PNG (2 columns: front, right / back, left by default). */
+export function renderFourView(model, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, views = VIEW_ORDER } = {}) {
+  const list = Array.isArray(views) ? views : VIEW_ORDER;
+  if (!list.length) throw new MeshError('bad-views', 'no views to render');
+  for (const v of list) if (!VIEW_ORDER.includes(v)) throw new MeshError('bad-views', `unknown view "${v}" (use ${VIEW_ORDER.join(', ')})`);
+  const columns = list.length <= 1 ? 1 : 2;
+  const rows = Math.ceil(list.length / columns);
+  return composeSheet(model, {
+    size, background, shading, wireframe, turntable: false,
+    panels: list.map((view) => ({ view, yaw: 0 })), columns, rows,
+  });
+}
+
+/** Render a turntable contact sheet PNG: `frames` evenly spaced views around +Y, `columns` per row. */
+export function renderTurntable(model, { frames = 8, size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4 } = {}) {
+  const count = Math.max(1, Math.floor(frames));
+  const cols = Math.max(1, Math.min(count, Math.floor(columns)));
+  const rows = Math.ceil(count / cols);
+  const panels = [];
+  for (let i = 0; i < count; i++) panels.push({ view: 'front', yaw: (2 * Math.PI * i) / count });
+  return composeSheet(model, { size, background, shading, wireframe, turntable: true, panels, columns: cols, rows });
+}

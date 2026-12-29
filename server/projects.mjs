@@ -14,37 +14,37 @@ import os from 'node:os';
 export const ENGINES = {
   none: {
     name: 'No engine', blurb: 'A plain art folder. Good for concepts, or when the game lives elsewhere.',
-    folders: { characters: 'characters', items: 'items', tiles: 'tiles', backgrounds: 'backgrounds', ui: 'ui', effects: 'effects', sfx: 'sounds/sfx', music: 'sounds/music', scenes: 'scenes', exports: 'exports' },
+    folders: { characters: 'characters', items: 'items', tiles: 'tiles', backgrounds: 'backgrounds', ui: 'ui', effects: 'effects', sfx: 'sounds/sfx', music: 'sounds/music', scenes: 'scenes', exports: 'exports', models: 'models' },
     extra: [],
     notes: 'Export PNGs and sprite sheets to exports/.',
   },
   godot: {
     name: 'Godot', blurb: 'res:// layout. PNG sheets in assets/ import as textures for AnimatedSprite2D and TileSet.',
-    folders: { characters: 'art/characters', items: 'art/items', tiles: 'art/tilesets', backgrounds: 'art/backgrounds', ui: 'art/ui', effects: 'art/effects', sfx: 'assets/audio/sfx', music: 'assets/audio/music', scenes: 'art/layouts', exports: 'assets/sprites' },
+    folders: { characters: 'art/characters', items: 'art/items', tiles: 'art/tilesets', backgrounds: 'art/backgrounds', ui: 'art/ui', effects: 'art/effects', sfx: 'assets/audio/sfx', music: 'assets/audio/music', scenes: 'art/layouts', exports: 'assets/sprites', models: 'art/models' },
     extra: ['scenes', 'scripts', 'assets/tilesets', 'assets/ui'],
     notes: 'Godot imports PNGs automatically. Export animations as horizontal sheets (one row, equal frames) into assets/sprites/<name>.png so they can be sliced with SpriteFrames; tiles go to assets/tilesets/. Keep pixel art crisp: the project should use Nearest filtering (rendering/textures/canvas_textures/default_texture_filter = Nearest).',
   },
   unity: {
     name: 'Unity', blurb: 'Assets/Art/... with PNGs imported as Sprite (2D and UI), Point filter, no compression.',
-    folders: { characters: 'Assets/Art/Sprites/Characters', items: 'Assets/Art/Sprites/Items', tiles: 'Assets/Art/Tilesets', backgrounds: 'Assets/Art/Backgrounds', ui: 'Assets/Art/UI', effects: 'Assets/Art/Sprites/Effects', sfx: 'Assets/Audio/SFX', music: 'Assets/Audio/Music', scenes: 'Assets/Art/Layouts', exports: 'Assets/Art/Exports' },
+    folders: { characters: 'Assets/Art/Sprites/Characters', items: 'Assets/Art/Sprites/Items', tiles: 'Assets/Art/Tilesets', backgrounds: 'Assets/Art/Backgrounds', ui: 'Assets/Art/UI', effects: 'Assets/Art/Sprites/Effects', sfx: 'Assets/Audio/SFX', music: 'Assets/Audio/Music', scenes: 'Assets/Art/Layouts', exports: 'Assets/Art/Exports', models: 'Assets/Art/Models' },
     extra: ['Assets/Scenes', 'Assets/Scripts', 'Assets/Animations', 'Assets/Prefabs'],
     notes: 'Unity imports PNGs from Assets/. Export sheets into Assets/Art/Exports/ and slice them in the Sprite Editor (Grid By Cell Size = frame size). Pixel art needs Filter Mode = Point, Compression = None and a Pixels Per Unit that matches the tile size (e.g. 16).',
   },
   unreal: {
     name: 'Unreal (Paper2D)', blurb: 'Content/Art/... for Paper2D flipbooks and tile sets.',
-    folders: { characters: 'Content/Art/Sprites/Characters', items: 'Content/Art/Sprites/Items', tiles: 'Content/Art/TileSets', backgrounds: 'Content/Art/Backgrounds', ui: 'Content/Art/UI', effects: 'Content/Art/Sprites/Effects', sfx: 'Content/Audio/SFX', music: 'Content/Audio/Music', scenes: 'Content/Art/Layouts', exports: 'Content/Art/Textures' },
+    folders: { characters: 'Content/Art/Sprites/Characters', items: 'Content/Art/Sprites/Items', tiles: 'Content/Art/TileSets', backgrounds: 'Content/Art/Backgrounds', ui: 'Content/Art/UI', effects: 'Content/Art/Sprites/Effects', sfx: 'Content/Audio/SFX', music: 'Content/Audio/Music', scenes: 'Content/Art/Layouts', exports: 'Content/Art/Textures', models: 'Content/Art/Models' },
     extra: ['Content/Maps', 'Content/Blueprints', 'Content/Flipbooks'],
     notes: 'Export PNG sheets to Content/Art/Textures/; import them in the editor, then Create Sprite / Extract Sprites and make a Paper Flipbook. Use the "Paper2D" texture settings (no mipmaps, nearest filter).',
   },
   gamemaker: {
     name: 'GameMaker', blurb: 'sprites/, tilesets/ and rooms/, one folder per sprite.',
-    folders: { characters: 'sprites/characters', items: 'sprites/items', tiles: 'tilesets', backgrounds: 'backgrounds', ui: 'sprites/ui', effects: 'sprites/effects', sfx: 'sounds/sfx', music: 'sounds/music', scenes: 'rooms/layouts', exports: 'sprites/_exports' },
+    folders: { characters: 'sprites/characters', items: 'sprites/items', tiles: 'tilesets', backgrounds: 'backgrounds', ui: 'sprites/ui', effects: 'sprites/effects', sfx: 'sounds/sfx', music: 'sounds/music', scenes: 'rooms/layouts', exports: 'sprites/_exports', models: 'models' },
     extra: ['objects', 'scripts', 'rooms'],
     notes: 'GameMaker imports strips named like spr_name_strip8.png (frame count in the name). Export sheets to sprites/_exports/ with that naming, then import into the IDE. Use the spr_ prefix for sprite names and tl_ for tilesets.',
   },
   phaser: {
     name: 'Phaser / web', blurb: 'public/assets/... served to the browser; spritesheets load with this.load.spritesheet.',
-    folders: { characters: 'public/assets/sprites/characters', items: 'public/assets/sprites/items', tiles: 'public/assets/tilesets', backgrounds: 'public/assets/backgrounds', ui: 'public/assets/ui', effects: 'public/assets/sprites/effects', sfx: 'public/assets/audio/sfx', music: 'public/assets/audio/music', scenes: 'src/levels', exports: 'public/assets/sheets' },
+    folders: { characters: 'public/assets/sprites/characters', items: 'public/assets/sprites/items', tiles: 'public/assets/tilesets', backgrounds: 'public/assets/backgrounds', ui: 'public/assets/ui', effects: 'public/assets/sprites/effects', sfx: 'public/assets/audio/sfx', music: 'public/assets/audio/music', scenes: 'src/levels', exports: 'public/assets/sheets', models: 'public/assets/models' },
     extra: ['src/scenes'],
     notes: 'Export animations as sheets into public/assets/sheets/ and load them with this.load.spritesheet(key, url, { frameWidth, frameHeight }). Set pixelArt: true in the game config.',
   },

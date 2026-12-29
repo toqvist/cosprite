@@ -1,6 +1,7 @@
 // Deterministic software rasterizer for loaded meshes: fixed orthographic views, z-buffer,
 // orthographic camera framed from bounds, fixed top-left directional light. Pure JS + pngjs.
 import { PNG } from 'pngjs';
+import jpeg from 'jpeg-js';
 import { MeshError } from './gltf.js';
 
 export const VIEW_ORDER = ['front', 'right', 'back', 'left'];
@@ -92,7 +93,144 @@ function frameFor(model, size, turntable) {
   return { center: b.center, ppu: size / (extent * 1.1) };
 }
 
-function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = false, yaw = 0, center, ppu }) {
+// ---------------------------------------------------------------------------------------
+// Base colour texture sampling
+
+const MAX_TEXTURE_SIZE = 4096;
+const REPEAT = 10497, CLAMP_TO_EDGE = 33071, MIRRORED_REPEAT = 33648;
+// Decoded RGBA is shared across renders and materials through the resolved image object.
+const DECODED_IMAGES = new WeakMap();
+
+function pngDimensions(bytes) {
+  if (bytes.length < 24) return null;
+  const u32 = (o) => ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+  return { width: u32(16), height: u32(20) };
+}
+
+function jpegDimensions(bytes) {
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) { i++; continue; }
+    let marker = bytes[i + 1];
+    while (marker === 0xff && i + 2 < bytes.length) { i++; marker = bytes[i + 1]; }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+    if (marker === 0xd9 || marker === 0xda) break;
+    const len = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (len < 2) break;
+    const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      return { height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8] };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+function decodeImageData(image) {
+  if (!image || typeof image !== 'object') return { error: 'image not found' };
+  if (DECODED_IMAGES.has(image)) return DECODED_IMAGES.get(image);
+  let result;
+  const fail = (error) => { result = { error }; };
+  if (image.error) fail(image.error);
+  else if (!image.bytes || !image.bytes.length) fail('image not found');
+  else {
+    const mime = String(image.mimeType || '').toLowerCase();
+    if (mime !== 'image/png' && mime !== 'image/jpeg') fail('unsupported image type');
+    else {
+      const dims = mime === 'image/png' ? pngDimensions(image.bytes) : jpegDimensions(image.bytes);
+      if (dims && (!(dims.width > 0) || !(dims.height > 0))) fail('image has zero size');
+      else if (dims && (dims.width > MAX_TEXTURE_SIZE || dims.height > MAX_TEXTURE_SIZE)) fail('image is over 4096×4096');
+      else {
+        try {
+          if (mime === 'image/png') {
+            const png = PNG.sync.read(Buffer.from(image.bytes));
+            if (!(png.width > 0) || !(png.height > 0)) fail('image has zero size');
+            else if (png.width > MAX_TEXTURE_SIZE || png.height > MAX_TEXTURE_SIZE) fail('image is over 4096×4096');
+            else result = { width: png.width, height: png.height, data: png.data };
+          } else {
+            const jpg = jpeg.decode(image.bytes, { useTArray: true, formatAsRGBA: true });
+            if (!(jpg.width > 0) || !(jpg.height > 0)) fail('image has zero size');
+            else if (jpg.width > MAX_TEXTURE_SIZE || jpg.height > MAX_TEXTURE_SIZE) fail('image is over 4096×4096');
+            else result = { width: jpg.width, height: jpg.height, data: jpg.data };
+          }
+        } catch {
+          fail('could not decode image');
+        }
+      }
+    }
+  }
+  DECODED_IMAGES.set(image, result);
+  return result;
+}
+
+function createRenderContext({ textures = true, onWarning = null } = {}) {
+  const told = new Set();
+  return {
+    textures: !!textures,
+    warned: told,
+    plans: new WeakMap(),
+    warn(message) {
+      if (told.has(message)) return;
+      told.add(message);
+      if (typeof onWarning === 'function') onWarning(message);
+    },
+  };
+}
+
+function primitiveTexture(ctx, prim, label) {
+  if (!ctx.textures) return null;
+  if (ctx.plans.has(prim)) return ctx.plans.get(prim);
+  let plan = null;
+  const mat = prim.material;
+  const ref = mat?.baseColorTexture;
+  if (ref) {
+    const image = ref.image;
+    const imageLabel = image?.uri || (image?.index != null ? `image ${image.index}` : 'missing image');
+    if ((ref.texCoord ?? 0) !== 0) {
+      ctx.warn(`texture ${ref.index} (${imageLabel}): uses TEXCOORD_${ref.texCoord}; using base colour`);
+    } else if (!prim.uvs) {
+      ctx.warn(`primitive ${label} has no TEXCOORD_0; using base colour`);
+    } else {
+      const decoded = decodeImageData(image);
+      if (decoded.error) ctx.warn(`texture ${ref.index} (${imageLabel}): ${decoded.error}; using base colour`);
+      else plan = { width: decoded.width, height: decoded.height, data: decoded.data, wrapS: ref.wrapS ?? REPEAT, wrapT: ref.wrapT ?? REPEAT };
+    }
+  }
+  ctx.plans.set(prim, plan);
+  return plan;
+}
+
+function wrapCoord(i, n, mode) {
+  if (mode === CLAMP_TO_EDGE) return i < 0 ? 0 : i >= n ? n - 1 : i;
+  if (mode === MIRRORED_REPEAT) {
+    const period = 2 * n;
+    let m = i % period;
+    if (m < 0) m += period;
+    return m < n ? m : period - 1 - m;
+  }
+  return ((i % n) + n) % n;
+}
+
+function sampleTexture(tex, u, v) {
+  const w = tex.width, h = tex.height;
+  const x = u * w - 0.5, y = v * h - 0.5;
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const fx = x - x0, fy = y - y0;
+  const xa = wrapCoord(x0, w, tex.wrapS), xb = wrapCoord(x0 + 1, w, tex.wrapS);
+  const ya = wrapCoord(y0, h, tex.wrapT), yb = wrapCoord(y0 + 1, h, tex.wrapT);
+  const d = tex.data;
+  const i00 = (ya * w + xa) * 4, i10 = (ya * w + xb) * 4, i01 = (yb * w + xa) * 4, i11 = (yb * w + xb) * 4;
+  const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+  return [
+    d[i00] * w00 + d[i10] * w10 + d[i01] * w01 + d[i11] * w11,
+    d[i00 + 1] * w00 + d[i10 + 1] * w10 + d[i01 + 1] * w01 + d[i11 + 1] * w11,
+    d[i00 + 2] * w00 + d[i10 + 2] * w10 + d[i01 + 2] * w01 + d[i11 + 2] * w11,
+    d[i00 + 3] * w00 + d[i10 + 3] * w10 + d[i01 + 3] * w01 + d[i11 + 3] * w11,
+  ];
+}
+
+function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = false, yaw = 0, center, ppu, textureContext = null }) {
+  const ctx = textureContext || createRenderContext({ textures: false });
   const pixels = new Uint8ClampedArray(size * size * 4);
   if (bg) {
     for (let i = 0; i < size * size; i++) {
@@ -105,9 +243,12 @@ function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = f
   const project = makeProjector(basis, cam);
   const triangles = [];
 
-  for (const prim of model.primitives || []) {
+  const modelPrims = model.primitives || [];
+  for (let piIndex = 0; piIndex < modelPrims.length; piIndex++) {
+    const prim = modelPrims[piIndex];
     const pos = prim.positions, idx = prim.indices, normals = prim.normals;
     const material = prim.material || { baseColorFactor: [1, 1, 1, 1] };
+    const texture = primitiveTexture(ctx, prim, piIndex);
     for (let t = 0; t + 2 < idx.length; t += 3) {
       const ia = idx[t], ib = idx[t + 1], ic = idx[t + 2];
       const vcount = pos.length / 3;
@@ -130,13 +271,18 @@ function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = f
       const bx = pos[ic * 3] - pos[ia * 3], by = pos[ic * 3 + 1] - pos[ia * 3 + 1], bz = pos[ic * 3 + 2] - pos[ia * 3 + 2];
       const faceWorld = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
       const faceFlat = normalToView(faceWorld, basis, cam);
-      triangles.push({ x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material });
+      let uv = null;
+      if (texture && prim.uvs) {
+        const uvs = prim.uvs;
+        uv = [uvs[ia * 2], uvs[ia * 2 + 1], uvs[ib * 2], uvs[ib * 2 + 1], uvs[ic * 2], uvs[ic * 2 + 1]];
+      }
+      triangles.push({ x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material, texture, uv });
     }
   }
 
   const invAreaFactor = (tri) => 1 / tri.area;
   for (const tri of triangles) {
-    const { x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material } = tri;
+    const { x0, y0, z0, x1, y1, z1, x2, y2, z2, area, vn, faceFlat, material, texture, uv } = tri;
     const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
     const maxX = Math.min(size - 1, Math.ceil(Math.max(x0, x1, x2)));
     const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
@@ -157,7 +303,13 @@ function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = f
         const depth = e0 * z0 + e1 * z1 + e2 * z2;
         const pi = py * size + px;
         if (!(depth < zbuf[pi])) continue;
-        zbuf[pi] = depth;
+        let texR = 255, texG = 255, texB = 255, texA = 255;
+        if (texture && uv) {
+          const u = e0 * uv[0] + e1 * uv[2] + e2 * uv[4];
+          const v = e0 * uv[1] + e1 * uv[3] + e2 * uv[5];
+          const texel = sampleTexture(texture, u, v);
+          texR = texel[0]; texG = texel[1]; texB = texel[2]; texA = texel[3];
+        }
         let n = [0, 0, 0];
         if (vn) {
           n = [
@@ -180,10 +332,12 @@ function renderPanel(model, { size, view, bg, shading = 'lambert', wireframe = f
           const lambert = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
           brightness = 0.25 + 0.75 * lambert;
         }
-        const r = Math.max(0, Math.min(255, Math.round(factor[0] * 255 * brightness)));
-        const g = Math.max(0, Math.min(255, Math.round(factor[1] * 255 * brightness)));
-        const b = Math.max(0, Math.min(255, Math.round(factor[2] * 255 * brightness)));
-        const alpha = Math.max(0, Math.min(255, Math.round((factor[3] ?? 1) * 255)));
+        const r = Math.max(0, Math.min(255, Math.round(factor[0] * texR * brightness)));
+        const g = Math.max(0, Math.min(255, Math.round(factor[1] * texG * brightness)));
+        const b = Math.max(0, Math.min(255, Math.round(factor[2] * texB * brightness)));
+        const alpha = Math.max(0, Math.min(255, Math.round((factor[3] ?? 1) * texA)));
+        if (texture && material.alphaMode === 'MASK' && alpha / 255 < (material.alphaCutoff ?? 0.5)) continue;
+        zbuf[pi] = depth;
         blendPixel(pixels, pi, r, g, b, alpha, bg);
       }
     }
@@ -244,9 +398,10 @@ function encodePng(pixels, width, height) {
   return PNG.sync.write(png);
 }
 
-function composeSheet(model, { size, background, shading, wireframe, panels, columns, rows, turntable }) {
+function composeSheet(model, { size, background, shading, wireframe, panels, columns, rows, turntable, textures = true, onWarning = null }) {
   const bg = parseBackground(background);
   const frame = frameFor(model, size, turntable);
+  const ctx = createRenderContext({ textures, onWarning });
   const width = columns * size, height = rows * size;
   const sheet = new Uint8ClampedArray(width * height * 4);
   if (bg) {
@@ -255,7 +410,7 @@ function composeSheet(model, { size, background, shading, wireframe, panels, col
     }
   }
   panels.forEach((panel, i) => {
-    const px = renderPanel(model, { size, view: panel.view, bg, shading, wireframe, yaw: panel.yaw || 0, ...frame });
+    const px = renderPanel(model, { size, view: panel.view, bg, shading, wireframe, yaw: panel.yaw || 0, ...frame, textureContext: ctx });
     const ox = (i % columns) * size, oy = Math.floor(i / columns) * size;
     for (let y = 0; y < size; y++) {
       const row = (oy + y) * width + ox;
@@ -266,20 +421,21 @@ function composeSheet(model, { size, background, shading, wireframe, panels, col
 }
 
 /** Render the fixed four views as one PNG (2 columns: front, right / back, left by default). */
-export function renderFourView(model, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, views = VIEW_ORDER } = {}) {
+export function renderFourView(model, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, views = VIEW_ORDER, textures = true, onWarning = null } = {}) {
   const list = Array.isArray(views) ? views : VIEW_ORDER;
   if (!list.length) throw new MeshError('bad-views', 'no views to render');
   for (const v of list) if (!VIEW_ORDER.includes(v)) throw new MeshError('bad-views', `unknown view "${v}" (use ${VIEW_ORDER.join(', ')})`);
   const columns = list.length <= 1 ? 1 : 2;
   const rows = Math.ceil(list.length / columns);
   return composeSheet(model, {
-    size, background, shading, wireframe, turntable: false,
+    size, background, shading, wireframe, turntable: false, textures, onWarning,
     panels: list.map((view) => ({ view, yaw: 0 })), columns, rows,
   });
 }
 
 /** Render a contact sheet of different posed models (an animation sheet) with one shared frame. */
-export function renderSheet(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', columns = 4, yaw = 0 } = {}) {
+export function renderSheet(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', columns = 4, yaw = 0, textures = true, onWarning = null } = {}) {
+  const ctx = createRenderContext({ textures, onWarning });
   if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderSheet needs at least one model');
   if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -306,7 +462,7 @@ export function renderSheet(models, { size = 256, background = 'transparent', sh
     }
   }
   models.forEach((model, i) => {
-    const px = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame });
+    const px = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame, textureContext: ctx });
     const ox = (i % cols) * size, oy = Math.floor(i / cols) * size;
     for (let y = 0; y < size; y++) {
       const row = (oy + y) * width + ox;
@@ -317,11 +473,11 @@ export function renderSheet(models, { size = 256, background = 'transparent', sh
 }
 
 /** Render a turntable contact sheet PNG: `frames` evenly spaced views around +Y, `columns` per row. */
-export function renderTurntable(model, { frames = 8, size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4 } = {}) {
+export function renderTurntable(model, { frames = 8, size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4, textures = true, onWarning = null } = {}) {
   const count = Math.max(1, Math.floor(frames));
   const cols = Math.max(1, Math.min(count, Math.floor(columns)));
   const rows = Math.ceil(count / cols);
   const panels = [];
   for (let i = 0; i < count; i++) panels.push({ view: 'front', yaw: (2 * Math.PI * i) / count });
-  return composeSheet(model, { size, background, shading, wireframe, turntable: true, panels, columns: cols, rows });
+  return composeSheet(model, { size, background, shading, wireframe, turntable: true, panels, columns: cols, rows, textures, onWarning });
 }

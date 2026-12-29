@@ -21,9 +21,10 @@ const help = `mesh <command>
   info     <file.glb|gltf> [--json]                 bounds, triangles, nodes, materials, textures, extensions
   validate <file.glb|gltf> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
   render   <file.glb|gltf> [out.png] [--views four|front,right,back,left] [--turntable N]
-           [--size S] [--background transparent|#rrggbb] [--wireframe]
+           [--size S] [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
            Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
            --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
+           Base colour textures render by default; --no-texture shades with flat material colours.
   transform <in.glb|gltf> [out] [--scale S|x,y,z] [--rotate rx,ry,rz] [--translate x,y,z]
             [--pivot origin|feet|center]      out defaults to in; format follows the output extension
 
@@ -100,6 +101,8 @@ if (cmd === 'info') {
   if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
   const background = flags.background && flags.background !== true ? String(flags.background) : 'transparent';
   const wireframe = !!flags.wireframe;
+  const textures = !flags['no-texture'];
+  const onWarning = (message) => console.error('warning: ' + message);
   const stem = path.basename(file).replace(/\.(glb|gltf)$/i, '');
   const dir = path.dirname(path.resolve(file));
   try {
@@ -110,7 +113,7 @@ if (cmd === 'info') {
       const cols = Math.max(1, Math.min(frames, Number.isInteger(columns) && columns > 0 ? columns : 4));
       const rows = Math.ceil(frames / cols);
       const out = pos[1] || path.join(dir, `${stem}.turntable.png`);
-      const png = renderTurntable(model, { frames, size, background, wireframe, columns: cols });
+      const png = renderTurntable(model, { frames, size, background, wireframe, columns: cols, textures, onWarning });
       fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
       fs.writeFileSync(out, png);
       console.log(`wrote ${out} (${cols * size}x${rows * size})`);
@@ -121,7 +124,7 @@ if (cmd === 'info') {
       const cols = raw.length <= 1 ? 1 : 2;
       const rows = Math.ceil(raw.length / cols);
       const out = pos[1] || path.join(dir, `${stem}.four-view.png`);
-      const png = renderFourView(model, { size, background, wireframe, views: raw });
+      const png = renderFourView(model, { size, background, wireframe, views: raw, textures, onWarning });
       fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
       fs.writeFileSync(out, png);
       console.log(`wrote ${out} (${cols * size}x${rows * size})`);

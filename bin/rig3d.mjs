@@ -31,7 +31,9 @@ const help = `rig3d <command>
   render  <model.glb|gltf> [out.png] --rig rig3d.json [--anim anim3d.json] [--clip ID] [--frame N]
           [--sheets [--every N] [--columns C]] [--turntable N]
           [--size S] [--views four|front,right,back,left] [--background transparent|#rrggbb] [--wireframe]
+          [--texture|--no-texture]
           Poses the model through the shared evaluator and renders with the deterministic rasterizer.
+          Base colour textures render by default; --no-texture shades with flat material colours.
   analyze <model.glb|gltf> --rig rig3d.json [--anim anim3d.json] [--clip ID] [--ground Y] [--json]
           skeleton validity, skin weight sums, unweighted vertices, loop seam, pops, contacts,
           root motion; exits 1 on errors
@@ -219,6 +221,8 @@ try {
     if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
     const background = flags.background && flags.background !== true ? String(flags.background) : 'transparent';
     const wireframe = !!flags.wireframe;
+    const textures = !flags['no-texture'];
+    const onWarning = (message) => console.error('warning: ' + message);
     const stem = path.basename(file).replace(/\.(glb|gltf)$/i, '');
     const dir = path.dirname(path.resolve(file));
     const tag = `${clip ? clip.id + '.' : 'pose.'}f${frame}`;
@@ -237,7 +241,7 @@ try {
         const view = flags.view && flags.view !== true ? String(flags.view) : 'front';
         if (!VIEW_ORDER.includes(view)) die(`error: unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
         const out = outArg ? path.resolve(outArg) : path.join(dir, `${stem}.${clip.id}.sheet.png`);
-        const png = renderSheet(models, { size, background, wireframe, view, columns: Number.isInteger(columns) && columns > 0 ? columns : 4 });
+        const png = renderSheet(models, { size, background, wireframe, view, columns: Number.isInteger(columns) && columns > 0 ? columns : 4, textures, onWarning });
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, png);
         console.log(`wrote ${out} (${frames.length} frames)`);
@@ -248,7 +252,7 @@ try {
         const cols = Math.max(1, Math.min(frames, Number.isInteger(columns) && columns > 0 ? columns : 4));
         const rows = Math.ceil(frames / cols);
         const out = outArg ? path.resolve(outArg) : path.join(dir, `${stem}.${tag}.turntable.png`);
-        const png = renderTurntable(poseAt(frame), { frames, size, background, wireframe, columns: cols });
+        const png = renderTurntable(poseAt(frame), { frames, size, background, wireframe, columns: cols, textures, onWarning });
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, png);
         console.log(`wrote ${out} (${cols * size}x${rows * size})`);
@@ -259,7 +263,7 @@ try {
         const cols = raw.length <= 1 ? 1 : 2;
         const rows = Math.ceil(raw.length / cols);
         const out = outArg ? path.resolve(outArg) : path.join(dir, `${stem}.${tag}.png`);
-        const png = renderFourView(poseAt(frame), { size, background, wireframe, views: raw });
+        const png = renderFourView(poseAt(frame), { size, background, wireframe, views: raw, textures, onWarning });
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, png);
         console.log(`wrote ${out} (${cols * size}x${rows * size})`);

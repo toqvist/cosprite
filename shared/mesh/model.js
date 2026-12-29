@@ -1,18 +1,21 @@
 // Normalised triangle mesh model built from glTF 2.0, plus bounds, stats, transform and write helpers.
 import {
-  MeshError, parseMesh, resolveBuffers, readAccessor, computeWorldMatrices, nodePaths,
-  rootNodes, extractMaterials, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
+  MeshError, parseMesh, resolveBuffers, resolveImages, readAccessor, computeWorldMatrices, nodePaths,
+  rootNodes, extractMaterials, linkMaterialTextures, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
   decomposeTRS, transformPoint, normalMatrix, transformNormal, serializeGLB, stringifyGLTF,
 } from './gltf.js';
 
 /**
  * Load a `.glb` buffer, `.gltf` text/object or parsed document into a world-space triangle model.
- * Options: `readUri(uri, index)` resolves external buffers, `buffers` supplies them directly.
+ * Options: `readUri(uri, index)` resolves external buffers, `buffers` supplies them directly,
+ * `readImage(uri, index)` resolves external images and `images` maps image URIs to bytes.
  */
 export function loadMesh(input, opts = {}) {
   const { json, bin } = parseMesh(input);
   const buffers = resolveBuffers(json, { bin, buffers: opts.buffers, readUri: opts.readUri });
+  const resolvedImages = resolveImages(json, buffers, { images: opts.images, readImage: opts.readImage });
   const materials = extractMaterials(json);
+  linkMaterialTextures(materials, json, resolvedImages);
   const fallback = defaultMaterial();
   const { worlds, parentOf } = computeWorldMatrices(json);
   const paths = nodePaths(json);
@@ -195,7 +198,7 @@ export function loadMesh(input, opts = {}) {
     json, bin, buffers,
     nodes, primitives, materials, skins,
     textures: json.textures || [],
-    images: json.images || [],
+    images: resolvedImages,
     extensionsRequired: json.extensionsRequired || [],
     extensionsUsed: json.extensionsUsed || [],
   };

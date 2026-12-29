@@ -147,6 +147,104 @@ function decodeDataUri(uri) {
   return ENCODE.encode(decodeURIComponent(body));
 }
 
+function decodeDataUriWithType(uri) {
+  const comma = uri.indexOf(',');
+  if (comma < 0) throw new MeshError('bad-image', 'malformed data URI in image');
+  const meta = uri.slice(5, comma);
+  const parts = meta.split(';');
+  const mimeType = parts[0] && parts[0] !== 'application/octet-stream' ? parts[0].toLowerCase() : null;
+  const body = uri.slice(comma + 1);
+  const bytes = /;base64/i.test(meta) ? base64ToBytes(body) : ENCODE.encode(decodeURIComponent(body));
+  return { bytes, mimeType };
+}
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** Media type from file magic: `image/png`, `image/jpeg` or null. */
+export function sniffImageMime(bytes) {
+  if (!bytes || bytes.length < 3) return null;
+  if (bytes.length >= 8 && PNG_MAGIC.every((b, i) => bytes[i] === b)) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  return null;
+}
+
+/**
+ * Resolve `json.images` into objects carrying their bytes and media type. A missing or unreadable
+ * image records `error` instead of throwing, so loading, info and validation still work and a
+ * render can fall back to the flat base colour.
+ */
+export function resolveImages(json, buffers, { images = null, readImage = null } = {}) {
+  return (json.images || []).map((def, index) => {
+    const uri = typeof def?.uri === 'string' ? def.uri : null;
+    const image = { index, uri, mimeType: def?.mimeType ? String(def.mimeType).toLowerCase() : null, bytes: null, error: null };
+    try {
+      if (def?.bufferView != null) {
+        const bv = (json.bufferViews || [])[def.bufferView];
+        if (!bv) throw new MeshError('bad-image', `bufferView ${def.bufferView} does not exist`);
+        const buf = buffers?.[bv.buffer];
+        if (!buf) throw new MeshError('bad-image', `buffer ${bv.buffer} is missing`);
+        const start = bv.byteOffset || 0;
+        const end = start + (bv.byteLength || 0);
+        if (start < 0 || end > buf.byteLength) throw new MeshError('bad-image', 'image bufferView is out of range');
+        image.bytes = buf.slice(start, end);
+      } else if (uri && uri.startsWith('data:')) {
+        const parsed = decodeDataUriWithType(uri);
+        image.bytes = toBytes(parsed.bytes);
+        if (!image.mimeType) image.mimeType = parsed.mimeType;
+      } else if (uri) {
+        let data = null;
+        if (images && Object.prototype.hasOwnProperty.call(images, uri)) data = images[uri];
+        else if (images) {
+          let decoded = uri;
+          try { decoded = decodeURIComponent(uri); } catch {}
+          if (decoded !== uri && Object.prototype.hasOwnProperty.call(images, decoded)) data = images[decoded];
+        }
+        if (data == null && typeof readImage === 'function') data = readImage(uri, index);
+        if (data == null) throw new MeshError('missing-image', 'image not found');
+        image.bytes = toBytes(data);
+      } else {
+        throw new MeshError('missing-image', 'image has no data');
+      }
+      if (!image.mimeType) image.mimeType = sniffImageMime(image.bytes);
+    } catch (e) {
+      image.bytes = null;
+      if (e?.code === 'bad-path') image.error = 'bad path';
+      else if (e?.code === 'missing-image' || e?.code === 'bad-input') image.error = 'image not found';
+      else image.error = e?.message || 'image not found';
+    }
+    return image;
+  });
+}
+
+const WRAP_MODES = new Set([33071, 33648, 10497]);
+const wrapMode = (v) => (WRAP_MODES.has(v) ? v : 10497);
+
+/** Attach resolved texture, sampler and image links to each material's `baseColorTexture`. */
+export function linkMaterialTextures(materials, json, images) {
+  const textures = json.textures || [];
+  const samplers = json.samplers || [];
+  for (const mat of materials) {
+    const ref = mat.baseColorTexture;
+    if (!ref) continue;
+    const tex = textures[ref.index];
+    if (!tex || typeof tex !== 'object') {
+      mat.baseColorTexture = { index: ref.index, texCoord: ref.texCoord ?? 0, imageIndex: null, image: null, wrapS: 10497, wrapT: 10497 };
+      continue;
+    }
+    const imageIndex = Number.isInteger(tex.source) ? tex.source : null;
+    const image = imageIndex != null ? (images[imageIndex] || null) : null;
+    const sampler = tex.sampler != null ? samplers[tex.sampler] : null;
+    mat.baseColorTexture = {
+      index: ref.index,
+      texCoord: ref.texCoord ?? 0,
+      imageIndex,
+      image,
+      wrapS: wrapMode(sampler?.wrapS),
+      wrapT: wrapMode(sampler?.wrapT),
+    };
+  }
+}
+
 /**
  * Resolve `json.buffers` to byte arrays. `bin` is the GLB BIN chunk; `buffers` may be an array
  * (indexed by buffer index) or an object keyed by URI; `readUri` loads external relative URIs.
@@ -388,7 +486,7 @@ export function transformNormal(n3, n) {
 
 const DEFAULT_MATERIAL = Object.freeze({
   index: null, name: 'default', baseColorFactor: [1, 1, 1, 1], textureIndices: [], textured: false,
-  metallicFactor: 1, roughnessFactor: 1, alphaMode: 'OPAQUE', doubleSided: false,
+  baseColorTexture: null, metallicFactor: 1, roughnessFactor: 1, alphaMode: 'OPAQUE', alphaCutoff: 0.5, doubleSided: false,
 });
 
 export function extractMaterials(json) {
@@ -404,15 +502,21 @@ export function extractMaterials(json) {
     const factor = Array.isArray(pbr.baseColorFactor) && pbr.baseColorFactor.length === 4
       ? pbr.baseColorFactor.map((v) => Number(v))
       : [1, 1, 1, 1];
+    const baseRef = pbr.baseColorTexture;
+    const baseColorTexture = baseRef && Number.isInteger(baseRef.index)
+      ? { index: baseRef.index, texCoord: baseRef.texCoord ?? 0 }
+      : null;
     return {
       index,
       name: mat.name || `material_${index}`,
       baseColorFactor: factor,
+      baseColorTexture,
       textureIndices,
       textured: textureIndices.length > 0,
       metallicFactor: pbr.metallicFactor ?? 1,
       roughnessFactor: pbr.roughnessFactor ?? 1,
       alphaMode: mat.alphaMode || 'OPAQUE',
+      alphaCutoff: Number.isFinite(mat.alphaCutoff) ? mat.alphaCutoff : 0.5,
       doubleSided: !!mat.doubleSided,
     };
   });
@@ -421,6 +525,7 @@ export function extractMaterials(json) {
 export function defaultMaterial() {
   return { ...DEFAULT_MATERIAL, baseColorFactor: [...DEFAULT_MATERIAL.baseColorFactor], textureIndices: [] };
 }
+
 
 /** Euler XYZ angles in radians from a GLB quaternion, matching the rotation order `trsMatrix` builds. */
 export function quatToEuler(q) {

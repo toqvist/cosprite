@@ -23,6 +23,8 @@ export interface ModelState {
   model: MeshModel | null;
   bin: Uint8Array | null;
   buffers: Uint8Array[] | null;
+  images: Record<string, Uint8Array> | null;
+  reloadTick: number;
   past: ModelSnapshot[]; future: ModelSnapshot[];
   savedText: string;
   saveState: 'saved' | 'saving' | 'dirty' | 'error';
@@ -31,6 +33,7 @@ export interface ModelState {
   selJoint: string | null;
   view: ModelView;
   wireframe: boolean;
+  textures: boolean;
   grid: boolean;
   axes: boolean;
   fit: number;
@@ -51,9 +54,9 @@ export interface ModelState {
 }
 
 const initial = () => ({
-  path: null, format: null, doc: null, model: null, bin: null, buffers: null,
+  path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
   past: [], future: [], savedText: '', saveState: 'saved' as const, error: null,
-  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, grid: true, axes: true, fit: 0, tick: 0,
+  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, textures: true, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
   posed: null, clipId: null, frame: 0, playing: false,
@@ -68,7 +71,8 @@ let toastFn: (t: string) => void = () => {};
 export function setModelToast(fn: (t: string) => void) { toastFn = fn; }
 export const mtoast = (t: string) => toastFn(t);
 
-const loadDoc = (doc: ModelDoc, buffers: Uint8Array[] | null): MeshModel => MM.loadMesh(doc, { buffers: buffers || undefined }) as MeshModel;
+const loadDoc = (doc: ModelDoc, buffers: Uint8Array[] | null, images: Record<string, Uint8Array> | null = null): MeshModel =>
+  MM.loadMesh(doc, { buffers: buffers || undefined, images: images || undefined }) as MeshModel;
 const pruneSel = (sel: number[], doc: ModelDoc) => sel.filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.nodes || []).length);
 
 export function sidecarPaths(path: string) {
@@ -156,7 +160,8 @@ export async function openModel(path: string) {
     }
     const clipId = anim?.clips?.[0]?.id ?? null;
     const next = {
-      path, format: loaded.format, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers,
+      path, format: loaded.format, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
+      reloadTick: mget().reloadTick + 1,
       savedText: loaded.savedText, saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
       error: null, view: 'persp' as ModelView, tick: mget().tick + 1,
       rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
@@ -169,7 +174,8 @@ export async function openModel(path: string) {
   } catch (e) {
     if (mget().path !== path) return false;
     mset({
-      path, format: modelFormat(path), doc: null, model: null, bin: null, buffers: null,
+      path, format: modelFormat(path), doc: null, model: null, bin: null, buffers: null, images: {},
+      reloadTick: mget().reloadTick + 1,
       savedText: '', saveState: 'saved', past: [], future: [], sel: [], selJoint: null, error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
       posed: null, clipId: null, frame: 0, playing: false,
@@ -251,7 +257,7 @@ export function modelCommit(doc: ModelDoc, record = true) {
   const s = mget();
   if (!s.doc) return;
   let model: MeshModel;
-  try { model = loadDoc(doc, s.buffers); }
+  try { model = loadDoc(doc, s.buffers, s.images); }
   catch (e) { mtoast('Edit failed: ' + (e as Error).message); return; }
   const next = {
     doc, model,
@@ -302,7 +308,7 @@ function restoreSnapshot(snap: ModelSnapshot, past: ModelSnapshot[], future: Mod
   const s = mget();
   if (!snap || !snap.doc) return;
   let model: MeshModel;
-  try { model = loadDoc(snap.doc, s.buffers); } catch { return; }
+  try { model = loadDoc(snap.doc, s.buffers, s.images); } catch { return; }
   const clipId = snap.anim && snap.anim.clips ? (snap.anim.clips.some((c: any) => c.id === s.clipId) ? s.clipId : snap.anim.clips[0]?.id ?? null) : null;
   const base = {
     doc: snap.doc, model, rig: snap.rig, anim: snap.anim,
@@ -343,7 +349,8 @@ export async function onModelFs(path: string) {
     const cur = mget();
     if (cur.path !== path || loaded.savedText === cur.savedText) return false;
     const next = {
-      doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers,
+      doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
+      reloadTick: cur.reloadTick + 1,
       savedText: loaded.savedText, saveState: 'saved' as const, error: null,
       past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
       sel: pruneSel(cur.sel, loaded.doc),

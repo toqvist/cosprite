@@ -572,4 +572,30 @@ describe('scene CLI', () => {
     expect(runCli(['render', file, single, '--view', 'front', '--size', '64']).status).toBe(0);
     expect([PNG.sync.read(fs.readFileSync(single)).width, PNG.sync.read(fs.readFileSync(single)).height]).toEqual([64, 64]);
   });
+
+  it('render samples base colour textures by default and shades flat with --no-texture', () => {
+    const dir = tmp();
+    put(dir, path.join('models', 'cube.glb'), cubeGLB({ textured: true, texture: 'solid' }));
+    put(dir, path.join('models', 'plain.glb'), cubeGLB());
+    const sceneFor = (model) => ({
+      format: SCENE3D_FORMAT, units: 'm', collision: [], lods: [], meta: {},
+      instances: [{ id: 'a', model, transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true }],
+    });
+    const textured = put(dir, 'tex.scene3d.json', JSON.stringify(sceneFor('models/cube.glb')));
+    const plain = put(dir, 'plain.scene3d.json', JSON.stringify(sceneFor('models/plain.glb')));
+    const on = path.join(dir, 'on.png');
+    const off = path.join(dir, 'off.png');
+    const base = path.join(dir, 'base.png');
+    expect(runCli(['render', textured, on, '--view', 'front', '--size', '64']).status).toBe(0);
+    const offRun = runCli(['render', textured, off, '--view', 'front', '--size', '64', '--no-texture']);
+    expect(offRun.status).toBe(0);
+    expect(offRun.stderr).toBe('');
+    expect(runCli(['render', plain, base, '--view', 'front', '--size', '64']).status).toBe(0);
+    expect(Buffer.compare(fs.readFileSync(on), fs.readFileSync(off))).not.toBe(0);
+    expect(Buffer.compare(fs.readFileSync(off), fs.readFileSync(base))).toBe(0);
+    const png = PNG.sync.read(fs.readFileSync(on));
+    const px = [0, 1, 2, 3].map((k) => png.data[(32 * png.width + 32) * 4 + k]);
+    expect(px[2]).toBeGreaterThan(px[0]); // blue dominates the [51,102,153] texture
+    expect(px[3]).toBe(255);
+  });
 });

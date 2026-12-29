@@ -54,6 +54,7 @@ function disposeObject(obj: THREE.Object3D) {
   obj.traverse((c: any) => {
     c.geometry?.dispose?.();
     const m = c.material;
+    // Material.dispose leaves its map alive: base-colour textures are owned by the per-file cache.
     if (Array.isArray(m)) m.forEach((x) => x?.dispose?.());
     else m?.dispose?.();
   });

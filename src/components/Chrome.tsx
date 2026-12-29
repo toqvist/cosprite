@@ -145,7 +145,7 @@ function ProjectChip() {
       } },
       { sep: true },
       { label: `Game engine: ${p?.layout?.name || 'none'}…`, icon: <I.gear size={14} />, onClick: engineDialog },
-      { label: 'Image & video providers…', icon: <I.wand size={14} />, onClick: () => providersDialog() },
+      { label: 'Image, video & 3D providers…', icon: <I.wand size={14} />, onClick: () => providersDialog() },
       { label: 'Show in Finder', icon: <I.folder size={14} />, onClick: () => api.post('/api/reveal', {}) },
       { sep: true },
       { label: 'Take the tour', icon: <I.sparkle size={14} />, onClick: () => import('./Tour').then((m) => m.startTour()) },

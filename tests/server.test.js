@@ -73,7 +73,7 @@ describe('workspace API', () => {
     expect(fs.readdirSync(path.join(root, '.studio', 'trash')).some((n) => n.endsWith('characters copy'))).toBe(true);
   });
   it('lists the seeded sprite, codex and 3D skills', async () => {
-    expect((await (await api('/api/skills')).json()).map((s) => s.name)).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
+    expect((await (await api('/api/skills')).json()).map((s) => s.name)).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-gen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
   });
 });
 
@@ -214,6 +214,18 @@ describe('AI generation API', () => {
     expect(text).not.toContain('r8_secret');
     expect(JSON.parse(text)).toHaveProperty('ffmpeg');
     await post('/api/gen/providers', { id: 'replicate', key: '' });
+  });
+  it('lists and saves 3D model providers without returning the key, and routes model generation', async () => {
+    const saved = await (await post('/api/gen/model-providers', { id: 'tripo', key: 'trip_secret_wxyz', model: 'v3.1-20260211' })).json();
+    expect(saved.providers.find((p) => p.id === 'tripo')).toMatchObject({ configured: true, hint: '…wxyz', source: 'settings', model: 'v3.1-20260211' });
+    const text = await (await api('/api/gen/model-providers')).text();
+    expect(text).not.toContain('trip_secret');
+    await post('/api/gen/model-providers', { id: 'tripo', key: '', model: '' });
+    expect((await (await api('/api/gen/model-providers')).json()).providers.find((p) => p.id === 'tripo').configured).toBe(false);
+    // The model op is wired into the generation route (an unknown provider is rejected by the pipeline, not as a missing op).
+    const r = await post('/api/gen/model', { prompt: 'a chest', provider: 'nope' });
+    expect(r.status).not.toBe(404);
+    expect((await r.json()).error).toMatch(/unknown model provider/);
   });
   it('turns a sheet image in the project into a sprite and reports progress on the socket', async () => {
     const { fakeSheet } = await import('./helpers/fake-sheet.js');

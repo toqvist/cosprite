@@ -17,12 +17,17 @@ describe('skills', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-skills-'));
     await seedSkills(root, '/app');
     const names = (await listSkills(root)).map((s) => s.name);
-    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
+    expect(names).toEqual(['ai-sprite-sheet', 'animation-cycle', 'cosprite-imagegen', 'mesh-gen', 'mesh-handbook', 'pixel-sprite', 'rig-animate', 'rig-build', 'sprite-from-reference', 'tileset', 'vector-art', 'vector-edit', 'vector-handbook', 'vector-trace']);
     // 3D and Codex-only skills live under .agents/skills; their CLI placeholder is filled in.
     const meshSkill = fs.readFileSync(path.join(root, '.agents/skills/mesh-handbook/SKILL.md'), 'utf8');
     expect(meshSkill).toContain('node "/app/bin/mesh.mjs" info');
     expect(meshSkill).not.toContain('{{');
     expect(fs.existsSync(path.join(root, '.claude/skills/mesh-handbook'))).toBe(false);
+    const genSkill = fs.readFileSync(path.join(root, '.agents/skills/mesh-gen/SKILL.md'), 'utf8');
+    expect(genSkill).toContain('node "/app/bin/mesh.mjs" gen');
+    expect(genSkill).toContain('TRIPO_API_KEY');
+    expect(genSkill).not.toContain('{{');
+    expect(fs.existsSync(path.join(root, '.claude/skills/mesh-gen'))).toBe(false);
     // When the same skill name appears in both folders, .agents wins.
     fs.mkdirSync(path.join(root, '.claude/skills/mesh-handbook'), { recursive: true });
     fs.writeFileSync(path.join(root, '.claude/skills/mesh-handbook/SKILL.md'), '---\nname: mesh-handbook\ndescription: old\n---\nold copy');

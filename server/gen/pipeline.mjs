@@ -35,7 +35,7 @@ export function slug(text, fallback = 'sprite') {
   return s || fallback;
 }
 
-function unique(root, rel) {
+export function unique(root, rel) {
   let abs = inside(root, rel);
   const m = abs.match(/^(.*?)((\.sprite)?\.[a-z0-9]+)$/i);
   const stem = m ? m[1] : abs, ext = m ? m[2] : '';

@@ -1,0 +1,324 @@
+{
+  "format": "cosprite/scene3d@1",
+  "units": "m",
+  "instances": [
+    {
+      "id": "sky",
+      "name": "Storm sky",
+      "model": "sky.glb",
+      "transform": {
+        "p": [
+          0,
+          0,
+          -6.4
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_01",
+      "name": "Short tower A",
+      "model": "tower-short.glb",
+      "transform": {
+        "p": [
+          -4.5,
+          0,
+          -0.6
+        ],
+        "r": [
+          0,
+          -0.03489949670250097,
+          0,
+          0.9993908270190958
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_02",
+      "name": "Mid tower A",
+      "model": "tower.glb",
+      "transform": {
+        "p": [
+          -2.1,
+          0,
+          -1.6
+        ],
+        "r": [
+          0,
+          0.08715574274765817,
+          0,
+          0.9961946980917455
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_03",
+      "name": "Tall tower",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          0.15,
+          0,
+          -2.4
+        ],
+        "r": [
+          0,
+          -0.0697564737441253,
+          0,
+          0.9975640502598242
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_04",
+      "name": "Mid tower B",
+      "model": "tower.glb",
+      "transform": {
+        "p": [
+          2.55,
+          0,
+          -1.1
+        ],
+        "r": [
+          0,
+          0.05233595624294383,
+          0,
+          0.9986295347545738
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_05",
+      "name": "Short tower B",
+      "model": "tower-short.glb",
+      "transform": {
+        "p": [
+          4.5,
+          0,
+          -0.1
+        ],
+        "r": [
+          0,
+          -0.12186934340514748,
+          0,
+          0.992546151641322
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_06",
+      "name": "Tall tower B",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          1.15,
+          0,
+          -4.2
+        ],
+        "r": [
+          0,
+          0.15643446504023087,
+          0,
+          0.9876883405951378
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "rooftop",
+      "name": "Rooftop floor",
+      "model": "roof.glb",
+      "transform": {
+        "p": [
+          0,
+          0,
+          4
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "railing",
+      "name": "Foreground railing",
+      "model": "railing.glb",
+      "transform": {
+        "p": [
+          0,
+          0.4,
+          6.42
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "building_left",
+      "name": "Ledge building",
+      "model": "building-near.glb",
+      "transform": {
+        "p": [
+          -3.65,
+          0.4,
+          2.6
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "building_right",
+      "name": "Right wall",
+      "model": "building-near.glb",
+      "transform": {
+        "p": [
+          3.65,
+          0.4,
+          2.6
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "ninja",
+      "name": "Ninja",
+      "model": "ninja.glb",
+      "transform": {
+        "p": [
+          -0.55,
+          0.4,
+          4.55
+        ],
+        "r": [
+          0,
+          0.0697564737441253,
+          0,
+          0.9975640502598242
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "greatsword",
+      "name": "Greatsword",
+      "model": "greatsword.glb",
+      "transform": {
+        "p": [
+          1.15,
+          0.4,
+          4.25
+        ],
+        "r": [
+          -0.06626481129138215,
+          0.0410440103452586,
+          -0.1420855626853777,
+          0.9867806528685468
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    }
+  ],
+  "collision": [],
+  "lods": [],
+  "meta": {
+    "name": "Neon Rooftop 3D",
+    "note": "Low-poly 3D recreation of the Neon Rooftop duel roof: storm sky, neon city towers, wet roof, railing, near buildings and the purple ninja."
+  }
+}

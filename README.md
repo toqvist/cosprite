@@ -65,6 +65,10 @@ and effect galleries, music and sound effects with a cue sheet, a pixel font, pa
 data. Open `scenes/01-rooftop-duel` from Assets and press play to watch the duel move. The sample
 lives in `samples/neon-rooftop/` and has its own README.
 
+A low-poly 3D version of the rooftop lives beside it in `models/`: the ninja, the rooftop pieces,
+the editable `neon-rooftop-3d.scene3d.json` scene and the merged `neon-rooftop-3d.glb`, ready to
+orbit in the 3D tab.
+
 ### Options
 
 | Flag | Environment variable | Default | What |

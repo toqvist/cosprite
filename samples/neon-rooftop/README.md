@@ -17,6 +17,7 @@ in a small corner player when this sample opens, until you dismiss it.
 | `effects/` | Clash burst, skid dust, fire wave, wall blast, wall-run dust, slash combo, smoke vanish, ground slam, reappear sparks, dash slash, ember dissolve, lightning, and seamless rain (far, near, splashes) |
 | `backgrounds/` | Parallax layers: sky, far city, mid city with neon, rain haze, near buildings, wet roof, foreground rail. Each layer's `meta.parallax` is the scroll factor used in the film |
 | `scenes/` | `01-rooftop-duel` and `02-ledge-opening` (320x180, 16:9), plus galleries of every ninja move, knight move and effect (640x360) |
+| `models/` | 3D demo of the rooftop: `ninja.glb`, the rooftop pieces (`roof.glb`, `railing.glb`, `building-near.glb`, `tower*.glb`, `sky.glb`, `greatsword.glb`), the `neon-rooftop-3d.scene3d.json` prefab and `neon-rooftop-3d.glb`, the whole scene merged into one viewable model |
 | `audio/` | Music, rain ambience and 7 sound effects |
 | `fonts/` | `rooftop-3x5`: an original 3x5 pixel font as BMFont (`.fnt` + `.png`) and `.bdf` |
 | `palettes/` | The film's palette (`.gpl`, `.hex`) and the ninja's own |
@@ -25,7 +26,9 @@ in a small corner player when this sample opens, until you dismiss it.
 
 ## Notes
 
+- Open `models/neon-rooftop-3d.glb` from Assets to orbit the whole 3D rooftop in the 3D tab, or open `models/ninja.glb` on its own. `models/neon-rooftop-3d.scene3d.json` is the editable scene of model instances that exports the merged GLB.
 - Sprites run at 25 fps (40 ms frames; held poses are merged into longer frames). Character pivots sit on the pelvis.
 - Characters face right; flip them to face left.
 - The characters, backgrounds and effects were drawn in code; the sound and music were generated with ElevenLabs.
+- The 3D ninja (`models/ninja.glb`) was generated in Tripo from a text prompt and converted to flat palette materials; the other 3D rooftop pieces were built in code.
 - Licensed with the app (MIT).

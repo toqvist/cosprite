@@ -30,4 +30,5 @@ in a small corner player when this sample opens, until you dismiss it.
 - Sprites run at 25 fps (40 ms frames; held poses are merged into longer frames). Character pivots sit on the pelvis.
 - Characters face right; flip them to face left.
 - The characters, backgrounds and effects were drawn in code; the sound and music were generated with ElevenLabs.
+- The 3D ninja (`models/ninja.glb`) was generated in Tripo from a text prompt and converted to flat palette materials; the other 3D rooftop pieces were built in code.
 - Licensed with the app (MIT).

@@ -29,7 +29,7 @@ export function kindOf(name) {
   if (n.endsWith('.sprite.json')) return 'sprite';
   if (n.endsWith('.scene.json')) return 'scene';
   if (n.endsWith('.vector.json')) return 'vector';
-  if (n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
+  if (n.endsWith('.scene3d.json') || n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
   const ext = n.split('.').pop();
   for (const [kind, exts] of Object.entries(KINDS)) if (exts.includes(ext)) return kind;
   return 'file';
@@ -119,6 +119,7 @@ export function agentGuide(appDir, meta, engine) {
   const cli = path.join(appDir, 'bin', 'sprite.mjs');
   const meshCli = path.join(appDir, 'bin', 'mesh.mjs');
   const rig3dCli = path.join(appDir, 'bin', 'rig3d.mjs');
+  const scene3dCli = path.join(appDir, 'bin', 'scene.mjs');
   const layout = engine ? Object.entries(engine.folders).map(([k, v]) => `- ${k}: \`${v}/\``).join('\n') : '';
   const project = meta && engine ? `
 ## This project: ${meta.name} (${engine.name})
@@ -142,6 +143,7 @@ editor (the user sees your change immediately and can undo it), so prefer small,
 - \`*.vector.json\` — a vector drawing (shapes, paths, gradients), optionally rigged and animated.
 - \`*.glb\` / \`*.gltf\` — 3D models in glTF 2.0 (see "3D models" below).
 - \`*.rig3d.json\` / \`*.anim3d.json\` — a model's rig (skeleton, roles, IK) and animation clips.
+- \`*.scene3d.json\` — a 3D prefab: model instances with transforms, collision shapes and LOD levels.
 - \`*.png\` — plain images (references, exports). \`exports/\` holds exported sheets and GIFs.
 
 ## Sprite format (\`cosprite/sprite@1\`)
@@ -220,6 +222,22 @@ to build a skeleton, \`addIK\` for two-bone IK, \`addClip\`/\`setKey\` for anima
 sample IK into keys. \`analyze\` reports skeleton validity, unweighted vertices, weight sums, pops,
 root motion, foot slide and loop seams. The \`rig3d-build\` and \`rig3d-animate\` skills explain the
 workflows.
+
+## 3D prefabs and export (\`.scene3d.json\`)
+A prefab or scene is a \`*.scene3d.json\` file (\`cosprite/scene3d@1\`) that places model instances
+(model, optional rig/clip, \`transform:{p,r,s}\`, visible), defines collision shapes (box, sphere or
+convex) and lists LOD levels with distances. Model references are relative to the scene3d file.
+\`\`\`sh
+node "${scene3dCli}" info      <scene3d.json> [--json]
+node "${scene3dCli}" validate  <scene3d.json> [--json]        # references, transforms, shapes, LODs; exits 1 on errors
+node "${scene3dCli}" collision <scene3d.json> [--fail-on-overlap] [--json]
+node "${scene3dCli}" lod       <scene3d.json> [--distance D] [--json]
+node "${scene3dCli}" render    <scene3d.json> [out.png] [--view front|right|back|left] [--turntable N] [--size S]
+node "${scene3dCli}" export    <scene3d.json> <out.glb|out-dir> [--engine none|godot|unity|unreal|gamemaker|phaser]
+\`\`\`
+Exporting to a folder writes the merged GLB into the engine's models folder and a
+\`<name>.scene3d.export.json\` manifest into its scenes folder. The \`scene3d-export\` skill explains
+the workflow.
 
 ## Helper CLI
 Use the bundled CLI instead of hand-writing large pixel grids where it helps:

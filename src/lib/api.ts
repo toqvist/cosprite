@@ -12,7 +12,7 @@ export function kindOfPath(p: string): AssetKind {
   if (n.endsWith('.sprite.json')) return 'sprite';
   if (n.endsWith('.scene.json')) return 'scene';
   if (n.endsWith('.vector.json')) return 'vector';
-  if (n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
+  if (n.endsWith('.scene3d.json') || n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
   return EXT[n.split('.').pop() || ''] || 'file';
 }
 export interface TreeNode { name: string; path: string; type: 'dir' | 'file'; kind?: AssetKind; size?: number; mtime?: number; children?: TreeNode[] }

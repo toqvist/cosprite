@@ -13,7 +13,10 @@ export { useSpriteSettings, setSpriteSettings, spriteSettingsContext, spriteSett
 
 interface ProviderRow { cli?: boolean; id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; models: { image: string; edit: string; video: string | null } }
 interface ProviderInfo { providers: ProviderRow[]; defaults: { image: string | null; video: string | null }; configFile: string; ffmpeg: boolean }
+interface ModelProviderRow { id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; model: string }
+interface ModelProviderInfo { providers: ModelProviderRow[]; defaults: { model: string | null }; configFile: string }
 const loadProviders = () => fetch('/api/gen/providers').then((r) => r.json() as Promise<ProviderInfo>);
+const loadModelProviders = () => fetch('/api/gen/model-providers').then((r) => r.json() as Promise<ModelProviderInfo>);
 
 // ---------------------------------------------------------------------------------------
 // Jobs: generations take from seconds to minutes, so they run in the background with a status pill.
@@ -155,16 +158,25 @@ export function providersDialog(message = '') {
 
 function Providers({ message, close }: { message: string; close: () => void }) {
   const [info, setInfo] = useState<ProviderInfo | null>(null);
+  const [mInfo, setMInfo] = useState<ModelProviderInfo | null>(null);
   const [edit, setEdit] = useState<Record<string, { key?: string; image?: string; edit?: string; video?: string }>>({});
-  useEffect(() => { loadProviders().then(setInfo).catch((e) => toast(e.message)); }, []);
-  if (!info) return <div><h2>Image & video providers</h2><p className="muted">Loading…</p></div>;
+  const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string }>>({});
+  useEffect(() => {
+    loadProviders().then(setInfo).catch((e) => toast(e.message));
+    loadModelProviders().then(setMInfo).catch((e) => toast(e.message));
+  }, []);
+  if (!info || !mInfo) return <div><h2>Image, video & 3D providers</h2><p className="muted">Loading…</p></div>;
   const field = (id: string, k: 'key' | 'image' | 'edit' | 'video', v: string) => setEdit({ ...edit, [id]: { ...edit[id], [k]: v } });
+  const mField = (id: string, k: 'key' | 'model', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
   const saveAll = async () => {
     try {
-      let next = info;
+      let next = info, nextM = mInfo;
       for (const [id, p] of Object.entries(edit)) next = { ...next, ...(await api.post<ProviderInfo>('/api/gen/providers', { id, ...p })) };
+      for (const [id, p] of Object.entries(mEdit)) nextM = { ...nextM, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id, ...p })) };
       setInfo({ ...info, ...next });
+      setMInfo({ ...mInfo, ...nextM });
       setEdit({});
+      setMEdit({});
       toast('Providers saved');
       close();
     } catch (e) { toast((e as Error).message); }
@@ -199,7 +211,29 @@ function Providers({ message, close }: { message: string; close: () => void }) {
           </div>}
         </div>
       ))}
-      <div className="actions"><button className="btn" onClick={() => close()}>Close</button><button className="btn primary" disabled={!Object.keys(edit).length} onClick={saveAll}>Save</button></div>
+      <h2>3D model providers</h2>
+      <p className="faint">Text or image to a GLB through your own Tripo key. Each generation spends your Tripo credits (about 30–40 for the default H3.5 model).</p>
+      {mInfo.providers.map((p) => (
+        <div key={p.id} className={'prov ' + (p.configured ? 'on' : '')}>
+          <div className="prov-h">
+            <b>{p.name}</b>
+            <span className="faint">{p.configured ? `key ${p.hint} from ${p.source === 'settings' ? 'settings' : p.source}` : 'no key'}</span>
+            <span className="spacer" />
+            <a href={p.site} target="_blank" rel="noreferrer" className="link">Get a key</a>
+          </div>
+          <p className="faint">{p.blurb}</p>
+          <div className="row">
+            <div className="field"><input type="password" autoComplete="off" placeholder={p.configured ? 'Replace key…' : `Paste key (or set ${p.env[0]})`} value={mEdit[p.id]?.key ?? ''} onChange={(e) => mField(p.id, 'key', e.target.value)} /></div>
+          </div>
+          <div className="row models">
+            <div className="field"><span className="k">Model</span><input value={mEdit[p.id]?.model ?? p.model} onChange={(e) => mField(p.id, 'model', e.target.value)} /></div>
+          </div>
+          {p.configured && p.source === 'settings' && <div className="prov-defaults">
+            <button className="link danger" onClick={async () => setMInfo({ ...mInfo, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id: p.id, key: '' })) })}>Remove key</button>
+          </div>}
+        </div>
+      ))}
+      <div className="actions"><button className="btn" onClick={() => close()}>Close</button><button className="btn primary" disabled={!Object.keys(edit).length && !Object.keys(mEdit).length} onClick={saveAll}>Save</button></div>
     </div>
   );
 }

@@ -1,0 +1,327 @@
+// 3D generation pipeline against a fake Tripo API (no network, no credits spent).
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { cubeGLB } from './helpers/mesh-fixtures.js';
+
+let P3, G3, home;
+const saved = {};
+const ENV = ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'COSPRITE_HOME'];
+const APP = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const GLB = cubeGLB();
+const BASE = 'https://openapi.tripo3d.ai/v3';
+const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+
+const execFileP = promisify(execFile);
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const freshRoot = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cos-gen3d-')));
+const ctxFor = (root, onStatus) => ({ root, folders: { models: 'models' }, onStatus });
+
+/** A fake Tripo v3 API: create task, poll N times as running, then succeed with a GLB download. */
+function fakeTripo({ polls = 2, taskId = 'task-123', glb = GLB, taskStatus = 'success', output = null, createError = null } = {}) {
+  const calls = [];
+  let pollCount = 0;
+  const impl = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    const u = String(url);
+    if (u === `${BASE}/files`) return json({ code: 0, data: { file_token: 'file-token-1' } });
+    if (u === `${BASE}/generation/text-to-model` || u === `${BASE}/generation/image-to-model`) {
+      if (createError) return json(createError.body, createError.status || 400);
+      return json({ code: 0, status: 'success', data: { task_id: taskId, status: 'queued' } });
+    }
+    if (u === `${BASE}/tasks/${encodeURIComponent(taskId)}`) {
+      pollCount++;
+      if (taskStatus !== 'success' || pollCount <= polls) {
+        return json({ code: 0, data: { task_id: taskId, status: taskStatus === 'success' ? 'running' : taskStatus, progress: pollCount * 25, ...(taskStatus === 'failed' ? { error: { message: 'geometry failed' } } : {}) } });
+      }
+      return json({ code: 0, data: { task_id: taskId, status: 'success', progress: 100, output: output || { model_url: 'https://cdn.tripo3d.ai/output/model_pbr.glb?sign=secret-sig' } } });
+    }
+    if (u.startsWith('https://cdn.tripo3d.ai/')) {
+      return new Response(glb, { headers: { 'content-type': 'model/gltf-binary' } });
+    }
+    throw new Error('unexpected request ' + u);
+  };
+  return { impl, calls };
+}
+
+beforeAll(async () => {
+  for (const k of ENV) { saved[k] = process.env[k]; delete process.env[k]; }
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-gen3d-home-'));
+  process.env.COSPRITE_HOME = home;
+  P3 = await import('../server/gen/providers3d.mjs');
+  G3 = await import('../server/gen/pipeline3d.mjs');
+});
+afterEach(() => { P3.setFetch(null); delete process.env.TRIPO_API_KEY; delete process.env.TRIPO_BASE_URL; });
+afterAll(() => {
+  P3.setFetch(null);
+  for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+});
+
+describe('3D model providers', () => {
+  it('reports Tripo as not configured, then picks up env and saved keys without exposing them', async () => {
+    let info = P3.listModelProviders();
+    expect(info.providers).toHaveLength(1);
+    expect(info.providers[0]).toMatchObject({ id: 'tripo', name: 'Tripo', env: ['TRIPO_API_KEY'], configured: false, source: null, hint: null, model: 'v3.5-20261108' });
+    expect(info.defaults.model).toBeNull();
+    expect(info.configFile).toBe(P3.CONFIG_FILE);
+
+    process.env.TRIPO_API_KEY = 'tripo-env-secret-1234';
+    info = P3.listModelProviders();
+    expect(info.providers[0]).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', hint: '…1234' });
+    expect(info.defaults.model).toBe('tripo');
+    expect(JSON.stringify(info)).not.toContain('tripo-env-secret');
+
+    info = await P3.saveModelProvider('tripo', { key: 'tp-saved-secret-9999', model: 'v3.1-20260211' });
+    expect(info.providers[0]).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', model: 'v3.1-20260211' });
+    expect(JSON.stringify(info)).not.toContain('tp-saved-secret');
+    expect((fs.statSync(P3.CONFIG_FILE).mode & 0o777).toString(8)).toBe('600');
+
+    delete process.env.TRIPO_API_KEY;
+    info = P3.listModelProviders();
+    expect(info.providers[0]).toMatchObject({ configured: true, source: 'settings', hint: '…9999', model: 'v3.1-20260211' });
+
+    info = await P3.saveModelProvider('tripo', { key: '', model: '' });
+    expect(info.providers[0]).toMatchObject({ configured: false, source: null, hint: null, model: 'v3.5-20261108' });
+    expect(info.defaults.model).toBeNull();
+    await expect(P3.saveModelProvider('nope', {})).rejects.toThrow(/unknown model provider/);
+  });
+
+  it('refuses generation without a key and names TRIPO_API_KEY', async () => {
+    let called = false;
+    P3.setFetch(async () => { called = true; throw new Error('must not call'); });
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest' })).rejects.toThrow(/TRIPO_API_KEY/);
+    expect(called).toBe(false);
+    process.env.TRIPO_API_KEY = 'k';
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: '' })).rejects.toThrow(/prompt or a reference image/);
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'x', provider: 'nope' })).rejects.toThrow(/unknown model provider/);
+  });
+});
+
+describe('text-to-model through Tripo', () => {
+  it('posts the prompt, polls until success, downloads the GLB and writes model plus provenance', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    const fake = fakeTripo({ polls: 2 });
+    P3.setFetch(fake.impl);
+    const statuses = [];
+    const r = await G3.genModel(ctxFor(root, (s) => statuses.push(s)), { prompt: 'a low-poly wooden chest', pollEvery: 1 });
+
+    expect(r).toMatchObject({
+      path: 'models/a-low-poly-wooden-chest.glb',
+      source: 'models/a-low-poly-wooden-chest.source.json',
+      provider: 'tripo',
+      model: 'v3.5-20261108',
+      size: GLB.length,
+      triangles: 12,
+    });
+    expect(r.raw).toMatch(/^generated\/a-low-poly-wooden-chest-\d{12}\.glb$/);
+    expect(r.checks.ok).toBe(true);
+
+    // Request shape: bearer token and the documented body.
+    const create = fake.calls.find((c) => c.url === `${BASE}/generation/text-to-model`);
+    expect(create).toBeTruthy();
+    expect(create.init.method).toBe('POST');
+    expect(create.init.headers.Authorization).toBe('Bearer tripo-test-key-0001');
+    expect(JSON.parse(create.init.body)).toEqual({ prompt: 'a low-poly wooden chest', model: 'v3.5-20261108', texture: true, pbr: true });
+    // Polling made progress visible and gave the task time.
+    expect(fake.calls.filter((c) => c.url.includes('/tasks/task-123'))).toHaveLength(3);
+    expect(statuses.some((s) => /asking Tripo/.test(s))).toBe(true);
+    expect(statuses.some((s) => /running/.test(s))).toBe(true);
+    expect(statuses.some((s) => /saved models\/a-low-poly-wooden-chest\.glb/.test(s))).toBe(true);
+    // The signed URL is downloaded without our API key.
+    const download = fake.calls.find((c) => c.url.startsWith('https://cdn.tripo3d.ai/'));
+    expect(download.init.headers).toBeUndefined();
+
+    // Saved files: editable GLB, raw copy and sidecar provenance.
+    expect(fs.readFileSync(path.join(root, r.path)).equals(GLB)).toBe(true);
+    expect(fs.readFileSync(path.join(root, r.raw)).equals(GLB)).toBe(true);
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source).toMatchObject({
+      format: 'cosprite/source@1', kind: 'model', provider: 'tripo', model: 'v3.5-20261108',
+      prompt: 'a low-poly wooden chest', taskId: 'task-123', raw: r.raw,
+    });
+    expect(source.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(source.checks.ok).toBe(true);
+    expect(source.checks.stats.triangles).toBe(12);
+    const sidecarText = JSON.stringify(source);
+    expect(sidecarText).not.toContain('tripo-test-key');
+    expect(sidecarText).not.toContain('cdn.tripo3d.ai');
+    expect(sidecarText).not.toContain('secret-sig');
+  });
+
+  it('never overwrites an earlier generation; a second run gets -2 for model, source and raw', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    P3.setFetch(fakeTripo({ polls: 0 }).impl);
+    const first = await G3.genModel(ctxFor(root), { prompt: 'a stone lantern', pollEvery: 1 });
+    const second = await G3.genModel(ctxFor(root), { prompt: 'a stone lantern', pollEvery: 1 });
+    expect(first.path).toBe('models/a-stone-lantern.glb');
+    expect(second.path).toBe('models/a-stone-lantern-2.glb');
+    expect(second.source).toBe('models/a-stone-lantern-2.source.json');
+    expect(second.raw).not.toBe(first.raw);
+    expect(fs.existsSync(path.join(root, first.raw))).toBe(true);
+    expect(fs.existsSync(path.join(root, second.raw))).toBe(true);
+  });
+
+  it('passes model, texture, pbr and face_limit overrides through to the body and the sidecar', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    const fake = fakeTripo({ polls: 0 });
+    P3.setFetch(fake.impl);
+    const r = await G3.genModel(ctxFor(root), { prompt: 'a barrel', model: 'v3.1-20260211', texture: false, faceLimit: 20000, pollEvery: 1 });
+    const body = JSON.parse(fake.calls.find((c) => c.url === `${BASE}/generation/text-to-model`).init.body);
+    expect(body).toEqual({ prompt: 'a barrel', model: 'v3.1-20260211', texture: false, pbr: false, face_limit: 20000 });
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source.model).toBe('v3.1-20260211');
+    expect(source.params).toEqual({ texture: false, pbr: false, face_limit: 20000 });
+    await expect(G3.genModel(ctxFor(root), { prompt: 'x', faceLimit: 0 })).rejects.toThrow(/positive integer/);
+  });
+
+  it('writes nothing when the task fails and says the task was already submitted', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    const fake = fakeTripo({ taskStatus: 'failed', taskId: 'task-fail-1' });
+    P3.setFetch(fake.impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a broken thing', pollEvery: 1 })).rejects.toThrow(/failed: geometry failed[\s\S]*task-fail-1 was already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+  });
+
+  it('reports a network failure while polling as an already-submitted task', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    P3.setFetch(async (url) => {
+      if (String(url).endsWith('/generation/text-to-model')) return json({ code: 0, data: { task_id: 'task-net-1', status: 'queued' } });
+      throw new Error('socket hang up');
+    });
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', pollEvery: 1 })).rejects.toThrow(/socket hang up[\s\S]*task-net-1 was already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+  });
+
+  it('rejects a non-zero API code at creation before any file is written', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    P3.setFetch(fakeTripo({ createError: { status: 400, body: { code: 1004, status: 'error', message: 'invalid model', suggestion: 'use a valid model id' } } }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', model: 'bogus' })).rejects.toThrow(/error 1004 invalid model/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+  });
+
+  it('rejects a success with no model_url or a download that is not a GLB, keeping nothing in models/', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    P3.setFetch(fakeTripo({ polls: 0, output: {} }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', pollEvery: 1 })).rejects.toThrow(/no model_url[\s\S]*already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+
+    P3.setFetch(fakeTripo({ polls: 0, glb: Buffer.from('not a glb at all') }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', pollEvery: 1 })).rejects.toThrow(/not a valid GLB/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+  });
+});
+
+describe('image-to-model through Tripo', () => {
+  it('uploads the reference image as multipart and sends the returned file_token', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    const root = freshRoot();
+    fs.mkdirSync(path.join(root, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'refs', 'concept.png'), PNG_1X1);
+    const fake = fakeTripo({ polls: 1 });
+    P3.setFetch(fake.impl);
+    const r = await G3.genModel(ctxFor(root), { ref: 'refs/concept.png', name: 'chest from concept', pollEvery: 1 });
+
+    expect(r.path).toBe('models/chest-from-concept.glb');
+    const upload = fake.calls[0];
+    expect(upload.url).toBe(`${BASE}/files`);
+    expect(upload.init.method).toBe('POST');
+    expect(upload.init.headers.Authorization).toBe('Bearer tripo-test-key-0001');
+    expect(upload.init.body).toBeInstanceOf(FormData);
+    const file = upload.init.body.get('file');
+    expect(file.name).toBe('concept.png');
+    expect(file.type).toBe('image/png');
+    expect(file.size).toBe(PNG_1X1.length);
+
+    const create = fake.calls.find((c) => c.url === `${BASE}/generation/image-to-model`);
+    expect(JSON.parse(create.init.body)).toEqual({ input: 'file-token-1', model: 'v3.5-20261108', texture: true, pbr: true });
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source.ref).toBe('refs/concept.png');
+    expect(source.prompt).toBeUndefined();
+    expect(source.taskId).toBe('task-123');
+  });
+
+  it('refuses a reference outside the project without touching the network', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-test-key-0001';
+    let called = false;
+    P3.setFetch(async () => { called = true; throw new Error('must not call'); });
+    await expect(G3.genModel(ctxFor(freshRoot()), { ref: '../outside.png' })).rejects.toThrow(/escapes/);
+    expect(called).toBe(false);
+  });
+});
+
+describe('mesh CLI 3D generation', () => {
+  it('lists providers and saves a key without echoing it', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-'));
+    const run = (args, extraEnv = {}) => execFileSync(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), ...args], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, COSPRITE_HOME: dir, TRIPO_API_KEY: '', ...extraEnv },
+    });
+    let out = run(['providers']);
+    expect(out).toContain('· tripo');
+    expect(out).toContain('TRIPO_API_KEY');
+    out = run(['providers', 'set', 'tripo', '--key', 'tp-cli-secret-4321', '--model', 'v3.1-20260211']);
+    expect(out).toContain('✓ tripo');
+    expect(out).toContain('…4321');
+    expect(out).not.toContain('tp-cli-secret-4321');
+    expect(out).toContain('v3.1-20260211');
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8'));
+    expect(cfg.providers.tripo).toEqual({ key: 'tp-cli-secret-4321', model: 'v3.1-20260211' });
+  });
+
+  it('generates through a local Tripo-compatible endpoint and prints the saved paths', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-gen-'));
+    const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-home-'));
+    let taskId = 'cli-task-1';
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => { body += d; });
+      req.on('end', () => {
+        requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        if (req.url === '/generation/text-to-model') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, data: { task_id: taskId, status: 'queued' } }));
+        } else if (req.url === `/tasks/${taskId}`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, data: { task_id: taskId, status: 'success', progress: 100, output: { model_url: `http://127.0.0.1:${server.address().port}/model.glb` } } }));
+        } else if (req.url === '/model.glb') {
+          res.writeHead(200, { 'content-type': 'model/gltf-binary' });
+          res.end(GLB);
+        } else {
+          res.writeHead(404); res.end('{}');
+        }
+      });
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    try {
+      const port = server.address().port;
+      const { stdout: out } = await execFileP(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), 'gen', 'a tiny sea chest', '--json'], {
+        cwd: dir, encoding: 'utf8',
+        env: { ...process.env, COSPRITE_HOME: home2, TRIPO_API_KEY: 'cli-test-key-7777', TRIPO_BASE_URL: `http://127.0.0.1:${port}` },
+      });
+      const r = JSON.parse(out);
+      expect(r).toMatchObject({ path: 'models/a-tiny-sea-chest.glb', source: 'models/a-tiny-sea-chest.source.json', provider: 'tripo', triangles: 12 });
+      expect(fs.existsSync(path.join(dir, r.path))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.source))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.raw))).toBe(true);
+      expect(requests.find((q) => q.url === '/generation/text-to-model').auth).toBe('Bearer cli-test-key-7777');
+      expect(JSON.parse(requests.find((q) => q.url === '/generation/text-to-model').body)).toMatchObject({ prompt: 'a tiny sea chest', model: 'v3.5-20261108' });
+      expect(out).not.toContain('cli-test-key-7777');
+    } finally {
+      await new Promise((ok) => server.close(ok));
+    }
+  });
+});

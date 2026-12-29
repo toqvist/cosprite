@@ -63,7 +63,10 @@ describe('agent guide', () => {
     expect(g).toContain('node "/app/bin/mesh.mjs" info');
     expect(g).toContain('node "/app/bin/mesh.mjs" validate');
     expect(g).toContain('node "/app/bin/mesh.mjs" render');
+    expect(g).toContain('node "/app/bin/mesh.mjs" gen');
     expect(g).toContain('mesh-handbook');
+    expect(g).toContain('mesh-gen');
+    expect(g).toContain('.source.json');
   });
   it('gives every engine layout a models folder', () => {
     expect(Object.fromEntries(Object.entries(ENGINES).map(([id, e]) => [id, e.folders.models]))).toEqual({

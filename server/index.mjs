@@ -22,7 +22,9 @@ import { listSessions, loadSession } from './history.mjs';
 import { listConnectors, addConnector, removeConnector } from './connectors.mjs';
 import { makeGuards, httpGuard, upgradeAllowed, FILE_HEADERS } from './security.mjs';
 import { listProviders, saveProvider } from './gen/providers.mjs';
+import { listModelProviders, saveModelProvider } from './gen/providers3d.mjs';
 import * as gen from './gen/pipeline.mjs';
+import { genModel } from './gen/pipeline3d.mjs';
 import { hasFfmpeg } from './gen/media.mjs';
 import { ENGINES, DEFAULT_PARENT, readRegistry, projectMeta, writeMeta, scaffold, remember, knownProjects, safeName } from './projects.mjs';
 
@@ -253,7 +255,14 @@ app.post('/api/gen/providers', wrap(async (req, res) => {
   res.json(await saveProvider(String(id || ''), { key, image, edit, video, defaultFor }));
 }));
 
-const GEN = { image: gen.genImage, sheet: gen.genSheet, turnaround: gen.genTurnaround, animate: gen.genAnimation, 'from-image': gen.fromImage, 'from-video': gen.fromVideo, 'edit-frame': gen.editFrame };
+// 3D model providers (BYOK): Tripo text/image to GLB.
+app.get('/api/gen/model-providers', wrap(async (_req, res) => res.json(listModelProviders())));
+app.post('/api/gen/model-providers', wrap(async (req, res) => {
+  const { id, key, model } = req.body || {};
+  res.json(await saveModelProvider(String(id || ''), { key, model }));
+}));
+
+const GEN = { image: gen.genImage, sheet: gen.genSheet, turnaround: gen.genTurnaround, animate: gen.genAnimation, 'from-image': gen.fromImage, 'from-video': gen.fromVideo, 'edit-frame': gen.editFrame, model: genModel };
 app.post('/api/gen/:op', wrap(async (req, res) => {
   const fn = GEN[req.params.op];
   if (!fn) return res.status(404).json({ error: 'unknown generation ' + req.params.op });

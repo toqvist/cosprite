@@ -26,6 +26,14 @@ const help = `mesh <command>
            --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
   transform <in.glb|gltf> [out] [--scale S|x,y,z] [--rotate rx,ry,rz] [--translate x,y,z]
             [--pivot origin|feet|center]      out defaults to in; format follows the output extension
+
+3D generation (BYOK; each call spends the user's provider credits)
+  providers                                              list 3D model providers, keys, default model
+  providers set tripo [--key K] [--model M]              save a key and/or model id (never echoed)
+  gen <prompt> [out.glb] [--provider tripo] [--model M] [--ref image.png]
+            [--texture|--no-texture] [--face-limit N] [--json]
+            Writes the GLB plus <name>.source.json provenance under the project's models folder
+            (or out.glb), keeping the raw download in generated/. One paid generation per request.
   help
 
 Only glTF 2.0 .glb and .gltf files are supported. Render previews to .studio/tmp/ so they stay out
@@ -146,6 +154,54 @@ if (cmd === 'info') {
     const after = loadMeshFromFile(out);
     console.log(`wrote ${out}: bounds size ${vec(after.bounds?.size)}  min (${vec(after.bounds?.min)})  max (${vec(after.bounds?.max)})`);
   } catch (e) { die(`error: ${e.message}`); }
+} else if (cmd === 'providers') {
+  const P = await import('../server/gen/providers3d.mjs');
+  if (pos[0] === 'set') {
+    const id = pos[1] || die('providers set <id> …');
+    try {
+      await P.saveModelProvider(id, {
+        key: typeof flags.key === 'string' ? flags.key : undefined,
+        model: typeof flags.model === 'string' ? flags.model : undefined,
+      });
+    } catch (e) { die(`error: ${e.message}`); }
+  }
+  const info = P.listModelProviders();
+  if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
+  for (const p of info.providers) {
+    console.log(`${p.configured ? '✓' : '·'} ${p.id.padEnd(8)} ${p.configured ? `key from ${p.source} (${p.hint})` : `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`}`);
+    console.log(`    model ${p.model} · ${p.site}`);
+  }
+  console.log(`default 3D model provider: ${info.defaults.model || 'none'}`);
+} else if (cmd === 'gen') {
+  const { genModel } = await import('../server/gen/pipeline3d.mjs');
+  const { readMeta, ENGINES } = await import('../server/projects.mjs');
+  const root = path.resolve(typeof flags.project === 'string' ? flags.project : process.cwd());
+  const meta = readMeta(root);
+  const ctx = { root, folders: ENGINES[meta?.engine || 'none']?.folders, onStatus: (t) => process.stderr.write(`  … ${t}\n`) };
+  const rel = (p) => (p ? path.relative(root, path.resolve(p)).split(path.sep).join('/') : undefined);
+  const prompt = pos[0] || (typeof flags.ref === 'string' ? '' : die('gen <prompt> [out.glb] …'));
+  const out = pos[1] ? rel(pos[1]) : undefined;
+  let r;
+  try {
+    r = await genModel(ctx, {
+      prompt, out,
+      ref: typeof flags.ref === 'string' ? rel(flags.ref) : undefined,
+      name: typeof flags.name === 'string' ? flags.name : undefined,
+      provider: typeof flags.provider === 'string' ? flags.provider : undefined,
+      model: typeof flags.model === 'string' ? flags.model : undefined,
+      texture: !flags['no-texture'],
+      faceLimit: flags['face-limit'],
+    });
+  } catch (e) { die(`error: ${e.message}`); }
+  if (flags.json) console.log(JSON.stringify(r, null, 2));
+  else {
+    console.log(`wrote ${r.path} (+ ${r.source})`);
+    console.log(`  ${r.provider} ${r.model}: ${r.triangles} triangles, ${(r.size / 1024).toFixed(1)} kB, raw ${r.raw}`);
+    const c = r.checks;
+    console.log(c.ok ? `  validation ok (${c.warnings.length} warning(s))` : `  validation reported ${c.errors.length} error(s), ${c.warnings.length} warning(s)`);
+    for (const e of c.errors) console.log(`    error ${e.code} [${e.path}]: ${e.message}`);
+    for (const w of c.warnings) console.log(`    warning ${w.code} [${w.path}]: ${w.message}`);
+  }
 } else {
   die(help);
 }

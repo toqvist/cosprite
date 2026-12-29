@@ -190,11 +190,15 @@ node "${meshCli}" render   <model.glb|gltf> [out.png] [--views four|front,right,
                            [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
 node "${meshCli}" transform <model.glb|gltf> [out] [--scale S|x,y,z] [--rotate x,y,z]
                            [--translate x,y,z] [--pivot origin|feet|center]
+node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--face-limit N]
+                           # BYOK Tripo: spends the user's credits, one call per ask
 \`\`\`
 Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
 extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
 back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. Read the PNG to
-check the model before finishing. The \`mesh-handbook\` skill explains the workflow.
+check the model before finishing. Generated models keep their raw download in \`generated/\` and a
+\`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
+The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
 
 ## Helper CLI
 Use the bundled CLI instead of hand-writing large pixel grids where it helps:

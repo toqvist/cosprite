@@ -11,7 +11,7 @@ import { makeAseprite } from './helpers/aseprite-fixture.js';
 
 const PORT = 40000 + Math.floor(Math.random() * 9000);
 const BASE = `http://127.0.0.1:${PORT}`;
-let proc, root, home, parent;
+let proc, root, home, parent, pickerDir;
 
 const api = (p, opts = {}) => fetch(BASE + p, opts);
 const post = (p, body, headers = {}) => api(p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
@@ -28,7 +28,20 @@ beforeAll(async () => {
   const openCodeBin = path.join(home, 'opencode-fixture.mjs');
   fs.copyFileSync(new URL('./helpers/opencode-fixture.mjs', import.meta.url), openCodeBin);
   fs.chmodSync(openCodeBin, 0o755);
-  proc = spawn(process.execPath, ['server/index.mjs', '--port', String(PORT), '--workspace', root, '--no-open'], { env: { ...process.env, COSPRITE_HOME: home, OPENCODE_BIN: openCodeBin }, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (process.platform === 'linux') {
+    pickerDir = path.join(home, 'picker-bin');
+    fs.mkdirSync(pickerDir);
+    const zenity = path.join(pickerDir, 'zenity');
+    fs.writeFileSync(zenity, `#!/bin/sh
+printf '%s\\n' "$@" > "$0.args"
+[ -f "$0.cancel" ] && exit 1
+cat "$0.choice"
+`);
+    fs.chmodSync(zenity, 0o755);
+  }
+  const spawnEnv = { ...process.env, COSPRITE_HOME: home, OPENCODE_BIN: openCodeBin };
+  if (pickerDir) spawnEnv.PATH = pickerDir + path.delimiter + (process.env.PATH || '');
+  proc = spawn(process.execPath, ['server/index.mjs', '--port', String(PORT), '--workspace', root, '--no-open'], { env: spawnEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   await new Promise((ok, bad) => {
     const t = setTimeout(() => bad(new Error('server did not start')), 20000);
     proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); ok(); } });
@@ -203,6 +216,32 @@ describe('projects', () => {
     expect(fs.readFileSync(path.join(own, 'CLAUDE.md'), 'utf8')).toMatch(/^# Team rules[\s\S]*@\.studio\/agent-guide\.md/);
     expect(fs.readFileSync(path.join(own, 'AGENTS.md'), 'utf8')).toMatch(/^# Our agents/);
     await post('/api/projects/open', { path: root });
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('Linux folder picker API', () => {
+  const pickerFile = (name) => path.join(pickerDir, 'zenity.' + name);
+  const pickedArgs = () => fs.readFileSync(pickerFile('args'), 'utf8').trim().split('\n');
+  afterAll(() => {
+    fs.rmSync(pickerFile('cancel'), { force: true });
+    fs.rmSync(pickerFile('choice'), { force: true });
+  });
+  it('returns the chosen folder with the requested start and prompt', async () => {
+    fs.rmSync(pickerFile('cancel'), { force: true });
+    fs.writeFileSync(pickerFile('choice'), parent + '\n');
+    const r = await (await post('/api/pick-folder', { start: root, prompt: 'Open a folder as a project (for example your Godot or Unity project)' })).json();
+    expect(r).toEqual({ path: parent });
+    expect(pickedArgs()).toEqual([
+      '--file-selection', '--directory', '--title=Open a folder as a project (for example your Godot or Unity project)', `--filename=${root}/`,
+    ]);
+  });
+  it('returns canceled when dismissed and starts in the home folder for a missing start', async () => {
+    fs.writeFileSync(pickerFile('cancel'), '');
+    const r = await (await post('/api/pick-folder', { start: path.join(parent, 'missing'), prompt: 'Where should the new project go?' })).json();
+    expect(r).toEqual({ canceled: true });
+    expect(pickedArgs()).toEqual([
+      '--file-selection', '--directory', '--title=Where should the new project go?', `--filename=${os.homedir()}/`,
+    ]);
   });
 });
 

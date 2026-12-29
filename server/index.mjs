@@ -27,6 +27,7 @@ import * as gen from './gen/pipeline.mjs';
 import { genModel } from './gen/pipeline3d.mjs';
 import { hasFfmpeg } from './gen/media.mjs';
 import { ENGINES, DEFAULT_PARENT, readRegistry, projectMeta, writeMeta, scaffold, remember, knownProjects, safeName } from './projects.mjs';
+import { pickFolderLinux } from './picker.mjs';
 
 const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -105,9 +106,15 @@ app.post('/api/projects/update', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-/** Native folder picker (macOS: Finder's "Choose folder" dialog). Returns { path } or { canceled }. */
+/** Native folder picker (macOS Finder, Linux desktop dialog via zenity/kdialog/yad/qarma). Returns { path } or { canceled }. */
 app.post('/api/pick-folder', wrap(async (req, res) => {
-  if (process.platform !== 'darwin') return res.status(501).json({ error: 'Folder picking needs macOS here; type a path instead.' });
+  if (process.platform === 'linux') {
+    const start = String(req.body.start || '').replace(/^~(?=$|\/)/, os.homedir());
+    const where = start && fs.existsSync(start) ? start : os.homedir();
+    const prompt = String(req.body.prompt || 'Choose a folder');
+    return res.json(await pickFolderLinux({ start: where, prompt }));
+  }
+  if (process.platform !== 'darwin') return res.status(501).json({ error: 'Folder picking needs macOS or Linux here; type a path instead.' });
   const start = String(req.body.start || '').replace(/^~(?=$|\/)/, os.homedir());
   const where = start && fs.existsSync(start) ? start : os.homedir();
   const prompt = String(req.body.prompt || 'Choose a folder').replace(/["\\]/g, '');

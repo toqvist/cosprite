@@ -180,7 +180,7 @@ export default function App() {
         {showRight && view === 'vector' && vdoc && <VectorInspector />}
         {showRight && view === 'model' && mdoc && <ModelInspector />}
       </div>
-      {toast && <div className="toast" key={toast.id}><I.checkCircle size={16} style={{ color: 'var(--green)' }} />{toast.text}</div>}
+      {toast && <div className={'toast' + (view === 'model' ? ' above-toolbar' : '')} key={toast.id}><I.checkCircle size={16} style={{ color: 'var(--green)' }} />{toast.text}</div>}
       <GenJobs />
       <Tour />
       <MenuHost />

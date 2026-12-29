@@ -1,0 +1,575 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { PNG } from 'pngjs';
+import { loadMesh } from '../shared/mesh/model.js';
+import {
+  SCENE3D_FORMAT, Scene3dError, createScene3d, parseScene3d, stringifyScene3d, normalizeRef,
+  validateScene3d, describeScene3d,
+} from '../shared/scene3d/model.js';
+import { collisionReport, computeCollider, shapesIntersect, instanceBounds } from '../shared/scene3d/collision.js';
+import { lodReport, selectLod, sortLevels } from '../shared/scene3d/lod.js';
+import {
+  EXPORT_FORMAT, sceneContext, composeScene, assembleSceneGLB, exportScene,
+} from '../shared/scene3d/export.js';
+import { ENGINES } from '../server/projects.mjs';
+import { cubeGLB, cubeGLTF } from './helpers/mesh-fixtures.js';
+import { skinnedGLB, barRig, anim3d, cleanSpinClip } from './helpers/rig3d-fixtures.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI = path.resolve(HERE, '..', 'bin', 'scene.mjs');
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'scene3d-test-'));
+const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
+const near = (v, d = 6) => Number(Number(v).toFixed(d));
+const codes = (res, kind = 'errors') => res[kind].map((e) => e.code);
+
+function put(dir, rel, data) {
+  const abs = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, data);
+  return abs;
+}
+
+function baseScene() {
+  return {
+    format: SCENE3D_FORMAT,
+    units: 'm',
+    instances: [
+      { id: 'a', name: 'Cube A', model: 'models/cube.glb', transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true },
+      { id: 'b', name: 'Cube B', model: 'models/cube.glb', transform: { p: [3, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true },
+    ],
+    collision: [
+      { id: 'a_box', instance: 'a', type: 'box' },
+      { id: 'b_box', instance: 'b', type: 'box' },
+    ],
+    lods: [],
+    meta: { name: 'Test scene' },
+  };
+}
+
+function makeProject(mutate = null, opts = {}) {
+  const dir = tmp();
+  put(dir, path.join('models', 'cube.glb'), cubeGLB());
+  put(dir, path.join('models', 'low.glb'), cubeGLB({ openBox: true }));
+  const scene = baseScene();
+  if (opts.scene) Object.assign(scene, opts.scene);
+  if (mutate) mutate(scene, dir);
+  const file = put(dir, 'main.scene3d.json', JSON.stringify(scene, null, 2));
+  return { dir, file, scene };
+}
+
+describe('scene3d format', () => {
+  it('creates, parses, orders and round-trips a scene3d document', () => {
+    const fresh = createScene3d();
+    expect(fresh).toEqual({ format: SCENE3D_FORMAT, units: 'm', instances: [], collision: [], lods: [], meta: {} });
+    const doc = baseScene();
+    const text = stringifyScene3d(doc);
+    expect(text.indexOf('"format"')).toBeLessThan(text.indexOf('"units"'));
+    expect(text.indexOf('"units"')).toBeLessThan(text.indexOf('"instances"'));
+    expect(text.indexOf('"instances"')).toBeLessThan(text.indexOf('"collision"'));
+    expect(text.indexOf('"collision"')).toBeLessThan(text.indexOf('"lods"'));
+    expect(parseScene3d(text)).toEqual(parseScene3d(doc));
+    expect(parseScene3d(text).meta).toEqual({ name: 'Test scene' });
+  });
+
+  it('fills identity transforms and visible defaults without hiding bad values', () => {
+    const doc = parseScene3d({
+      format: SCENE3D_FORMAT,
+      instances: [{ id: 'a', model: 'models/cube.glb' }, { id: 'b', model: 'models/cube.glb', visible: false, transform: { p: [1, 2, 3] } }],
+    });
+    expect(doc.units).toBe('m');
+    expect(doc.collision).toEqual([]);
+    expect(doc.lods).toEqual([]);
+    expect(doc.instances[0].transform).toEqual({ p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] });
+    expect(doc.instances[0].visible).toBe(true);
+    expect(doc.instances[1].visible).toBe(false);
+    expect(doc.instances[1].transform).toEqual({ p: [1, 2, 3], r: [0, 0, 0, 1], s: [1, 1, 1] });
+  });
+
+  it('rejects wrong formats and malformed JSON with clear codes', () => {
+    try { parseScene3d('{"format":"cosprite/scene@1"}'); } catch (e) { expect(e).toBeInstanceOf(Scene3dError); expect(e.code).toBe('bad-format'); }
+    expect(() => parseScene3d('{"format":"cosprite/scene@1"}')).toThrow(/expected format/);
+    expect(() => parseScene3d('{not json')).toThrow(/invalid scene3d JSON/);
+    expect(() => parseScene3d([])).toThrow(/scene3d must be a JSON object/);
+  });
+
+  it('normalises relative references and rejects absolute or escaping ones', () => {
+    expect(normalizeRef('models/hero.glb')).toEqual({ ok: true, path: 'models/hero.glb' });
+    expect(normalizeRef('models/../models/hero.glb')).toEqual({ ok: true, path: 'models/hero.glb' });
+    expect(normalizeRef('models\\hero.glb')).toEqual({ ok: true, path: 'models/hero.glb' });
+    expect(normalizeRef('../secret.glb')).toMatchObject({ ok: false, code: 'escaping-ref' });
+    expect(normalizeRef('/etc/passwd')).toMatchObject({ ok: false, code: 'absolute-ref' });
+    expect(normalizeRef('https://example.test/hero.glb')).toMatchObject({ ok: false, code: 'absolute-ref' });
+    expect(normalizeRef('models/a\0b.glb')).toMatchObject({ ok: false, code: 'bad-ref' });
+    expect(normalizeRef('')).toMatchObject({ ok: false, code: 'bad-ref' });
+  });
+
+  it('describes instances, transforms and counts', () => {
+    const d = describeScene3d(baseScene());
+    expect(d.format).toBe(SCENE3D_FORMAT);
+    expect(d.instances.map((i) => i.id)).toEqual(['a', 'b']);
+    expect(d.instances[0].transform).toEqual({ p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] });
+    expect(d.collision).toHaveLength(2);
+  });
+});
+
+describe('scene3d validation', () => {
+  it('accepts a clean scene with existing models and relative sidecars', () => {
+    const { dir, file } = makeProject((scene, dir) => {
+      put(dir, path.join('models', 'bar.glb'), skinnedGLB());
+      put(dir, path.join('models', 'bar.rig3d.json'), JSON.stringify(barRig(), null, 2));
+      put(dir, path.join('models', 'bar.anim3d.json'), JSON.stringify(anim3d([cleanSpinClip()]), null, 2));
+      scene.instances.push({ id: 'bar', model: 'models/bar.glb', rig: 'models/bar.rig3d.json', clip: 'spin' });
+      scene.lods.push({ id: 'a_hi', instance: 'a', model: 'models/cube.glb', maxDistance: 10 });
+    });
+    const ctx = sceneContext(file);
+    const res = validateScene3d(parseScene3d(fs.readFileSync(file, 'utf8')), ctx);
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
+    expect(res.counts).toEqual({ instances: 3, collision: 2, lods: 1 });
+  });
+
+  it('reports missing models, escaping references and duplicate ids', () => {
+    const dir = tmp();
+    put(dir, 'models/cube.glb', cubeGLB());
+    const scene = baseScene();
+    scene.instances[0].model = 'models/missing.glb';
+    scene.instances[1].model = '../escape.glb';
+    scene.instances.push({ id: 'a', model: 'models/cube.glb' });
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const res = validateScene3d(parseScene3d(scene), sceneContext(file));
+    expect(res.ok).toBe(false);
+    expect(codes(res)).toContain('missing-model');
+    expect(codes(res)).toContain('escaping-ref');
+    expect(codes(res)).toContain('duplicate-instance');
+    expect(res.errors.find((e) => e.code === 'missing-model').path).toBe('instances[0].model');
+    expect(res.errors.find((e) => e.code === 'escaping-ref').path).toBe('instances[1].model');
+  });
+
+  it('reports bad transforms, collider references and shape specs', () => {
+    const { file } = makeProject((scene) => {
+      scene.instances[0].transform = { p: [0, 0], r: [0, 0, 0, 0], s: [1, 1, 1] };
+      scene.collision = [
+        { id: 'c1', instance: 'ghost', type: 'box' },
+        { id: 'c2', instance: 'a', type: 'capsule' },
+        { id: 'c3', instance: 'a', type: 'box', size: [0, 1, 1] },
+        { id: 'c4', instance: 'a', type: 'sphere', radius: -1 },
+        { id: 'c5', instance: 'a', type: 'convex', points: [[0, 0, 0], [1, 0, 0]] },
+        { id: 'c2', instance: 'a', type: 'box' },
+      ];
+    });
+    const res = validateScene3d(parseScene3d(fs.readFileSync(file, 'utf8')), sceneContext(file));
+    expect(res.ok).toBe(false);
+    for (const code of ['bad-transform', 'collider-instance', 'bad-collider-type', 'bad-collider-size', 'bad-collider-radius', 'bad-collider-points', 'duplicate-collider']) {
+      expect(codes(res), code).toContain(code);
+    }
+  });
+
+  it('reports missing rigs, sidecars and unknown clips', () => {
+    const dir = tmp();
+    put(dir, 'models/bar.glb', skinnedGLB());
+    put(dir, 'models/bar.rig3d.json', JSON.stringify(barRig()));
+    put(dir, 'models/bar.anim3d.json', JSON.stringify(anim3d([cleanSpinClip()])));
+    const scene = {
+      format: SCENE3D_FORMAT,
+      instances: [
+        { id: 'ok', model: 'models/bar.glb', rig: 'models/bar.rig3d.json', clip: 'spin' },
+        { id: 'noclip', model: 'models/bar.glb', clip: 'ghost' },
+        { id: 'norig', model: 'models/bar.glb', rig: 'models/none.rig3d.json' },
+      ],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const res = validateScene3d(parseScene3d(scene), sceneContext(file));
+    expect(res.ok).toBe(false);
+    expect(codes(res)).toContain('unknown-clip');
+    expect(codes(res)).toContain('missing-rig');
+    expect(res.errors.some((e) => e.code === 'unknown-clip' && e.path === 'instances[1].clip')).toBe(true);
+  });
+
+  it('reports LOD references, distances and duplicate distance warnings', () => {
+    const { file } = makeProject((scene) => {
+      scene.lods = [
+        { id: 'missing', instance: 'a', model: 'models/nope.glb', maxDistance: 5 },
+        { id: 'ghost', instance: 'ghost', model: 'models/cube.glb', maxDistance: 10 },
+        { id: 'bad_dist', instance: 'a', model: 'models/cube.glb', maxDistance: 0 },
+        { id: 'dup1', instance: 'a', model: 'models/cube.glb', maxDistance: 20 },
+        { id: 'dup2', instance: 'a', model: 'models/cube.glb', maxDistance: 20 },
+      ];
+    });
+    const res = validateScene3d(parseScene3d(fs.readFileSync(file, 'utf8')), sceneContext(file));
+    expect(res.ok).toBe(false);
+    for (const code of ['missing-lod-model', 'lod-instance', 'bad-lod-distance']) expect(codes(res), code).toContain(code);
+    expect(codes(res, 'warnings')).toContain('duplicate-lod-distance');
+  });
+});
+
+describe('scene3d collision', () => {
+  it('computes box, sphere and convex colliders from known instance bounds', () => {
+    const { file, scene } = makeProject((s) => {
+      s.collision = [
+        { id: 'a_box', instance: 'a', type: 'box' },
+        { id: 'a_sphere', instance: 'a', type: 'sphere' },
+        { id: 'a_sphere2', instance: 'a', type: 'sphere', radius: 0.75, center: [0, 0.25, 0] },
+        { id: 'a_hull', instance: 'a', type: 'convex' },
+        { id: 'a_hull4', instance: 'a', type: 'convex', points: [[-0.5, 0, -0.5], [0.5, 0, -0.5], [0, 1, 0.5], [0, 0.5, 0.5]] },
+        { id: 'b_box', instance: 'b', type: 'box', size: [2, 2, 2] },
+      ];
+    });
+    const report = collisionReport(scene, sceneContext(file));
+    expect(report.ok).toBe(true);
+    const byId = Object.fromEntries(report.colliders.map((c) => [c.id, c]));
+    expect(byId.a_box.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(byId.a_box.bounds.max).toEqual([0.5, 1, 0.5]);
+    expect(byId.a_box.center).toEqual([0, 0.5, 0]);
+    expect(byId.a_box.size).toEqual([1, 1, 1]);
+    expect(byId.a_sphere.center).toEqual([0, 0.5, 0]);
+    expect(byId.a_sphere.radius).toBeCloseTo(Math.sqrt(0.75), 6);
+    expect(byId.a_sphere2.center).toEqual([0, 0.75, 0]);
+    expect(byId.a_sphere2.radius).toBe(0.75);
+    expect(byId.a_hull.vertexCount).toBe(8);
+    expect(byId.a_hull.bounds.size).toEqual([1, 1, 1]);
+    expect(byId.a_hull4.vertexCount).toBe(4);
+    // b is at x=3, size 2x2x2 (explicit local size centred on the mesh bounds centre [3, 0.5, 0]).
+    expect(byId.b_box.center).toEqual([3, 0.5, 0]);
+    expect(byId.b_box.bounds.min).toEqual([2, -0.5, -1]);
+    expect(byId.b_box.bounds.max).toEqual([4, 1.5, 1]);
+    expect(report.overlaps).toEqual([]);
+  });
+
+  it('detects and clears overlaps for every shape combination', () => {
+    const make = (bPos, types) => {
+      const { file, scene } = makeProject((s) => {
+        s.instances[1].transform.p = bPos;
+        s.collision = [{ id: 'ca', instance: 'a', type: types[0] }, { id: 'cb', instance: 'b', type: types[1] }];
+      });
+      return collisionReport(scene, sceneContext(file));
+    };
+    expect(make([0.75, 0, 0], ['box', 'box']).overlaps.map((o) => [o.a, o.b])).toEqual([['ca', 'cb']]);
+    expect(make([1.1, 0, 0], ['box', 'box']).overlaps).toEqual([]);
+    expect(make([0.75, 0, 0], ['convex', 'convex']).overlaps).toHaveLength(1);
+    expect(make([1.5, 0, 0], ['convex', 'convex']).overlaps).toEqual([]);
+    expect(make([0.75, 0, 0], ['convex', 'box']).overlaps).toHaveLength(1);
+    expect(make([1.5, 0, 0], ['convex', 'box']).overlaps).toEqual([]);
+    // sphere radius 0.6 on a and b: centre distance 1.0 < 1.2 overlaps, 1.3 does not.
+    const spherePair = (x) => {
+      const { file, scene } = makeProject((s) => {
+        s.instances[1].transform.p = [x, 0, 0];
+        s.collision = [
+          { id: 'sa', instance: 'a', type: 'sphere', radius: 0.6 },
+          { id: 'sb', instance: 'b', type: 'sphere', radius: 0.6 },
+        ];
+      });
+      return collisionReport(scene, sceneContext(file));
+    };
+    expect(spherePair(1.0).overlaps).toHaveLength(1);
+    expect(spherePair(1.3).overlaps).toEqual([]);
+    // box a (x -0.5..0.5) vs sphere b radius 0.6 centred at [x, 0.5, 0]: reaches x=0.4 at x=1 (overlap), 0.6 at x=1.2 (clear).
+    const boxSphere = (x) => {
+      const { file, scene } = makeProject((s) => {
+        s.instances[1].transform.p = [x, 0, 0];
+        s.collision = [{ id: 'ba', instance: 'a', type: 'box' }, { id: 'sb', instance: 'b', type: 'sphere', radius: 0.6 }];
+      });
+      return collisionReport(scene, sceneContext(file));
+    };
+    expect(boxSphere(1.0).overlaps).toHaveLength(1);
+    expect(boxSphere(1.2).overlaps).toEqual([]);
+  });
+
+  it('reports missing models as errors and skips their colliders', () => {
+    const dir = tmp();
+    put(dir, 'models/cube.glb', cubeGLB());
+    const scene = baseScene();
+    scene.instances[0].model = 'models/gone.glb';
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const report = collisionReport(scene, sceneContext(file));
+    expect(report.ok).toBe(false);
+    expect(codes(report)).toContain('missing-model');
+    expect(report.colliders.map((c) => c.id)).toEqual(['b_box']);
+  });
+
+  it('uses identity world transforms and shape support directly', () => {
+    const unit = { type: 'box', min: [0, 0, 0], max: [1, 1, 1] };
+    const point = { type: 'sphere', center: [1.5, 0.5, 0.5], radius: 0.6 };
+    const far = { type: 'sphere', center: [2.5, 0.5, 0.5], radius: 0.6 };
+    expect(shapesIntersect(unit, point)).toBe(true);
+    expect(shapesIntersect(unit, far)).toBe(false);
+    const { file, scene } = makeProject();
+    const bounds = instanceBounds(scene.instances[0], loadMesh(cubeGLB()));
+    expect(bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(computeCollider({ id: 'x', instance: 'a', type: 'box' }, scene.instances[0], loadMesh(cubeGLB())).collider.center).toEqual([0, 0.5, 0]);
+  });
+});
+
+describe('scene3d LODs', () => {
+  it('sorts levels and selects by distance, falling back to the last level', () => {
+    const levels = [{ id: 'lo' }, { id: 'mid', maxDistance: 25 }, { id: 'hi', maxDistance: 10 }];
+    expect(sortLevels(levels).map((l) => l.id)).toEqual(['hi', 'mid', 'lo']);
+    expect(selectLod(levels, 0).id).toBe('hi');
+    expect(selectLod(levels, 10).id).toBe('hi');
+    expect(selectLod(levels, 10.5).id).toBe('mid');
+    expect(selectLod(levels, 25).id).toBe('mid');
+    expect(selectLod(levels, 100).id).toBe('lo');
+    const bounded = [{ id: 'hi', maxDistance: 10 }, { id: 'mid', maxDistance: 25 }];
+    expect(selectLod(bounded, 100).id).toBe('mid');
+    expect(selectLod([], 5)).toBeNull();
+  });
+
+  it('reports triangle counts per level and picks levels at sampled distances', () => {
+    const { file, scene } = makeProject((s) => {
+      s.lods = [
+        { id: 'cube_far', instance: 'a', model: 'models/low.glb' },
+        { id: 'cube_hi', instance: 'a', model: 'models/cube.glb', maxDistance: 10 },
+        { id: 'cube_lo', instance: 'a', model: 'models/low.glb', maxDistance: 25 },
+      ];
+    });
+    const report = lodReport(scene, { ...sceneContext(file), distances: [0, 10, 11, 25, 26] });
+    expect(report.ok).toBe(true);
+    expect(report.groups).toHaveLength(1);
+    expect(report.groups[0].instance).toBe('a');
+    expect(report.groups[0].levels.map((l) => [l.id, l.triangles])).toEqual([['cube_hi', 12], ['cube_lo', 10], ['cube_far', 10]]);
+    expect(report.selections.map((s) => s.lod)).toEqual(['cube_hi', 'cube_hi', 'cube_lo', 'cube_lo', 'cube_far']);
+    expect(report.selections.map((s) => s.triangles)).toEqual([12, 12, 10, 10, 10]);
+  });
+
+  it('groups unnamed LOD levels under default and surfaces model load errors', () => {
+    const { file, scene } = makeProject((s) => {
+      s.lods = [{ id: 'shared', model: 'models/cube.glb' }];
+    });
+    const ctx = sceneContext(file);
+    const report = lodReport(scene, { ...ctx, distances: [0] });
+    expect(report.ok).toBe(true);
+    expect(report.groups[0].instance).toBe('default');
+    const failed = lodReport(scene, { ...ctx, loadModel: () => { throw new Error('broken mesh'); } });
+    expect(failed.ok).toBe(false);
+    expect(codes(failed)).toContain('lod-model-load');
+    expect(failed.errors[0].message).toContain('broken mesh');
+  });
+});
+
+describe('scene3d composition and export', () => {
+  it('composes visible instances into world-space geometry with typed coordinates', () => {
+    const { file, scene } = makeProject((s) => {
+      s.instances[1].transform = { p: [3, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [1, 1, 1] };
+      s.instances.push({ id: 'hidden', model: 'models/cube.glb', transform: { p: [10, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: false });
+    });
+    const composed = composeScene(scene, sceneContext(file));
+    expect(composed.primitives).toHaveLength(2);
+    expect(composed.stats).toEqual({ instances: 2, hidden: 1, triangles: 24, vertices: 48 });
+    expect(composed.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(composed.bounds.max).toEqual([3.5, 1, 0.5]);
+    // First vertex of the cube fixture is (-0.5, 0, 0.5); rotated +90° about Y -> (0.5, 0, 0.5), then p=[3,0,0].
+    expect([0, 1, 2].map((i) => near(composed.primitives[1].positions[i]))).toEqual([3.5, 0, 0.5]);
+  });
+
+  it('assembles a deterministic GLB with shared meshes, instance nodes and exact bounds', () => {
+    const { file, scene } = makeProject((s) => {
+      s.instances.push({ id: 'hidden', model: 'models/cube.glb', transform: { p: [10, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: false });
+    });
+    const ctx = sceneContext(file);
+    const a = assembleSceneGLB(scene, ctx);
+    const b = assembleSceneGLB(scene, ctx);
+    expect(Buffer.compare(a.glb, b.glb)).toBe(0);
+    expect(a.stats).toMatchObject({ instances: 2, hidden: 1, meshes: 1, triangles: 24, vertices: 48, uniqueTriangles: 12, uniqueVertices: 24 });
+    expect(a.json.meshes).toHaveLength(1);
+    expect(a.json.nodes.map((n) => n.name)).toEqual(['Cube A', 'Cube B']);
+    expect(a.json.nodes[0].translation).toBeUndefined();
+    expect(a.json.nodes[1].translation).toEqual([3, 0, 0]);
+    expect(a.json.scenes[0].nodes).toEqual([0, 1]);
+    const parsed = loadMesh(a.glb);
+    expect(parsed.stats).toMatchObject({ nodes: 2, meshes: 1, triangles: 24, vertices: 48 });
+    expect(parsed.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(parsed.bounds.max).toEqual([3.5, 1, 0.5]);
+    expect(parsed.bounds.size).toEqual([4, 1, 1]);
+  });
+
+  it('handles .gltf models and scales instance nodes in the assembled GLB', () => {
+    const dir = tmp();
+    put(dir, 'models/cube.gltf', cubeGLTF());
+    const scene = {
+      format: SCENE3D_FORMAT,
+      instances: [
+        { id: 'g', model: 'models/cube.gltf', transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [2, 2, 2] } },
+      ],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const ctx = sceneContext(file);
+    const assembled = assembleSceneGLB(scene, ctx);
+    const parsed = loadMesh(assembled.glb);
+    expect(parsed.bounds.min).toEqual([-1, 0, -1]);
+    expect(parsed.bounds.max).toEqual([1, 2, 1]);
+    expect(parsed.bounds.size).toEqual([2, 2, 2]);
+  });
+
+  it('writes a single GLB file deterministically and rejects invalid scenes without writing', () => {
+    const { dir, file } = makeProject();
+    const out = path.join(dir, 'out', 'prefab.glb');
+    const r1 = exportScene(file, out);
+    expect(r1.ok).toBe(true);
+    expect(r1.errors).toEqual([]);
+    expect(r1.mode).toBe('glb');
+    expect(r1.files).toEqual([out]);
+    expect(fs.existsSync(out)).toBe(true);
+    const first = fs.readFileSync(out);
+    const parsed = loadMesh(first);
+    expect(parsed.stats.triangles).toBe(24);
+    expect(parsed.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(parsed.bounds.max).toEqual([3.5, 1, 0.5]);
+    const r2 = exportScene(file, out);
+    expect(r2.ok).toBe(true);
+    expect(Buffer.compare(first, fs.readFileSync(out))).toBe(0);
+
+    const badFile = put(dir, 'bad.scene3d.json', JSON.stringify({
+      format: SCENE3D_FORMAT,
+      instances: [{ id: 'x', model: 'models/missing.glb' }],
+    }));
+    const badOut = path.join(dir, 'bad.glb');
+    const bad = exportScene(badFile, badOut);
+    expect(bad.ok).toBe(false);
+    expect(codes(bad)).toContain('missing-model');
+    expect(fs.existsSync(badOut)).toBe(false);
+  });
+
+  it('writes engine folders following ENGINES and a scene stub manifest', () => {
+    const { dir, file } = makeProject();
+    for (const [engine, def] of Object.entries(ENGINES)) {
+      const outDir = path.join(dir, 'export-' + engine);
+      const report = exportScene(file, outDir, { engine });
+      expect(report.ok, engine).toBe(true);
+      expect(report.engine).toBe(engine);
+      const glbPath = path.join(outDir, ...def.folders.models.split('/'), 'main.glb');
+      const stubPath = path.join(outDir, ...def.folders.scenes.split('/'), 'main.scene3d.export.json');
+      expect(report.files).toEqual([glbPath, stubPath]);
+      expect(fs.existsSync(glbPath), `${engine} glb`).toBe(true);
+      expect(fs.existsSync(stubPath), `${engine} stub`).toBe(true);
+      const stub = JSON.parse(fs.readFileSync(stubPath, 'utf8'));
+      expect(stub.format).toBe(EXPORT_FORMAT);
+      expect(stub.engine).toBe(engine);
+      expect(path.resolve(path.dirname(stubPath), stub.glb)).toBe(glbPath);
+      expect(stub.nodes.map((n) => n.instance)).toEqual(['a', 'b']);
+      expect(stub.collision).toHaveLength(2);
+      expect(stub.stats).toMatchObject({ instances: 2, triangles: 24 });
+      const parsed = loadMesh(fs.readFileSync(glbPath));
+      expect(parsed.stats.triangles).toBe(24);
+      expect(parsed.bounds.min).toEqual([-0.5, 0, -0.5]);
+      expect(parsed.bounds.max).toEqual([3.5, 1, 0.5]);
+    }
+  });
+
+  it('rejects unknown engines and non-glb file targets, and honours --dry', () => {
+    const { dir, file } = makeProject();
+    const unknown = path.join(dir, 'unknown-engine');
+    const r = exportScene(file, unknown, { engine: 'nope' });
+    expect(r.ok).toBe(false);
+    expect(codes(r)).toContain('unknown-engine');
+    expect(fs.existsSync(unknown)).toBe(false);
+    const jsonOut = exportScene(file, path.join(dir, 'scene.json'));
+    expect(jsonOut.ok).toBe(false);
+    expect(codes(jsonOut)).toContain('bad-output');
+    const dryDir = path.join(dir, 'dry');
+    const dry = exportScene(file, dryDir, { engine: 'godot', dry: true });
+    expect(dry.ok).toBe(true);
+    expect(dry.files).toHaveLength(2);
+    expect(fs.existsSync(dryDir)).toBe(false);
+  });
+});
+
+describe('scene CLI', () => {
+  it('info and validate exit 0 on a clean scene and 1 on errors', () => {
+    const { dir, file } = makeProject();
+    const info = runCli(['info', file, '--json']);
+    expect(info.status).toBe(0);
+    const parsed = JSON.parse(info.stdout);
+    expect(parsed.counts).toEqual({ instances: 2, collision: 2, lods: 0, visible: 2 });
+    expect(parsed.instances.map((i) => i.triangles)).toEqual([12, 12]);
+    expect(parsed.checks.ok).toBe(true);
+    const ok = runCli(['validate', file]);
+    expect(ok.status).toBe(0);
+    expect(ok.stdout).toContain('ok main.scene3d.json');
+
+    const bad = put(dir, 'bad.scene3d.json', JSON.stringify({
+      format: SCENE3D_FORMAT,
+      instances: [{ id: 'x', model: 'models/missing.glb' }],
+    }));
+    const fail = runCli(['validate', bad]);
+    expect(fail.status).toBe(1);
+    expect(fail.stdout).toContain('missing-model');
+    expect(runCli(['info', bad]).status).toBe(1);
+  });
+
+  it('collision reports overlaps and honours --fail-on-overlap', () => {
+    const { file } = makeProject();
+    const clean = runCli(['collision', file, '--json']);
+    expect(clean.status).toBe(0);
+    expect(JSON.parse(clean.stdout).overlaps).toEqual([]);
+
+    const overlapFile = makeProject((s) => {
+      s.instances[1].transform.p = [0.75, 0, 0];
+    }).file;
+    const found = runCli(['collision', overlapFile, '--json']);
+    expect(found.status).toBe(0);
+    const report = JSON.parse(found.stdout);
+    expect(report.overlaps).toHaveLength(1);
+    expect(report.overlaps[0]).toMatchObject({ a: 'a_box', b: 'b_box', instances: ['a', 'b'] });
+    expect(runCli(['collision', overlapFile, '--fail-on-overlap']).status).toBe(1);
+  });
+
+  it('lod reports selection at a distance', () => {
+    const { file } = makeProject((s) => {
+      s.lods = [
+        { id: 'cube_hi', instance: 'a', model: 'models/cube.glb', maxDistance: 10 },
+        { id: 'cube_lo', instance: 'a', model: 'models/low.glb', maxDistance: 25 },
+        { id: 'cube_far', instance: 'a', model: 'models/low.glb' },
+      ];
+    });
+    const res = runCli(['lod', file, '--distance', '11', '--json']);
+    expect(res.status).toBe(0);
+    const report = JSON.parse(res.stdout);
+    expect(report.selections).toEqual([{ instance: 'a', distance: 11, lod: 'cube_lo', triangles: 10 }]);
+  });
+
+  it('export writes engine folders and reports its stats', () => {
+    const { dir, file } = makeProject();
+    const outDir = path.join(dir, 'export');
+    const res = runCli(['export', file, outDir, '--engine', 'godot', '--json']);
+    expect(res.status).toBe(0);
+    const report = JSON.parse(res.stdout);
+    expect(report.ok).toBe(true);
+    expect(report.engine).toBe('godot');
+    expect(report.files).toEqual([
+      path.join(outDir, 'art', 'models', 'main.glb'),
+      path.join(outDir, 'art', 'layouts', 'main.scene3d.export.json'),
+    ]);
+    for (const f of report.files) expect(fs.existsSync(f), f).toBe(true);
+    const textOut = path.join(dir, 'export-text');
+    const textRun = runCli(['export', file, textOut, '--engine', 'none']);
+    expect(textRun.status).toBe(0);
+    expect(textRun.stdout).toContain('wrote');
+    expect(fs.existsSync(path.join(textOut, 'models', 'main.glb'))).toBe(true);
+    const guide = runCli(['export', file, path.join(dir, 'bad'), '--engine', 'nope']);
+    expect(guide.status).toBe(1);
+    expect(guide.stderr).toContain('unknown engine');
+  });
+
+  it('render writes a deterministic non-empty four-view PNG and a single view', () => {
+    const { dir, file } = makeProject();
+    const out1 = path.join(dir, 'four-a.png');
+    const out2 = path.join(dir, 'four-b.png');
+    const r1 = runCli(['render', file, out1, '--size', '64']);
+    expect(r1.status).toBe(0);
+    expect(runCli(['render', file, out2, '--size', '64']).status).toBe(0);
+    expect(Buffer.compare(fs.readFileSync(out1), fs.readFileSync(out2))).toBe(0);
+    const png = PNG.sync.read(fs.readFileSync(out1));
+    expect([png.width, png.height]).toEqual([128, 128]);
+    let opaque = 0;
+    for (let i = 3; i < png.data.length; i += 4) if (png.data[i] > 0) opaque++;
+    expect(opaque).toBeGreaterThan(0);
+
+    const single = path.join(dir, 'front.png');
+    expect(runCli(['render', file, single, '--view', 'front', '--size', '64']).status).toBe(0);
+    expect([PNG.sync.read(fs.readFileSync(single)).width, PNG.sync.read(fs.readFileSync(single)).height]).toEqual([64, 64]);
+  });
+});

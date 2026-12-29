@@ -37,7 +37,7 @@ describe('asset kinds', () => {
   it.each([
     ['a.sprite.json', 'sprite'], ['a.scene.json', 'scene'], ['a.png', 'image'], ['a.svg', 'vector'], ['a.aseprite', 'aseprite'], ['a.ase', 'aseprite'],
     ['a.wav', 'audio'], ['a.xm', 'tracker'], ['a.mp4', 'video'], ['a.gpl', 'palette'], ['a.ttf', 'font'], ['a.bdf', 'font'], ['a.tmx', 'tilemap'],
-    ['a.ldtk', 'tilemap'], ['a.atlas', 'atlas'], ['a.vox', 'model'], ['a.glb', 'model'], ['body.rig3d.json', 'model'], ['body.anim3d.json', 'model'], ['a.md', 'text'], ['a.csv', 'text'], ['a.gd', 'code'], ['a.tscn', 'code'], ['a.xyz', 'file'],
+    ['a.ldtk', 'tilemap'], ['a.atlas', 'atlas'], ['a.vox', 'model'], ['a.glb', 'model'], ['body.rig3d.json', 'model'], ['body.anim3d.json', 'model'], ['prefab.scene3d.json', 'model'], ['a.md', 'text'], ['a.csv', 'text'], ['a.gd', 'code'], ['a.tscn', 'code'], ['a.xyz', 'file'],
   ])('%s → %s', (name, kind) => expect(kindOf(name)).toBe(kind));
 
   it('detects sprite-sheet JSON by its contents', async () => {
@@ -79,6 +79,18 @@ describe('agent guide', () => {
     expect(g).toContain('node "/app/bin/rig3d.mjs" render');
     expect(g).toContain('rig3d-build');
     expect(g).toContain('rig3d-animate');
+  });
+  it('documents 3D prefabs and the scene3d CLI', () => {
+    const g = agentGuide('/app', null, null);
+    expect(g).toContain('*.scene3d.json');
+    expect(g).toContain('## 3D prefabs and export');
+    expect(g).toContain('node "/app/bin/scene.mjs" info');
+    expect(g).toContain('node "/app/bin/scene.mjs" validate');
+    expect(g).toContain('node "/app/bin/scene.mjs" collision');
+    expect(g).toContain('node "/app/bin/scene.mjs" lod');
+    expect(g).toContain('node "/app/bin/scene.mjs" export');
+    expect(g).toContain('node "/app/bin/scene.mjs" render');
+    expect(g).toContain('scene3d-export');
   });
   it('gives every engine layout a models folder', () => {
     expect(Object.fromEntries(Object.entries(ENGINES).map(([id, e]) => [id, e.folders.models]))).toEqual({

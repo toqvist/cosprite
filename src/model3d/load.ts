@@ -12,7 +12,7 @@ export interface LoadedModelFile {
   model: MeshModel;
   bin: Uint8Array | null;
   buffers: Uint8Array[];
-  /** External image bytes resolved from relative URIs (empty for a .glb). */
+  /** External image bytes resolved from relative URIs (embedded GLB images live in `buffers`). */
   images: Record<string, Uint8Array>;
   /** The file's own text: base64 GLB bytes, or the .gltf JSON text. Used to spot external edits. */
   savedText: string;
@@ -52,6 +52,17 @@ async function fetchBytes(path: string): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** Fetch sibling image files referenced by relative URIs; a missing one falls back to flat colour. */
+async function fetchExternalImages(path: string, doc: GltfDoc): Promise<Record<string, Uint8Array>> {
+  const images: Record<string, Uint8Array> = {};
+  for (const def of doc.images || []) {
+    const uri = def?.uri;
+    if (!uri || String(uri).startsWith('data:')) continue;
+    try { images[uri] = await fetchBytes(resolveRelPath(path, String(uri))); } catch {}
+  }
+  return images;
+}
+
 /** Read a model from the project and parse it into the shared normalised model. */
 export async function loadModelFile(path: string): Promise<LoadedModelFile> {
   const format = modelFormat(path);
@@ -59,8 +70,11 @@ export async function loadModelFile(path: string): Promise<LoadedModelFile> {
   if (format === 'glb') {
     const bytes = await fetchBytes(path);
     const savedText = bytesToBase64(bytes);
-    const model = MM.loadMesh(bytes) as MeshModel;
-    return { path, format, doc: model.json as GltfDoc, model, bin: model.bin, buffers: model.buffers, images: {}, savedText };
+    const doc = GL.parseMesh(bytes).json as GltfDoc;
+    // GLBs can reference sibling images by relative URI instead of embedding them.
+    const images = await fetchExternalImages(path, doc);
+    const model = MM.loadMesh(bytes, { images }) as MeshModel;
+    return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
   }
   const text = await api.read(path);
   const doc = GL.parseMesh(text).json as GltfDoc;
@@ -70,13 +84,7 @@ export async function loadModelFile(path: string): Promise<LoadedModelFile> {
     if (!uri || String(uri).startsWith('data:')) continue;
     external[uri] = await fetchBytes(resolveRelPath(path, String(uri)));
   }
-  // External image files travel with the document; a missing one falls back to flat colour.
-  const images: Record<string, Uint8Array> = {};
-  for (const def of doc.images || []) {
-    const uri = def?.uri;
-    if (!uri || String(uri).startsWith('data:')) continue;
-    try { images[uri] = await fetchBytes(resolveRelPath(path, String(uri))); } catch {}
-  }
+  const images = await fetchExternalImages(path, doc);
   const model = MM.loadMesh(doc, { buffers: external, images }) as MeshModel;
   return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText: text };
 }

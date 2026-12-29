@@ -289,6 +289,31 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(mget().model.materials[0].baseColorTexture.image.bytes).toBeTruthy();
   });
 
+  it('opens a .glb with an external sibling image and decodes its texture', async () => {
+    const glb = cubeGLB({ textured: true, texture: 'split', textureStorage: 'uri', imageUri: 'Textures/colormap.png' });
+    served.set('models/kenney/car.glb', { bytes: new Uint8Array(glb) });
+    served.set('models/kenney/Textures/colormap.png', { bytes: new Uint8Array(TEXTURE_BYTES.split) });
+    expect(await openModel('models/kenney/car.glb')).toBe(true);
+    const s = mget();
+    expect(s.error).toBeNull();
+    expect(s.images).toHaveProperty('Textures/colormap.png');
+    expect(Buffer.from(s.images['Textures/colormap.png'])).toEqual(TEXTURE_BYTES.split);
+    const image = s.model.materials[0].baseColorTexture.image;
+    expect(image.uri).toBe('Textures/colormap.png');
+    expect(image.mimeType).toBe('image/png');
+    expect(Buffer.from(image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    const decoded = [];
+    const cache = createTextureCache();
+    const decodeImage = async (img) => { decoded.push(img); return { width: 8, height: 8, close() {} }; };
+    const { object } = await buildTHREEScene(s.model, { textures: true, textureCache: cache, decodeImage });
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0].uri).toBe('Textures/colormap.png');
+    expect(Buffer.from(decoded[0].bytes)).toEqual(TEXTURE_BYTES.split);
+    expect(object.children[0].material.map).toBeTruthy();
+    cache.dispose();
+  });
+
   it('commits plain document edits with shared validation usable in the browser', () => {
     const doc = JSON.parse(cubeGLTF());
     const next = MM.setNodeTRS(doc, 0, { scale: [2, 2, 2] });

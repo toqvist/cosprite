@@ -20,6 +20,7 @@ import { validateMesh } from '../shared/mesh/validate.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { applyOps } from '../shared/rig3d/api.js';
+import { quatRotate, eulerDegFromQuat } from '../shared/rig3d/math.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, '..', 'bin', 'rig3d.mjs');
@@ -27,6 +28,28 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rig3d-test-'));
 const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
 const modelOf = () => loadMesh(skinnedGLB());
 const near = (v, d = 6) => Number(Number(v).toFixed(d));
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/** A three-joint chain (three unit segments) plus a look control, independent of the skinned bar. */
+function chainRig({ ik = [], constraints = [] } = {}) {
+  return {
+    format: 'cosprite/rig3d@1',
+    gltf: 'body.glb',
+    skeleton: {
+      joints: [
+        { id: 'root', node: 0, parent: null, bind: { t: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, length: 1 },
+        { id: 'mid', node: 1, parent: 'root', bind: { t: [0, 1, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, length: 1 },
+        { id: 'tip', node: 2, parent: 'mid', bind: { t: [0, 1, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, length: 1 },
+        { id: 'look', node: 3, parent: null, bind: { t: [1, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, length: 1 },
+      ],
+      roles: { root: 'root' },
+    },
+    ik,
+    constraints,
+    controls: [],
+    meta: {},
+  };
+}
 
 function writeProject(dir, opts = {}) {
   const glb = path.join(dir, 'body.glb');
@@ -225,6 +248,113 @@ describe('pose evaluation and skinning', () => {
   });
 });
 
+describe('rig3d IK chains and constraints', () => {
+  const evalRig = (rig, channels = {}) => evaluatePose(prepareRig3d(null, rig), channels, { mesh: false });
+
+  it('solves a three-bone IK chain to a reachable target and steers with bend hints', () => {
+    const rig = chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] }] });
+    const pose = evalRig(rig);
+    expect(pose.ik.chain.reached).toBe(true);
+    expect(dist(pose.ik.chain.tip, [2, 2, 0])).toBeLessThan(1e-3);
+    expect(pose.joints.root.worldPos.map(near)).toEqual([0, 0, 0]);
+    expect(pose.joints.mid.worldPos[2]).toBeGreaterThan(0.01);
+
+    const up = evalRig(chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [0, 2, 0], bend: [0, 0, 1] }] }));
+    const down = evalRig(chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [0, 2, 0], bend: [0, 0, -1] }] }));
+    expect(up.ik.chain.reached).toBe(true);
+    expect(down.ik.chain.reached).toBe(true);
+    expect(dist(up.ik.chain.tip, [0, 2, 0])).toBeLessThan(1e-3);
+    expect(dist(down.ik.chain.tip, [0, 2, 0])).toBeLessThan(1e-3);
+    expect(up.joints.mid.worldPos[2]).toBeGreaterThan(0.05);
+    expect(down.joints.mid.worldPos[2]).toBeLessThan(-0.05);
+  });
+
+  it('extends an unreachable chain target and reports the miss', () => {
+    const rig = chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [10, 0, 0], bend: [0, 0, 1] }] });
+    const pose = evalRig(rig);
+    expect(pose.ik.chain.reached).toBe(false);
+    expect(pose.ik.chain.distance).toBeCloseTo(10, 4);
+    expect(pose.ik.chain.reach).toBeCloseTo(3, 4);
+    expect(pose.ik.chain.tip.map((v) => near(v, 3))).toEqual([3, 0, 0]);
+    expect(pose.joints.mid.worldPos.map((v) => near(v, 5))).toEqual([1, 0, 0]);
+    expect(pose.joints.tip.worldPos.map((v) => near(v, 5))).toEqual([2, 0, 0]);
+  });
+
+  it('aims a joint at a target with an optional world-space offset', () => {
+    const aim = evalRig(chainRig({ constraints: [{ type: 'aim', joint: 'root', target: 'look' }] }));
+    expect(quatRotate(aim.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([1, 0, 0]);
+    const offset = evalRig(chainRig({ constraints: [{ type: 'aim', joint: 'root', target: 'look', offset: 90 }] }));
+    expect(quatRotate(offset.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([0, 1, 0]);
+    // Aim toward a fixed world point as well as a joint id.
+    const fixed = evalRig(chainRig({ constraints: [{ type: 'aim', joint: 'root', target: [0, 0, 1] }] }));
+    expect(quatRotate(fixed.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([0, 0, 1]);
+  });
+
+  it('copies world rotation and position with offset and position-only options', () => {
+    const rotated = { 'joint:look.rz': 90 };
+    const copyRot = evalRig(chainRig({ constraints: [{ type: 'copy', joint: 'root', target: 'look' }] }), rotated);
+    expect(quatRotate(copyRot.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([-1, 0, 0]);
+    const offset = evalRig(chainRig({ constraints: [{ type: 'copy', joint: 'root', target: 'look', offset: [0, 0, 90] }] }), rotated);
+    expect(quatRotate(offset.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4) || 0)).toEqual([0, -1, 0]);
+    const copyPos = evalRig(chainRig({ constraints: [{ type: 'copy', joint: 'root', target: 'look', rotation: false, position: true }] }));
+    expect(copyPos.joints.root.worldPos.map((v) => near(v, 5))).toEqual([1, 0, 0]);
+    expect(copyPos.joints.look.worldPos.map((v) => near(v, 5))).toEqual([1, 0, 0]);
+    expect(quatRotate(copyPos.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([0, 1, 0]);
+  });
+
+  it('transform maps a source local channel offset onto a destination channel', () => {
+    const rig = chainRig({ constraints: [{ type: 'transform', joint: 'mid', source: 'look', from: 'rx', to: 'rx', factor: 2, offset: 5 }] });
+    const pose = evalRig(rig, { 'joint:look.rx': 30 });
+    expect(eulerDegFromQuat(pose.locals.mid.r)[0]).toBeCloseTo(65, 4);
+    const half = Math.PI * 65 / 360;
+    expect(pose.joints.mid.r[0]).toBeCloseTo(Math.sin(half), 5);
+    expect(pose.joints.mid.r[3]).toBeCloseTo(Math.cos(half), 5);
+  });
+
+  it('applies constraints in list order after IK', () => {
+    const rotated = { 'joint:look.rz': 90 };
+    const copyThenLimit = evalRig(chainRig({
+      constraints: [
+        { type: 'copy', joint: 'root', target: 'look' },
+        { type: 'limit', joint: 'root', channel: 'rz', min: -30, max: 30 },
+      ],
+    }), rotated);
+    expect(quatRotate(copyThenLimit.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([-0.5, 0.866, 0]);
+
+    const limitThenCopy = evalRig(chainRig({
+      constraints: [
+        { type: 'limit', joint: 'root', channel: 'rz', min: -30, max: 30 },
+        { type: 'copy', joint: 'root', target: 'look' },
+      ],
+    }), rotated);
+    expect(quatRotate(limitThenCopy.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([-1, 0, 0]);
+
+    const ikThenCopy = evalRig(chainRig({
+      ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] }],
+      constraints: [{ type: 'copy', joint: 'root', target: 'look' }],
+    }), rotated);
+    expect(ikThenCopy.ik.chain.reached).toBe(true);
+    expect(quatRotate(ikThenCopy.worldQuat.root, [0, 1, 0]).map((v) => near(v, 4))).toEqual([-1, 0, 0]);
+  });
+
+  it('respects hard limits during chain IK and evaluates deterministically on repeat', () => {
+    const rig = chainRig({
+      ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] }],
+      constraints: [{ type: 'limit', joint: 'mid', channel: 'rx', min: -5, max: 5 }],
+    });
+    const ctx = prepareRig3d(null, rig);
+    const a = evaluatePose(ctx, {}, { mesh: false });
+    const b = evaluatePose(ctx, {}, { mesh: false });
+    const c = evalRig(rig);
+    expect(a.ik.chain.reached).toBe(true);
+    expect(Math.abs(eulerDegFromQuat(a.locals.mid.r)[0])).toBeLessThanOrEqual(5.0001);
+    expect(JSON.stringify(a.joints)).toBe(JSON.stringify(b.joints));
+    expect(JSON.stringify(a.joints)).toBe(JSON.stringify(c.joints));
+    expect(JSON.stringify(a.ik)).toBe(JSON.stringify(b.ik));
+    expect(JSON.stringify(a.ik)).toBe(JSON.stringify(c.ik));
+  });
+});
+
 describe('rig3d analysis', () => {
   it('flags a broken loop seam but passes a clean 360° spin', () => {
     const model = modelOf();
@@ -355,6 +485,90 @@ describe('rig3d ops', () => {
   });
 });
 
+describe('rig3d extended IK and constraint validation', () => {
+  const state = () => ({ doc: skinnedDoc().json, bin: null, buffers: [skinnedDoc().bin], rig: chainRig(), anim: anim3d([]), gltfName: 'body.glb' });
+  const run = (op) => applyOps(state(), [op]);
+
+  it('addIK accepts chains of any length and rejects bad chains, targets and bend settings', () => {
+    const res = run({ op: 'addIK', id: 'tail', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], tip: 'look', bend: [0, 0, 1], mix: 0.8 });
+    expect(res.results).toEqual(['tail']);
+    expect(res.state.rig.ik[0]).toEqual({ id: 'tail', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], tip: 'look', bend: [0, 0, 1], mix: 0.8 });
+    const pole = run({ op: 'addIK', id: 'tail', joints: ['root', 'mid', 'tip'], target: 'look', pole: 'look' });
+    expect(pole.state.rig.ik[0].bend).toBe('look');
+
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root'], target: [0, 0, 0] })).toThrow(/at least two joints/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'tip'], target: [0, 0, 0] })).toThrow(/not a child of/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: 'ghost' })).toThrow(/unknown target joint "ghost"/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [1, 2] })).toThrow(/target must be a joint id or \[x,y,z\]/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [0, 0, 1], tip: 'ghost' })).toThrow(/unknown tip joint "ghost"/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [0, 0, 1], bend: [0, 0, 0] })).toThrow(/non-zero/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [0, 0, 1], bend: [1, 2] })).toThrow(/non-zero/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [0, 0, 1], pole: 'ghost' })).toThrow(/unknown bend pole joint/);
+    expect(() => run({ op: 'addIK', id: 'a', joints: ['root', 'mid'], target: [0, 0, 1], mix: 2 })).toThrow(/mix must be between 0 and 1/);
+  });
+
+  it('addConstraint supports aim, limit, copy and transform and rejects bad fields', () => {
+    const res = applyOps(state(), [
+      { op: 'addConstraint', type: 'aim', joint: 'root', target: 'look', offset: [0, 0, 90], mix: 0.5 },
+      { op: 'addConstraint', type: 'limit', joint: 'mid', channel: 'rx', min: -45, max: 45 },
+      { op: 'addConstraint', type: 'copy', joint: 'root', target: 'look', position: true, offset: 45 },
+      { op: 'addConstraint', type: 'transform', joint: 'mid', source: 'look', from: 'rx', to: 'tx', factor: 2, offset: 1, mix: 0.25 },
+    ]);
+    expect(res.results).toEqual(['aim:root', 'mid.rx', 'copy:root', 'transform:mid']);
+    const cs = res.state.rig.constraints;
+    expect(cs[0]).toMatchObject({ type: 'aim', joint: 'root', target: 'look', offset: [0, 0, 90], mix: 0.5 });
+    expect(cs[1]).toMatchObject({ type: 'limit', joint: 'mid', channel: 'rx', min: -45, max: 45 });
+    expect(cs[2]).toMatchObject({ type: 'copy', joint: 'root', target: 'look', position: true, offset: 45 });
+    expect(cs[3]).toMatchObject({ type: 'transform', joint: 'mid', source: 'look', from: 'rx', to: 'tx', factor: 2, offset: 1, mix: 0.25 });
+
+    expect(() => run({ op: 'addConstraint', type: 'spring', joint: 'root' })).toThrow(/aim, limit, copy or transform/);
+    expect(() => run({ op: 'addConstraint', type: 'aim', joint: 'root' })).toThrow(/aim constraint needs a target/);
+    expect(() => run({ op: 'addConstraint', type: 'aim', joint: 'root', target: 'ghost' })).toThrow(/unknown target joint/);
+    expect(() => run({ op: 'addConstraint', type: 'aim', joint: 'root', target: 'look', offset: 'up' })).toThrow(/offset must be/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root' })).toThrow(/copy constraint needs a target joint id/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root', target: 'ghost' })).toThrow(/unknown target joint/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root', target: 'look', rotation: 'yes' })).toThrow(/rotation must be true or false/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root', target: 'look', rotation: false })).toThrow(/needs rotation or position/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root', target: 'look', position: 1 })).toThrow(/position must be true or false/);
+    expect(() => run({ op: 'addConstraint', type: 'copy', joint: 'root', target: 'look', offset: [0, 0, 0, 0] })).toThrow(/offset must be/);
+    expect(() => run({ op: 'addConstraint', type: 'transform', joint: 'mid' })).toThrow(/transform constraint needs a source joint id/);
+    expect(() => run({ op: 'addConstraint', type: 'transform', joint: 'mid', source: 'ghost' })).toThrow(/unknown source joint/);
+    expect(() => run({ op: 'addConstraint', type: 'transform', joint: 'mid', source: 'look', from: 'qq' })).toThrow(/from channel must be/);
+    expect(() => run({ op: 'addConstraint', type: 'transform', joint: 'mid', source: 'look', to: 'qq' })).toThrow(/to channel must be/);
+    expect(() => run({ op: 'addConstraint', type: 'transform', joint: 'mid', source: 'look', factor: 'x' })).toThrow(/factor must be a finite number/);
+    expect(() => run({ op: 'addConstraint', type: 'limit', joint: 'mid', channel: 'rx', min: 5, max: -5 })).toThrow(/min <= max/);
+    expect(() => run({ op: 'addConstraint', type: 'limit', joint: 'mid', channel: 'rx', min: 0, max: 5, mix: 2 })).toThrow(/mix must be between 0 and 1/);
+  });
+
+  it('validates extended IK chains and constraint definitions in the sidecar', () => {
+    const good = chainRig({
+      ik: [{ id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] }],
+      constraints: [
+        { type: 'aim', joint: 'root', target: 'look', offset: 45 },
+        { type: 'limit', joint: 'mid', channel: 'rx', min: -30, max: 30 },
+        { type: 'copy', joint: 'root', target: 'look', position: true, offset: [0, 0, 1, 0] },
+        { type: 'transform', joint: 'mid', source: 'look', from: 'rx', to: 'rx', factor: 1, offset: 0 },
+      ],
+    });
+    expect(validateRig3d(good).ok).toBe(true);
+
+    const badChain = chainRig({ ik: [{ id: 'chain', joints: ['root', 'tip'], target: [0, 0, 0] }] });
+    expect(validateRig3d(badChain).errors.map((e) => e.code)).toContain('ik-chain');
+    const badBend = chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid'], target: [0, 0, 0], bend: [0, 0, 0] }] });
+    expect(validateRig3d(badBend).errors.map((e) => e.code)).toContain('bad-ik');
+    const badPole = chainRig({ ik: [{ id: 'chain', joints: ['root', 'mid'], target: [0, 0, 0], pole: 'ghost' }] });
+    expect(validateRig3d(badPole).errors.map((e) => e.code)).toContain('bad-ik');
+    const badType = chainRig({ constraints: [{ type: 'spring', joint: 'root' }] });
+    expect(validateRig3d(badType).errors.map((e) => e.code)).toContain('bad-constraint');
+    const badAim = chainRig({ constraints: [{ type: 'aim', joint: 'root', target: 'ghost' }] });
+    expect(validateRig3d(badAim).errors.map((e) => e.code)).toContain('constraint-target');
+    const badCopy = chainRig({ constraints: [{ type: 'copy', joint: 'root', target: 'look', rotation: 'yes' }] });
+    expect(validateRig3d(badCopy).errors.map((e) => e.code)).toContain('bad-constraint');
+    const badTransform = chainRig({ constraints: [{ type: 'transform', joint: 'mid', source: 'look', to: 'nope' }] });
+    expect(validateRig3d(badTransform).errors.map((e) => e.code)).toContain('constraint-channel');
+  });
+});
+
 describe('bin/rig3d.mjs CLI', () => {
   it('prints info for a model with rig and clips', () => {
     const dir = tmp();
@@ -471,6 +685,44 @@ describe('bin/rig3d.mjs CLI', () => {
     expect(c.status).toBe(0);
     expect(fs.readFileSync(on).equals(fs.readFileSync(off))).toBe(false);
     expect(fs.readFileSync(off).equals(fs.readFileSync(base))).toBe(true);
+  });
+
+  it('solves a three-bone IK chain through apply, analyze and render', () => {
+    const dir = tmp();
+    const glb = path.join(dir, 'body.glb');
+    const rig = path.join(dir, 'body.rig3d.json');
+    const anim = path.join(dir, 'body.anim3d.json');
+    fs.writeFileSync(glb, skinnedGLB());
+    const rigDoc = chainRig();
+    rigDoc.skeleton.joints = rigDoc.skeleton.joints.filter((j) => j.id !== 'look');
+    for (const [id, node] of [['root', 1], ['mid', 2], ['tip', 0]]) rigDoc.skeleton.joints.find((j) => j.id === id).node = node;
+    fs.writeFileSync(rig, JSON.stringify(rigDoc, null, 2));
+    fs.writeFileSync(anim, JSON.stringify(anim3d([{ id: 'hold', length: 2, loop: false, tracks: [] }]), null, 2));
+
+    const ops = path.join(dir, 'ops.json');
+    fs.writeFileSync(ops, JSON.stringify([
+      { op: 'addIK', id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] },
+      { op: 'addConstraint', type: 'limit', joint: 'mid', channel: 'rx', min: -180, max: 180 },
+    ]));
+    const applied = runCli(['apply', glb, ops]);
+    expect(applied.status).toBe(0);
+    const appliedOut = JSON.parse(applied.stdout);
+    expect(appliedOut.checks.rig.ok).toBe(true);
+    const written = JSON.parse(fs.readFileSync(rig, 'utf8'));
+    expect(written.ik[0]).toMatchObject({ id: 'chain', joints: ['root', 'mid', 'tip'], target: [2, 2, 0], bend: [0, 0, 1] });
+    expect(written.constraints[0]).toMatchObject({ type: 'limit', joint: 'mid', channel: 'rx' });
+
+    const analyzed = runCli(['analyze', glb, '--clip', 'hold', '--json']);
+    expect(analyzed.status).toBe(0);
+    const report = JSON.parse(analyzed.stdout);
+    expect(report.ok).toBe(true);
+    expect(report.clips.hold.ik.chain).toMatchObject({ frames: 3, reached: 3, missed: 0 });
+    expect(report.warnings.filter((w) => w.code === 'ik-reach')).toEqual([]);
+
+    const out = path.join(dir, 'chain.png');
+    const rendered = runCli(['render', glb, out, '--clip', 'hold', '--size', '32']);
+    expect(rendered.status).toBe(0);
+    expect(fs.existsSync(out)).toBe(true);
   });
 
   it('fails clearly on a missing rig or malformed ops file', () => {

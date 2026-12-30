@@ -6,7 +6,7 @@ import { prompt, confirm } from './Menu';
 import { newAssetDialog, exportDialog, shortcutsDialog, newProjectDialog, engineDialog } from './Dialogs';
 import ColorPopover, { css } from './ColorPopover';
 import * as A from '../actions';
-import { api } from '../lib/api';
+import { api, isScene3dPath } from '../lib/api';
 import type { Tool } from '../store';
 import { useV, vget, saveVector, flushVectorSave, openVector, vundo, vredo } from '../vector/vstore';
 import { exportVectorDialog } from '../vector/VectorPanels';
@@ -28,6 +28,7 @@ export function TopBar() {
   const spritePath = useStore((s) => s.spritePath), scenePath = useStore((s) => s.scenePath), imagePath = useStore((s) => s.imagePath);
   const vpath = useV((s) => s.path), vsave = useV((s) => s.saveState), vpast = useV((s) => s.past.length), vfuture = useV((s) => s.future.length), vdoc = useV((s) => s.doc);
   const mpath = useM((s) => s.path), msave = useM((s) => s.saveState), mpast = useM((s) => s.past.length), mfuture = useM((s) => s.future.length), mmodel = useM((s) => s.model);
+  const mscene = useM((s) => s.scene?.summary || null);
   const mrig = useM((s) => s.rig), manim = useM((s) => s.anim);
   const saveState0 = useStore((s) => (s.view === 'sprite' ? s.saveState : s.sceneSaveState));
   const saveState = view === 'vector' ? vsave : view === 'model' ? msave : view === 'image' ? 'saved' : saveState0;
@@ -36,14 +37,14 @@ export function TopBar() {
   const future0 = useStore((s) => (s.view === 'sprite' ? s.future.length : s.sceneFuture.length));
   const past = view === 'vector' ? vpast : view === 'model' ? mpast : view === 'image' ? 0 : past0, future = view === 'vector' ? vfuture : view === 'model' ? mfuture : view === 'image' ? 0 : future0;
   const path = view === 'sprite' ? spritePath : view === 'vector' ? vpath : view === 'model' ? mpath : view === 'image' ? imagePath : scenePath;
-  const title = path ? path.split('/').pop()!.replace(/\.(sprite|scene|vector)\.json$/, '').replace(/\.(glb|gltf)$/i, '') : 'cosprite';
+  const title = path ? path.split('/').pop()!.replace(/\.(sprite|scene3d|scene|vector)\.json$/, '').replace(/\.(glb|gltf)$/i, '') : 'cosprite';
   const stateColor = saveState === 'saved' ? 'var(--green)' : saveState === 'error' ? 'var(--red)' : 'var(--orange)';
 
   const docMenu = (e: React.MouseEvent) => {
     if (!path || view === 'image') return;
     openMenu((e.currentTarget as HTMLElement).getBoundingClientRect(), [
       { label: 'Rename…', onClick: async () => {
-        const ext = view === 'sprite' ? '.sprite.json' : view === 'vector' ? '.vector.json' : view === 'model' ? (path.toLowerCase().endsWith('.gltf') ? '.gltf' : '.glb') : '.scene.json';
+        const ext = view === 'sprite' ? '.sprite.json' : view === 'vector' ? '.vector.json' : view === 'model' ? (isScene3dPath(path) ? '.scene3d.json' : path.toLowerCase().endsWith('.gltf') ? '.gltf' : '.glb') : '.scene.json';
         const n = await prompt('Rename', title); if (!n || n === title) return;
         const to = path.split('/').slice(0, -1).concat(n + ext).join('/');
         await (view === 'sprite' ? save() : view === 'vector' ? saveVector() : view === 'model' ? saveModel() : saveScene());
@@ -73,6 +74,7 @@ export function TopBar() {
 
   const doc = useStore((s) => s.doc), scene = useStore((s) => s.scene);
   const sub = view === 'vector' && vdoc ? `Vector · ${vdoc.width}×${vdoc.height}${vdoc.rig ? ` · rig ${vdoc.rig.bones.length} bones · ${(vdoc.clips || []).length} clips` : ''}`
+    : view === 'model' && mscene ? `3D scene · ${mscene.counts.instances} instance${mscene.counts.instances === 1 ? '' : 's'} · ${mscene.counts.triangles.toLocaleString()} triangles · ${mscene.counts.collision} collider${mscene.counts.collision === 1 ? '' : 's'} · ${mscene.counts.lods} LOD${mscene.counts.lods === 1 ? '' : 's'}${mscene.errors.length ? ` · ${mscene.errors.length} error${mscene.errors.length === 1 ? '' : 's'}` : ''}`
     : view === 'model' && mmodel ? `3D · ${mmodel.stats.triangles.toLocaleString()} triangles · ${mmodel.stats.nodes} node${mmodel.stats.nodes === 1 ? '' : 's'}${mrig ? ` · rig ${(mrig.skeleton?.joints || []).length} joints` : ''}${manim ? ` · ${(manim.clips || []).length} clip${(manim.clips || []).length === 1 ? '' : 's'}` : ''}`
     : view === 'sprite' && doc ? `Sprite · ${doc.width}×${doc.height} · ${doc.frames.length} frame${doc.frames.length > 1 ? 's' : ''}`
     : view === 'image' ? (imagePath ? 'Image' + (imagePath.startsWith('generated/') ? ' · AI generation' : '') : 'Pictures') : view === 'scene' && scene ? `Scene · ${scene.viewport.width}×${scene.viewport.height} · ${scene.objects.length} objects` : 'No file open';

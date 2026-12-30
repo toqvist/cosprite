@@ -2,10 +2,11 @@
 // anim3d.json clips. Kept apart from the other document stores so their undo stacks and save
 // timers never mix; the app's view decides which one is visible.
 import { create } from 'zustand';
-import { api, bytesToBase64 } from '../lib/api';
-import { MM, R3, R3C, R3E, R3M } from './lib';
+import { api, bytesToBase64, isScene3dPath } from '../lib/api';
+import { MM, R3, R3C, R3E, R3M, S3 } from './lib';
 import type { MeshModel } from './lib';
 import { loadModelFile, modelFormat, resolveRelPath } from './load';
+import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState } from './scene';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
 export type ModelTool = 'select' | 'move' | 'rotate' | 'scale';
@@ -22,7 +23,7 @@ export interface ModelSnapshot {
 
 export interface ModelState {
   path: string | null;
-  format: 'glb' | 'gltf' | null;
+  format: 'glb' | 'gltf' | 'scene3d' | null;
   doc: ModelDoc | null;
   model: MeshModel | null;
   bin: Uint8Array | null;
@@ -58,6 +59,8 @@ export interface ModelState {
   clipId: string | null;
   frame: number;
   playing: boolean;
+  // scene3d prefab preview (read-only): parsed scene, loaded models, summary and composed model.
+  scene: SceneState | null;
 }
 
 const initial = () => ({
@@ -67,6 +70,7 @@ const initial = () => ({
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
   posed: null, clipId: null, frame: 0, playing: false,
+  scene: null,
 });
 
 export const useM = create<ModelState>(() => initial());
@@ -159,6 +163,7 @@ function clampFrame(s: Pick<ModelState, 'anim' | 'clipId'>, frame: number) {
 export async function openModel(path: string) {
   await flushModelSave();
   mset({ path, error: null });
+  if (isScene3dPath(path)) return openScene3dModel(path);
   try {
     const loaded = await loadModelFile(path);
     if (mget().path !== path) return false; // another file was opened while this one loaded
@@ -183,7 +188,7 @@ export async function openModel(path: string) {
       error: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, tick: mget().tick + 1,
       rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
       animPath: anim ? paths.anim : null, anim, animSaved, animError,
-      clipId, frame: 0, playing: false,
+      clipId, frame: 0, playing: false, scene: null,
     };
     mset({ ...next, posed: computePosed({ ...mget(), ...next } as ModelState) });
     try { localStorage.setItem('lastModel', path); } catch {}
@@ -195,11 +200,52 @@ export async function openModel(path: string) {
       reloadTick: mget().reloadTick + 1,
       savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool, error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
-      posed: null, clipId: null, frame: 0, playing: false,
+      posed: null, clipId: null, frame: 0, playing: false, scene: null,
       tick: mget().tick + 1,
     });
     return false;
   }
+}
+
+async function openScene3dModel(path: string): Promise<boolean> {
+  try {
+    const loaded = await loadSceneFile(path, { distance: 0 });
+    if (mget().path !== path) return false;
+    mset({
+      path, format: 'scene3d', doc: loaded.doc, model: loaded.composed, bin: null, buffers: null, images: {},
+      reloadTick: mget().reloadTick + 1,
+      savedText: loaded.text, savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null,
+      error: null, tool: 'select', view: 'persp', tick: mget().tick + 1,
+      rigPath: null, rig: null, rigSaved: '', rigError: null,
+      animPath: null, anim: null, animSaved: '', animError: null,
+      posed: null, clipId: null, frame: 0, playing: false,
+      scene: loaded,
+    });
+    try { localStorage.setItem('lastModel', path); } catch {}
+    return true;
+  } catch (e) {
+    if (mget().path !== path) return false;
+    mset({
+      path, format: 'scene3d', doc: null, model: null, bin: null, buffers: null, images: {},
+      reloadTick: mget().reloadTick + 1,
+      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select', view: 'persp', error: String((e as Error)?.message || e),
+      rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
+      posed: null, clipId: null, frame: 0, playing: false, scene: null,
+      tick: mget().tick + 1,
+    });
+    return false;
+  }
+}
+
+/** Re-select LODs for the open scene at a camera view distance, recomposing only when a level changes. */
+export function setSceneViewDistance(distance: number) {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.scene || !Number.isFinite(distance)) return;
+  const selectionKey = (list: { instance: string; lod: string | null }[]) => list.map((x) => x.instance + ':' + (x.lod ?? '')).join('|');
+  const current = s.scene.summary;
+  if (selectionKey(current.lodSelections) === sceneLodSelectionKey(s.scene.doc, distance)) return;
+  const next = composeSceneState(s.scene, distance);
+  mset({ model: next.composed, scene: { ...s.scene, composed: next.composed, summary: next.summary }, tick: s.tick + 1 });
 }
 
 let saveTimer: any = null;
@@ -212,7 +258,7 @@ function scheduleSave() {
 export async function saveModel() {
   clearTimeout(saveTimer); saveTimer = null;
   const s = mget();
-  if (!s.doc || !s.path || !s.format) return;
+  if (!s.doc || !s.path || !s.format || s.format === 'scene3d') return;
   let text: string;
   let payload: { content?: string; base64?: string };
   try {
@@ -474,6 +520,30 @@ export function modelRedo() {
 export async function onModelFs(path: string) {
   const s = mget();
   if (!s.path) return false;
+  if (s.format === 'scene3d' && s.scene) {
+    const referenced = path !== s.path && (
+      Object.keys(s.scene.models).some((ref) => {
+        const r = S3.resolveSceneRef(s.path, ref);
+        return r.ok && r.path === path;
+      })
+      || (s.scene.doc.instances || []).some((inst: any) => {
+        if (inst?.rig == null) return false;
+        const r = S3.resolveSceneRef(s.path, inst.rig);
+        return r.ok && r.path === path;
+      })
+    );
+    if (path !== s.path && !referenced) return false;
+    let loaded: SceneState;
+    try { loaded = await loadSceneFile(path === s.path ? path : s.path, { distance: s.scene.summary.distance }); } catch { return false; }
+    const cur = mget();
+    if (cur.path !== s.path || cur.format !== 'scene3d') return false;
+    if (path === s.path && loaded.text === cur.savedText) return false;
+    mset({
+      doc: loaded.doc, model: loaded.composed, savedText: loaded.text, saveState: 'saved', error: null,
+      reloadTick: cur.reloadTick + 1, scene: loaded, tick: cur.tick + 1,
+    });
+    return true;
+  }
   const paths = sidecarPaths(s.path);
   if (path === s.path) {
     let loaded;

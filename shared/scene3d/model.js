@@ -44,6 +44,24 @@ export function normalizeRef(ref) {
   return { ok: true, path: parts.join('/') };
 }
 
+/**
+ * Resolve a scene reference (model, rig or LOD model) against the folder holding the scene file.
+ * `scenePath` and the returned path are project-relative. References stay inside the scene folder
+ * and may not be absolute or contain `..` escapes; a scene path that itself climbs out is rejected.
+ */
+export function resolveSceneRef(scenePath, ref) {
+  const scene = String(scenePath ?? '').replace(/\\/g, '/');
+  if (!scene || scene.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(scene) || scene.includes('\0')) {
+    return { ok: false, code: 'bad-path', message: `invalid scene path: ${scenePath}` };
+  }
+  const parts = scene.split('/');
+  if (parts.some((seg) => seg === '..')) return { ok: false, code: 'escaping-ref', message: `scene path escapes the project: ${scenePath}` };
+  const resolved = normalizeRef(ref);
+  if (!resolved.ok) return resolved;
+  const dir = parts.slice(0, -1).filter((seg) => seg && seg !== '.');
+  return { ok: true, path: [...dir, ...resolved.path.split('/')].join('/') };
+}
+
 /** Default identity transform for an instance. */
 export function identityTransform() {
   return { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] };

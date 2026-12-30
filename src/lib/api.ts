@@ -15,6 +15,20 @@ export function kindOfPath(p: string): AssetKind {
   if (n.endsWith('.scene3d.json') || n.endsWith('.rig3d.json') || n.endsWith('.anim3d.json')) return 'model';
   return EXT[n.split('.').pop() || ''] || 'file';
 }
+/** A path to a 3D scene document (`cosprite/scene3d@1`). */
+export const isScene3dPath = (p: string): boolean => /\.scene3d\.json$/i.test(p || '');
+/** A path to a glTF model the 3D tab can load directly. */
+export const isGltfPath = (p: string): boolean => /\.(glb|gltf)$/i.test(p || '');
+/** The 3D loader kind for a path: `gltf`, `scene3d`, or null for other files. */
+export type Model3dKind = 'gltf' | 'scene3d' | null;
+export function model3dKindOfPath(p: string): Model3dKind {
+  if (isScene3dPath(p)) return 'scene3d';
+  if (isGltfPath(p)) return 'gltf';
+  return null;
+}
+/** Paths the 3D tab and its preview can open (glTF models and 3D scenes). */
+export const opensIn3DView = (p: string): boolean => model3dKindOfPath(p) !== null;
+
 export interface TreeNode { name: string; path: string; type: 'dir' | 'file'; kind?: AssetKind; size?: number; mtime?: number; children?: TreeNode[] }
 export interface EngineDef { name: string; blurb: string; folders: Record<string, string>; extra: string[]; notes: string }
 export interface ProjectInfo { path: string; name: string; engine: string; layout?: EngineDef }

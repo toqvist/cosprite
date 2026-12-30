@@ -178,6 +178,61 @@ async function prepareBrowserDraco(doc: GltfDoc, buffers: Uint8Array[]): Promise
   };
 }
 
+async function prepareBrowserKtx2(doc: GltfDoc, buffers: Uint8Array[], images: Record<string, Uint8Array>): Promise<((context: any) => any) | null> {
+  // KTX2Loader transcodes in a web worker; headless callers fall through to the shared decoder's message.
+  if (typeof Worker === 'undefined') return null;
+  let resolved: any[];
+  try {
+    resolved = GL.resolveImages(doc, buffers, { images });
+  } catch {
+    return null;
+  }
+  const needed = resolved.filter((img) => img.ktx2 && img.missingDecoder && img.bytes);
+  if (!needed.length) return null;
+  let KTX2Loader: any;
+  try {
+    ({ KTX2Loader } = await import('three/examples/jsm/loaders/KTX2Loader.js'));
+  } catch {
+    return null;
+  }
+  const loader = new KTX2Loader();
+  // Request the uncompressed RGBA fallback so decoded pixels work with the software-independent store.
+  loader.workerConfig = {
+    astcSupported: false, astcHDRSupported: false, etc1Supported: false, etc2Supported: false,
+    dxtSupported: false, bptcSupported: false, pvrtcSupported: false,
+  };
+  const decoded = new Map<number, { width: number; height: number; rgba: Uint8Array }>();
+  const errors = new Map<number, string>();
+  try {
+    for (const img of needed) {
+      try {
+        const bytes = img.bytes instanceof Uint8Array ? img.bytes : new Uint8Array(img.bytes);
+        const copy = bytes.slice().buffer;
+        const texture: any = await new Promise((resolve, reject) => loader.parse(copy, resolve, reject));
+        const width = Number(texture?.image?.width ?? img.width);
+        const height = Number(texture?.image?.height ?? img.height);
+        const data = texture?.mipmaps?.[0]?.data ?? texture?.image?.data;
+        if (!(width > 0) || !(height > 0) || !data) throw new Error('decoder returned no pixels');
+        const rgba = data instanceof Uint8Array ? data : new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength ?? data.length);
+        if (rgba.length < width * height * 4) throw new Error('decoded RGBA is too small');
+        decoded.set(img.index, { width, height, rgba: rgba.slice(0, width * height * 4) });
+        texture.dispose?.();
+      } catch (e: any) {
+        errors.set(img.index, String(e?.message || e));
+      }
+    }
+  } finally {
+    try { loader.dispose(); } catch {}
+  }
+  return ({ imageIndex }: any) => {
+    const hit = decoded.get(imageIndex);
+    if (hit) return hit;
+    const err = errors.get(imageIndex);
+    if (err) throw new Error(`Basis transcoder failed: ${err}`);
+    throw new Error(`KTX2 image ${imageIndex} was not decoded`);
+  };
+}
+
 /** Read a model from the project and parse it into the shared normalised model. */
 export async function loadModelFile(path: string, preloaded?: Uint8Array): Promise<LoadedModelFile> {
   const sourceFormat = modelFormat(path);
@@ -211,7 +266,10 @@ export async function loadModelFile(path: string, preloaded?: Uint8Array): Promi
     const { images, errors } = await fetchExternalImages(path, doc);
     const buffers = GL.resolveBuffers(doc, { bin: parsed.bin }) as Uint8Array[];
     const dracoDecoder = await prepareBrowserDraco(doc, buffers);
-    const model = MM.loadMesh(bytes, { images, ...(dracoDecoder ? { dracoDecoder } : {}) }) as MeshModel;
+    const ktx2Decoder = await prepareBrowserKtx2(doc, buffers, images);
+    const model = MM.loadMesh(bytes, {
+      images, ...(dracoDecoder ? { dracoDecoder } : {}), ...(ktx2Decoder ? { ktx2Decoder } : {}),
+    }) as MeshModel;
     applyImageErrors(model, images, errors);
     return { path, format: 'glb', sourceFormat, savePath: null, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
   }
@@ -226,7 +284,10 @@ export async function loadModelFile(path: string, preloaded?: Uint8Array): Promi
   const { images, errors } = await fetchExternalImages(path, doc);
   const buffers = GL.resolveBuffers(doc, { buffers: external }) as Uint8Array[];
   const dracoDecoder = await prepareBrowserDraco(doc, buffers);
-  const model = MM.loadMesh(doc, { buffers: external, images, ...(dracoDecoder ? { dracoDecoder } : {}) }) as MeshModel;
+  const ktx2Decoder = await prepareBrowserKtx2(doc, buffers, images);
+  const model = MM.loadMesh(doc, {
+    buffers: external, images, ...(dracoDecoder ? { dracoDecoder } : {}), ...(ktx2Decoder ? { ktx2Decoder } : {}),
+  }) as MeshModel;
   applyImageErrors(model, images, errors);
   return { path, format: 'gltf', sourceFormat, savePath: null, doc, model, bin: model.bin, buffers: model.buffers, images, savedText: text };
 }

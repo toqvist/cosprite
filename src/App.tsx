@@ -85,8 +85,8 @@ export default function App() {
       if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (s.view === 'model' && mget().format === 'scene3d') { set({ toast: { text: '3D scenes are read-only in the editor', id: Date.now() } }); return; }
-        (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } }));
+        const run = s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene();
+        run.then(() => set({ toast: { text: 'Saved', id: Date.now() } }));
         return;
       }
       const exportTarget = exportShortcutTarget({

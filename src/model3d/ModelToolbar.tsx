@@ -5,13 +5,16 @@ import React, { useState } from 'react';
 import {
   useM, mget, mset, mtoast, modelAddPrimitive, modelDeleteSelection, modelDuplicateSelection, modelSetTool,
   modelSetEditMode, modelSetMeshSelMode, modelDeleteSelectedFaces, modelDuplicateSelectedFaces, rigAutoRig,
+  sceneAddModel, sceneDuplicateSelection, sceneRemoveSelection,
   type ModelTool, type ModelView, type PrimitiveKind,
 } from './mstore';
 import { I } from '../components/Icons';
-import { showDialog } from '../components/Menu';
-import { set as setApp } from '../store';
+import { showDialog, openMenu } from '../components/Menu';
+import { set as setApp, useStore, flatten } from '../store';
 import { api, isScene3dPath } from '../lib/api';
 import { generateModelDialog } from './GenerateModel';
+import { S3 } from './lib';
+import { modelFormat } from './load';
 
 const VIEWS: { id: ModelView; label: string; title: string }[] = [
   { id: 'persp', label: 'Persp', title: 'Three-quarter view' },
@@ -57,9 +60,24 @@ export function ModelToolbar() {
   const hasRig = !!(rig?.skeleton?.joints || []).length;
   const ask = () => { setApp({ agentOpen: true }); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 60); };
 
+  const addSceneModel = (e: React.MouseEvent) => {
+    const scenePath = mget().path;
+    const files = flatten(useStore.getState().tree).filter((n) => n.type === 'file' && modelFormat(n.path) !== null).map((n) => n.path);
+    const valid: { asset: string; ref: string }[] = [];
+    if (scenePath) {
+      for (const asset of files) {
+        const resolved = S3.sceneRefForPath(scenePath, asset);
+        if (resolved.ok) valid.push({ asset, ref: resolved.path as string });
+      }
+    }
+    valid.sort((a, b) => a.ref.localeCompare(b.ref));
+    if (!valid.length) { openMenu(e, [{ label: 'No project models beside this scene', disabled: true }]); return; }
+    openMenu(e, valid.map(({ asset, ref }) => ({ label: ref, onClick: () => { void sceneAddModel(asset); } })));
+  };
+
   return (
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
-      {!isScene && (
+      {!isScene ? (
         <>
           <div className="seg model-mode" role="group" aria-label="Edit mode">
             <button className={editMode === 'object' ? 'on' : ''} onClick={() => modelSetEditMode('object')}
@@ -104,6 +122,21 @@ export function ModelToolbar() {
               <span className="tbar-sep" />
             </>
           )}
+        </>
+      ) : (
+        <>
+          <div className="model-tools" role="group" aria-label="Transform tools">
+            {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
+              <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
+                title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
+            ))}
+          </div>
+          <span className="tbar-sep" />
+          <button className="tbar-btn tbar-txt" onClick={addSceneModel} title="Add a model instance from the project" aria-label="Add model"><I.plusCircle size={15} />Add model</button>
+          <span className="tbar-sep" />
+          <button className="tbar-btn" disabled={!sel.length} onClick={() => sceneDuplicateSelection()} title="Duplicate selected instance (⌘D)" aria-label="Duplicate selected instance"><I.duplicate size={17} /></button>
+          <button className="tbar-btn" disabled={!sel.length} onClick={() => sceneRemoveSelection()} title="Delete selected instance (Delete)" aria-label="Delete selected instance"><I.trash size={17} /></button>
+          <span className="tbar-sep" />
         </>
       )}
       <div className="seg model-views" role="group" aria-label="Camera view">
@@ -153,10 +186,11 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
   const cli = isScene
     ? `node bin/scene.mjs render ${path} .studio/tmp/${base}.png`
     : `node bin/mesh.mjs render ${path} .studio/tmp/${base}.png`;
-  const copy = async () => {
-    try { await navigator.clipboard?.writeText(command); mtoast('Copied render command'); }
+  const copy = async (text = command, done = 'Copied render command') => {
+    try { await navigator.clipboard?.writeText(text); mtoast(done); }
     catch { mtoast('Could not copy the command'); }
   };
+  const exportCommand = isScene ? `node bin/scene.mjs export ${path} .studio/tmp/${base}.glb` : '';
   const download = async () => {
     setBusy(true);
     try {
@@ -172,32 +206,47 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
   };
   return (
     <div>
-      <h2>Export model</h2>
+      <h2>{isScene ? 'Export scene' : 'Export model'}</h2>
       <p className="muted"><span className="mono">{path}</span></p>
-      <p className="faint">Download the file itself, or render stills with the {isScene ? 'scene' : 'mesh'} CLI: <span className="mono">{cli}</span></p>
-      {clip ? (
+      {isScene ? (
         <>
-          <div className="row"><label>Render clip</label>
-            <div className="seg" style={{ flex: 1 }}>
-              {(['gif', 'mp4', 'frames'] as const).map((f) => (
-                <button key={f} className={format === f ? 'on' : ''} onClick={() => setFormat(f)}>{f === 'frames' ? 'PNG frames' : f.toUpperCase()}</button>
-              ))}
-            </div>
-          </div>
-          <p className="faint">Render <span className="mono">{clip.name || clip.id}</span> with the shared evaluator (GIF needs no ffmpeg; MP4 needs ffmpeg): <span className="mono">{command}</span></p>
+          <p className="faint">Export every visible instance as one GLB with the scene CLI: <span className="mono">{exportCommand}</span></p>
+          <p className="faint">Render stills with the scene CLI: <span className="mono">{cli}</span></p>
           <div className="actions">
-            <button className="btn ghost" onClick={copy}>Copy render command</button>
+            <button className="btn ghost" onClick={() => copy(exportCommand, 'Copied export command')}>Copy export command</button>
+            <button className="btn ghost" onClick={() => copy(cli)}>Copy render command</button>
             <button className="btn ghost" onClick={close}>Cancel</button>
             <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
           </div>
         </>
       ) : (
         <>
-          {!isScene && <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>}
-          <div className="actions">
-            <button className="btn ghost" onClick={close}>Cancel</button>
-            <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
-          </div>
+          <p className="faint">Download the file itself, or render stills with the mesh CLI: <span className="mono">{cli}</span></p>
+          {clip ? (
+            <>
+              <div className="row"><label>Render clip</label>
+                <div className="seg" style={{ flex: 1 }}>
+                  {(['gif', 'mp4', 'frames'] as const).map((f) => (
+                    <button key={f} className={format === f ? 'on' : ''} onClick={() => setFormat(f)}>{f === 'frames' ? 'PNG frames' : f.toUpperCase()}</button>
+                  ))}
+                </div>
+              </div>
+              <p className="faint">Render <span className="mono">{clip.name || clip.id}</span> with the shared evaluator (GIF needs no ffmpeg; MP4 needs ffmpeg): <span className="mono">{command}</span></p>
+              <div className="actions">
+                <button className="btn ghost" onClick={() => copy()}>Copy render command</button>
+                <button className="btn ghost" onClick={close}>Cancel</button>
+                <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>
+              <div className="actions">
+                <button className="btn ghost" onClick={close}>Cancel</button>
+                <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
+              </div>
+            </>
+          )}
         </>
       )}
     </div>

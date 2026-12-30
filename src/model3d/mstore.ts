@@ -1,12 +1,13 @@
-// State for the 3D model tab (glTF .glb/.gltf, plus imported .obj/.fbx) and its optional rig3d.json skeleton and
-// anim3d.json clips. Kept apart from the other document stores so their undo stacks and save
-// timers never mix; the app's view decides which one is visible.
+// State for the 3D model tab (glTF .glb/.gltf, imported .obj/.fbx, and editable .scene3d.json
+// scenes) and its optional rig3d.json skeleton and anim3d.json clips. Kept apart from the other
+// document stores so their undo stacks and save timers never mix; the app's view decides which
+// one is visible.
 import { create } from 'zustand';
 import { api, bytesToBase64, isScene3dPath } from '../lib/api';
 import { MM, R3, R3Api, R3C, R3E, R3M, S3 } from './lib';
 import type { MeshModel } from './lib';
 import { loadModelFile, modelFormat, editableFormat, resolveRelPath, readTextureImage } from './load';
-import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState } from './scene';
+import { composeSceneState, composeSceneWithResources, loadSceneDoc, loadSceneFile, sceneLodSelectionKey, type SceneResource, type SceneState } from './scene';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
 export type ModelTool = 'select' | 'move' | 'rotate' | 'scale';
@@ -72,7 +73,7 @@ export interface ModelState {
   playing: boolean;
   /** Transient rig parameter slider overrides; view-only, never saved or recorded in undo history. */
   params: Record<string, number>;
-  // scene3d prefab preview (read-only): parsed scene, loaded models, summary and composed model.
+  // scene3d editing: parsed scene, loaded models, summary and composed model.
   scene: SceneState | null;
 }
 
@@ -376,6 +377,216 @@ export function setSceneViewDistance(distance: number) {
   mset({ model: next.composed, scene: { ...s.scene, composed: next.composed, summary: next.summary }, tick: s.tick + 1 });
 }
 
+// ---------------------------------------------------------------------------------------
+// Scene editing: pure document edits through shared/scene3d/model.js, live composition and history
+
+const pruneSceneSel = (sel: number[], doc: ModelDoc) => sel.filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.instances || []).length);
+
+function sceneCommitDoc(doc: ModelDoc, record = true, opts: { resources?: Record<string, SceneResource>; select?: number[] } = {}): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.scene || !s.doc || !s.path) return false;
+  let next: SceneState;
+  try {
+    next = composeSceneWithResources(s.path, doc, s.scene.text ?? '', opts.resources || s.scene.resources || {}, s.scene.summary.distance);
+  } catch (e) {
+    mtoast('Edit failed: ' + String((e as Error)?.message || e));
+    return false;
+  }
+  const past = record ? [...s.past, snapshotOf(s)].slice(-100) : s.past;
+  const future = record ? [] : s.future;
+  const sel = pruneSceneSel(opts.select ?? s.sel, doc);
+  mset({ doc, scene: next, model: next.composed, past, future, sel, saveState: 'dirty', tick: s.tick + 1 });
+  scheduleSave();
+  return true;
+}
+
+async function sceneCommitDocAsync(doc: ModelDoc, opts: { record?: boolean; select?: number[] } = {}): Promise<boolean> {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.scene || !s.doc || !s.path) return false;
+  const path = s.path;
+  const sourceDoc = s.doc;
+  let next: SceneState;
+  try {
+    next = await loadSceneDoc(path, doc, { text: s.scene.text ?? '', resources: s.scene.resources || {}, distance: s.scene.summary.distance });
+  } catch (e) {
+    mtoast('Edit failed: ' + String((e as Error)?.message || e));
+    return false;
+  }
+  const cur = mget();
+  if (cur.path !== path || cur.format !== 'scene3d' || cur.doc !== sourceDoc || !cur.scene) return false;
+  const record = opts.record !== false;
+  const past = record ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past;
+  const future = record ? [] : cur.future;
+  const sel = pruneSceneSel(opts.select ?? cur.sel, doc);
+  mset({ doc, scene: next, model: next.composed, past, future, sel, saveState: 'dirty', tick: cur.tick + 1 });
+  scheduleSave();
+  return true;
+}
+
+function sceneSelectedIndex(): number | null {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return null;
+  const instances = s.doc.instances || [];
+  const valid = s.sel.filter((i) => Number.isInteger(i) && i >= 0 && i < instances.length);
+  return valid.length === 1 ? valid[0] : null;
+}
+
+function sceneAssetRef(assetPath: string): string | null {
+  const s = mget();
+  if (!s.path) return null;
+  const resolved = S3.sceneRefForPath(s.path, assetPath);
+  if (!resolved.ok) { mtoast(resolved.message); return null; }
+  return resolved.path as string;
+}
+
+/** Add a project model as a new instance and select it; resolves the reference from the scene folder. */
+export async function sceneAddModel(assetPath: string): Promise<boolean> {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc || !s.path) return false;
+  const ref = sceneAssetRef(assetPath);
+  if (!ref) return false;
+  let doc: ModelDoc;
+  try { doc = S3.addSceneInstance(s.doc, { model: ref }) as ModelDoc; }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+  return sceneCommitDocAsync(doc, { record: true, select: [(doc.instances || []).length - 1] });
+}
+
+/** Replace the selected instance's model with a project asset, loading it for the viewport. */
+export async function sceneReplaceModel(assetPath: string): Promise<boolean> {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc || !s.path) return false;
+  const index = sceneSelectedIndex();
+  if (index == null) { mtoast('Select one instance to replace its model'); return false; }
+  const inst = s.doc.instances[index];
+  const ref = sceneAssetRef(assetPath);
+  if (!ref) return false;
+  let doc: ModelDoc;
+  try { doc = S3.replaceSceneInstanceModel(s.doc, inst.id, ref) as ModelDoc; }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+  return sceneCommitDocAsync(doc, { record: true, select: [index] });
+}
+
+/** Update one instance's name, visibility or transform. */
+export function sceneUpdateInstance(index: number, patch: { name?: string | null; visible?: boolean; transform?: { p?: number[]; r?: number[]; s?: number[] } }): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  const inst = s.doc.instances?.[index];
+  if (!inst) return false;
+  try { return sceneCommitDoc(S3.updateSceneInstance(s.doc, inst.id, patch) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+/** Update the single selected instance. */
+export function sceneUpdateSelection(patch: { name?: string | null; visible?: boolean; transform?: { p?: number[]; r?: number[]; s?: number[] } }): boolean {
+  const index = sceneSelectedIndex();
+  return index == null ? false : sceneUpdateInstance(index, patch);
+}
+
+/** Delete the selected instances and the colliders and LOD levels bound to them. */
+export function sceneRemoveSelection(): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  const source = s.doc;
+  const ids = s.sel.map((i) => source.instances?.[i]?.id).filter((id: any) => typeof id === 'string');
+  if (!ids.length) return false;
+  try { return sceneCommitDoc(S3.removeSceneInstances(source, ids) as ModelDoc, true, { select: [] }); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+/** Duplicate the selected instances (and their collision/LOD setup), selecting the copies. */
+export function sceneDuplicateSelection(): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  const source = s.doc;
+  const ids = s.sel.map((i) => source.instances?.[i]?.id).filter((id: any) => typeof id === 'string');
+  if (!ids.length) return false;
+  const before = (source.instances || []).length;
+  let doc: ModelDoc;
+  try { doc = S3.duplicateSceneInstances(source, ids) as ModelDoc; }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+  const added: number[] = [];
+  for (let i = before; i < (doc.instances || []).length; i++) added.push(i);
+  return sceneCommitDoc(doc, true, { select: added });
+}
+
+/** Apply a world-space matrix to the selected instances (live without history during a gizmo drag). */
+export function sceneTransformSelection(matrix: ArrayLike<number>, opts: { record?: boolean; baseDoc?: ModelDoc } = {}): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc || !s.sel.length) return false;
+  const source = opts.baseDoc || s.doc;
+  const ids = s.sel
+    .filter((i) => Number.isInteger(i) && i >= 0 && i < (source.instances || []).length)
+    .map((i) => source.instances[i]?.id)
+    .filter((id: any) => typeof id === 'string');
+  if (!ids.length) return false;
+  let doc: ModelDoc;
+  try { doc = S3.transformSceneInstances(source, ids, matrix) as ModelDoc; }
+  catch (e) { if (opts.record !== false) mtoast(String((e as Error)?.message || e)); return false; }
+  return sceneCommitDoc(doc, opts.record !== false);
+}
+
+/** Add a box, sphere or convex collider to the selected instance (or `instanceIndex`). */
+export function sceneAddCollider(type: 'box' | 'sphere' | 'convex', instanceIndex?: number): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  const index = instanceIndex ?? sceneSelectedIndex();
+  const inst = index != null ? s.doc.instances?.[index] : null;
+  if (!inst) { mtoast('Select one instance to add a collider'); return false; }
+  try { return sceneCommitDoc(S3.addSceneCollider(s.doc, { instance: inst.id, type }) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+export function sceneUpdateCollider(colliderId: string, patch: Record<string, any>): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  try { return sceneCommitDoc(S3.updateSceneCollider(s.doc, colliderId, patch) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+export function sceneRemoveCollider(colliderId: string): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  try { return sceneCommitDoc(S3.removeSceneCollider(s.doc, colliderId) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+/** Add a LOD level for the selected instance starting from its own model. */
+export function sceneAddLod(instanceIndex?: number): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  const index = instanceIndex ?? sceneSelectedIndex();
+  const inst = index != null ? s.doc.instances?.[index] : null;
+  if (!inst) { mtoast('Select one instance to add a LOD level'); return false; }
+  try { return sceneCommitDoc(S3.addSceneLod(s.doc, { instance: inst.id, model: inst.model }) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+export function sceneUpdateLod(lodId: string, patch: { maxDistance?: number | null; instance?: string | null }): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  try { return sceneCommitDoc(S3.updateSceneLod(s.doc, lodId, patch) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
+/** Change a LOD level's model from a project asset, loading it for the viewport. */
+export async function sceneSetLodModel(lodId: string, assetPath: string): Promise<boolean> {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc || !s.path) return false;
+  const ref = sceneAssetRef(assetPath);
+  if (!ref) return false;
+  let doc: ModelDoc;
+  try { doc = S3.updateSceneLod(s.doc, lodId, { model: ref }) as ModelDoc; }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+  return sceneCommitDocAsync(doc, { record: true, select: s.sel });
+}
+
+export function sceneRemoveLod(lodId: string): boolean {
+  const s = mget();
+  if (s.format !== 'scene3d' || !s.doc) return false;
+  try { return sceneCommitDoc(S3.removeSceneLod(s.doc, lodId) as ModelDoc, true); }
+  catch (e) { mtoast(String((e as Error)?.message || e)); return false; }
+}
+
 let saveTimer: any = null;
 function scheduleSave() {
   mset({ saveState: 'dirty' });
@@ -386,7 +597,23 @@ function scheduleSave() {
 export async function saveModel() {
   clearTimeout(saveTimer); saveTimer = null;
   const s = mget();
-  if (!s.doc || !s.path || !s.format || s.format === 'scene3d') return;
+  if (!s.doc || !s.path || !s.format) return;
+  if (s.format === 'scene3d') {
+    let sceneText: string;
+    try { sceneText = S3.stringifyScene3d(s.doc) as string; }
+    catch (e) { mset({ saveState: 'error' }); mtoast('Save failed: ' + (e as Error).message); return; }
+    if (sceneText === s.savedText) { mset({ saveState: 'saved' }); return; }
+    mset({ saveState: 'saving' });
+    try {
+      await api.write(s.path, sceneText);
+      mset((st) => ({
+        savedText: sceneText,
+        saveState: st.saveState === 'saving' ? 'saved' : st.saveState,
+        scene: st.scene ? { ...st.scene, text: sceneText } : st.scene,
+      }));
+    } catch (e) { mset({ saveState: 'error' }); mtoast('Save failed: ' + (e as Error).message); }
+    return;
+  }
   let text: string;
   let payload: { content?: string; base64?: string };
   try {
@@ -1356,6 +1583,19 @@ export function animCommit(anim: any, record = true) {
 function restoreSnapshot(snap: ModelSnapshot, past: ModelSnapshot[], future: ModelSnapshot[]) {
   const s = mget();
   if (!snap || !snap.doc) return;
+  if (s.format === 'scene3d') {
+    if (!s.scene || !s.path) return;
+    let next: SceneState;
+    try {
+      next = composeSceneWithResources(s.path, snap.doc, s.scene.text ?? '', s.scene.resources || {}, s.scene.summary.distance);
+    } catch { return; }
+    mset({
+      doc: snap.doc, scene: next, model: next.composed, past, future,
+      sel: pruneSceneSel(s.sel, snap.doc), saveState: 'dirty', tick: s.tick + 1,
+    });
+    scheduleSave();
+    return;
+  }
   const bin = snap.bin !== undefined ? snap.bin : s.bin;
   const buffers = snap.buffers !== undefined ? snap.buffers : s.buffers;
   let model: MeshModel;
@@ -1416,27 +1656,44 @@ export async function onModelFs(path: string) {
   const s = mget();
   if (!s.path) return false;
   if (s.format === 'scene3d' && s.scene) {
-    const referenced = path !== s.path && (
-      Object.keys(s.scene.models).some((ref) => {
-        const r = S3.resolveSceneRef(s.path, ref);
-        return r.ok && r.path === path;
-      })
-      || (s.scene.doc.instances || []).some((inst: any) => {
-        if (inst?.rig == null) return false;
-        const r = S3.resolveSceneRef(s.path, inst.rig);
-        return r.ok && r.path === path;
-      })
-    );
-    if (path !== s.path && !referenced) return false;
-    let loaded: SceneState;
-    try { loaded = await loadSceneFile(path === s.path ? path : s.path, { distance: s.scene.summary.distance }); } catch { return false; }
+    const referenced = (projectPath: string) => {
+      if (projectPath === s.path) return true;
+      const refs: string[] = [];
+      for (const inst of s.doc?.instances || []) {
+        if (inst?.model != null) refs.push(inst.model);
+        if (inst?.rig != null) refs.push(inst.rig);
+        if (inst?.clip != null) {
+          const model = S3.normalizeRef(inst.model);
+          if (model.ok && /\.(glb|gltf|obj|fbx)$/i.test(model.path)) refs.push(model.path.replace(/\.(glb|gltf|obj|fbx)$/i, '.anim3d.json'));
+        }
+      }
+      for (const lod of s.doc?.lods || []) if (lod?.model != null) refs.push(lod.model);
+      return refs.some((ref) => { const r = S3.resolveSceneRef(s.path, ref); return r.ok && r.path === projectPath; });
+    };
+    if (path !== s.path && !referenced(path)) return false;
     const cur = mget();
-    if (cur.path !== s.path || cur.format !== 'scene3d') return false;
-    if (path === s.path && loaded.text === cur.savedText) return false;
-    mset({
-      doc: loaded.doc, model: loaded.composed, savedText: loaded.text, saveState: 'saved', error: null,
-      reloadTick: cur.reloadTick + 1, scene: loaded, params: {}, tick: cur.tick + 1,
-    });
+    if (cur.path !== s.path || cur.format !== 'scene3d' || !cur.scene) return false;
+    if (path === s.path) {
+      let loaded: SceneState;
+      try { loaded = await loadSceneFile(path, { distance: s.scene.summary.distance }); } catch { return false; }
+      const now = mget();
+      if (now.path !== s.path || now.format !== 'scene3d' || !now.scene) return false;
+      if (loaded.text === now.savedText) return false;
+      mset({
+        doc: loaded.doc, model: loaded.composed, scene: loaded, savedText: loaded.text, saveState: 'saved', error: null,
+        reloadTick: now.reloadTick + 1, tick: now.tick + 1,
+        past: now.doc ? [...now.past, snapshotOf(now)].slice(-100) : now.past, future: [],
+        sel: pruneSceneSel(now.sel, loaded.doc),
+      });
+      return true;
+    }
+    const resources = { ...(cur.scene.resources || {}) };
+    delete resources[path];
+    let loaded: SceneState;
+    try { loaded = await loadSceneDoc(s.path, cur.doc, { text: cur.scene.text, resources, distance: cur.scene.summary.distance }); } catch { return false; }
+    const now = mget();
+    if (now.path !== s.path || now.format !== 'scene3d' || !now.scene || now.doc !== cur.doc) return false;
+    mset({ scene: loaded, model: loaded.composed, reloadTick: now.reloadTick + 1, tick: now.tick + 1 });
     return true;
   }
   const paths = sidecarPaths(s.path);
@@ -1496,7 +1753,7 @@ export async function onModelFs(path: string) {
 export function modelSelection(indices: number[]) {
   const s = mget();
   if (!s.doc) return;
-  mset({ sel: pruneSel(indices, s.doc), selJoint: null });
+  mset({ sel: s.format === 'scene3d' ? pruneSceneSel(indices, s.doc) : pruneSel(indices, s.doc), selJoint: null });
 }
 
 export function selectJoint(id: string | null) {

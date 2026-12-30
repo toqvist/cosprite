@@ -2,7 +2,7 @@
 // so tests can check every binding and guard without a browser.
 import {
   mget, mset, modelSetTool, modelDuplicateSelection, modelDeleteSelection, modelDuplicateSelectedFaces,
-  modelDeleteSelectedFaces, setPlaying, setFrame,
+  modelDeleteSelectedFaces, sceneDuplicateSelection, sceneRemoveSelection, setPlaying, setFrame,
 } from './mstore';
 import type { ModelTool, ModelView } from './mstore';
 
@@ -107,19 +107,33 @@ export function applyModelShortcut(action: ModelShortcut): void {
       setFrame(s.frame + action.delta);
       break;
     }
-    case 'tool': if (mget().editMode !== 'mesh') modelSetTool(action.tool); break;
-    case 'duplicate':
-      if (mget().editMode === 'mesh') modelDuplicateSelectedFaces();
+    case 'tool': {
+      const st = mget();
+      if (st.format !== 'scene3d' && st.editMode === 'mesh') break;
+      modelSetTool(action.tool);
+      break;
+    }
+    case 'duplicate': {
+      const st = mget();
+      if (st.format === 'scene3d') sceneDuplicateSelection();
+      else if (st.editMode === 'mesh') modelDuplicateSelectedFaces();
       else modelDuplicateSelection();
       break;
-    case 'delete':
-      if (mget().editMode === 'mesh') modelDeleteSelectedFaces();
+    }
+    case 'delete': {
+      const st = mget();
+      if (st.format === 'scene3d') sceneRemoveSelection();
+      else if (st.editMode === 'mesh') modelDeleteSelectedFaces();
       else modelDeleteSelection();
       break;
-    case 'escape':
-      if (mget().editMode === 'mesh') mset({ meshFaceSel: [], meshVertexSel: [] });
+    }
+    case 'escape': {
+      const st = mget();
+      if (st.format === 'scene3d') mset({ sel: [], tool: 'select' });
+      else if (st.editMode === 'mesh') mset({ meshFaceSel: [], meshVertexSel: [] });
       else mset({ sel: [], tool: 'select' });
       break;
+    }
   }
 }
 

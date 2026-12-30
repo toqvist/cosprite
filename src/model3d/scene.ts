@@ -60,6 +60,14 @@ export interface SceneSummary {
   ok: boolean;
 }
 
+export interface SceneResource {
+  kind: 'model' | 'text';
+  status: 'ok' | 'missing' | 'error';
+  model?: MeshModel;
+  text?: string;
+  error?: string;
+}
+
 export interface LoadedScene {
   path: string;
   text: string;
@@ -68,6 +76,8 @@ export interface LoadedScene {
   models: Record<string, MeshModel>;
   validation: SceneValidation;
   loadIssues: SceneIssue[];
+  /** Fetched models and sidecars keyed by project path, reused across live edits. */
+  resources: Record<string, SceneResource>;
 }
 
 export interface SceneState extends LoadedScene {
@@ -91,18 +101,16 @@ async function fetchRefFile(projectPath: string): Promise<{ ok: boolean; bytes?:
 
 interface ModelContext { type: 'instance' | 'lod'; index: number; id: string }
 interface ModelRefTask { ref: string; projectPath: string; normalized: string; contexts: ModelContext[] }
-interface SideTask { projectPath: string }
+interface SceneRefs { modelTasks: Map<string, ModelRefTask>; rigPaths: Set<string>; animPaths: Set<string> }
 
-/**
- * Load a scene3d file and its referenced models. Validation and per-reference errors are
- * collected into the summary instead of throwing, so the inspector can list them; only an
- * unreadable or malformed scene document rejects.
- */
-export async function loadSceneFile(path: string, opts: { distance?: number } = {}): Promise<SceneState> {
-  if (!isScene3dPath(path)) throw new Error(`not a .scene3d.json file: ${path.split('/').pop() || path}`);
-  const text = await api.read(path);
-  const doc = S3.parseScene3d(text);
+export interface LoadSceneOptions {
+  distance?: number;
+  doc?: any;
+  text?: string;
+  resources?: Record<string, SceneResource>;
+}
 
+function collectSceneRefs(path: string, doc: any): SceneRefs {
   const modelTasks = new Map<string, ModelRefTask>();
   const rigPaths = new Set<string>();
   const animPaths = new Set<string>();
@@ -138,76 +146,107 @@ export async function loadSceneFile(path: string, opts: { distance?: number } = 
     if (!lod || typeof lod !== 'object') continue;
     addModel(lod.model, { type: 'lod', index: i, id: String(lod.id ?? i) });
   }
+  return { modelTasks, rigPaths, animPaths };
+}
 
-  const existing = new Set<string>();
-  const texts = new Map<string, string>();
-  const models: Record<string, MeshModel> = {};
-  const modelErrors = new Map<string, string>();
-  const decoder = new TextDecoder();
-
-  interface ModelLoad { task: ModelRefTask; missing: boolean; model?: MeshModel; error?: string }
-  const modelLoads = await Promise.all([...modelTasks.values()].map(async (task): Promise<ModelLoad> => {
-    const fetched = await fetchRefFile(task.projectPath);
-    if (!fetched.ok || !fetched.bytes) return { task, missing: true };
-    existing.add(task.projectPath);
-    if (!isSupportedSceneModel(task.normalized)) return { task, missing: false };
-    try {
-      const loaded = await loadModelFile(task.projectPath, fetched.bytes);
-      return { task, missing: false, model: loaded.model };
-    } catch (e: any) {
-      return { task, missing: false, error: String(e?.message || e) };
-    }
-  }));
-  for (const result of modelLoads) {
-    if (result.model) models[result.task.normalized] = result.model;
-    if (result.error) modelErrors.set(result.task.projectPath, result.error);
+/**
+ * Load a scene3d file and its referenced models. Validation and per-reference errors are
+ * collected into the summary instead of throwing, so the inspector can list them; only an
+ * unreadable or malformed scene document rejects.
+ */
+export async function loadSceneFile(path: string, opts: LoadSceneOptions = {}): Promise<SceneState> {
+  if (!isScene3dPath(path)) throw new Error(`not a .scene3d.json file: ${path.split('/').pop() || path}`);
+  let doc = opts.doc;
+  let text = opts.text;
+  if (doc == null) {
+    text = await api.read(path);
+    doc = S3.parseScene3d(text);
+  } else if (typeof doc === 'string') {
+    doc = S3.parseScene3d(doc);
   }
+  return loadSceneDoc(path, doc, { ...opts, text: text ?? '' });
+}
 
-  await Promise.all([
-    ...[...rigPaths].map(async (projectPath) => {
+/** Load a scene document (e.g. an in-app edit) with cached resources, fetching only new references. */
+export async function loadSceneDoc(path: string, inputDoc: any, opts: LoadSceneOptions = {}): Promise<SceneState> {
+  if (!isScene3dPath(path)) throw new Error(`not a .scene3d.json file: ${path.split('/').pop() || path}`);
+  const doc = typeof inputDoc === 'string' ? S3.parseScene3d(inputDoc) : inputDoc;
+  const text = opts.text ?? '';
+  const refs = collectSceneRefs(path, doc);
+  const resources: Record<string, SceneResource> = { ...(opts.resources || {}) };
+  const decoder = new TextDecoder();
+  const tasks: Promise<void>[] = [];
+  for (const task of refs.modelTasks.values()) {
+    if (resources[task.projectPath]) continue;
+    tasks.push((async () => {
+      const fetched = await fetchRefFile(task.projectPath);
+      if (!fetched.ok || !fetched.bytes) { resources[task.projectPath] = { kind: 'model', status: 'missing' }; return; }
+      if (!isSupportedSceneModel(task.normalized)) { resources[task.projectPath] = { kind: 'model', status: 'ok' }; return; }
+      try {
+        const loaded = await loadModelFile(task.projectPath, fetched.bytes);
+        resources[task.projectPath] = { kind: 'model', status: 'ok', model: loaded.model };
+      } catch (e: any) {
+        resources[task.projectPath] = { kind: 'model', status: 'error', error: String(e?.message || e) };
+      }
+    })());
+  }
+  const textPaths = new Set<string>([...refs.rigPaths, ...refs.animPaths]);
+  for (const projectPath of textPaths) {
+    if (resources[projectPath]) continue;
+    tasks.push((async () => {
       const fetched = await fetchRefFile(projectPath);
-      if (!fetched.ok || !fetched.bytes) return;
-      existing.add(projectPath);
-      texts.set(projectPath, decoder.decode(fetched.bytes));
-    }),
-    ...[...animPaths].map(async (projectPath) => {
-      const fetched = await fetchRefFile(projectPath);
-      if (!fetched.ok || !fetched.bytes) return;
-      existing.add(projectPath);
-      texts.set(projectPath, decoder.decode(fetched.bytes));
-    }),
-  ]);
+      if (!fetched.ok || !fetched.bytes) { resources[projectPath] = { kind: 'text', status: 'missing' }; return; }
+      resources[projectPath] = { kind: 'text', status: 'ok', text: decoder.decode(fetched.bytes) };
+    })());
+  }
+  await Promise.all(tasks);
+  return composeSceneWithResources(path, doc, text, resources, opts.distance ?? 0);
+}
 
+/** Validate, compose and summarise a scene document using already fetched resources. */
+export function composeSceneWithResources(
+  path: string, doc: any, text: string, resources: Record<string, SceneResource>, distance: number,
+): SceneState {
+  const refs = collectSceneRefs(path, doc);
+  const models: Record<string, MeshModel> = {};
+  for (const task of refs.modelTasks.values()) {
+    const resource = resources[task.projectPath];
+    if (resource?.model) models[task.normalized] = resource.model;
+  }
   const validation = S3.validateScene3d(doc, {
     resolve: (ref: string) => {
       const resolved = S3.resolveSceneRef(path, ref);
       return resolved.ok ? resolved.path : '';
     },
-    exists: (abs: string) => existing.has(abs),
-    readFile: (abs: string) => texts.get(abs) ?? null,
+    exists: (abs: string) => {
+      const resource = resources[abs];
+      return !!resource && resource.status !== 'missing';
+    },
+    readFile: (abs: string) => {
+      const resource = resources[abs];
+      return resource && resource.kind === 'text' && resource.status === 'ok' ? (resource.text ?? null) : null;
+    },
   }) as SceneValidation;
-
   const loadIssues: SceneIssue[] = [];
-  for (const task of modelTasks.values()) {
-    const error = modelErrors.get(task.projectPath);
-    if (!error) continue;
+  for (const task of refs.modelTasks.values()) {
+    const resource = resources[task.projectPath];
+    if (!resource || resource.status !== 'error' || !resource.error) continue;
     for (const context of task.contexts) {
       if (context.type === 'instance') {
         loadIssues.push({
           code: 'model-load', path: `instances[${context.index}].model`,
-          message: `instance "${context.id}" could not load model "${task.normalized}": ${error}`,
+          message: `instance "${context.id}" could not load model "${task.normalized}": ${resource.error}`,
         });
       } else {
         loadIssues.push({
           code: 'lod-model-load', path: `lods[${context.index}].model`,
-          message: `lod "${context.id}" could not load model "${task.normalized}": ${error}`,
+          message: `lod "${context.id}" could not load model "${task.normalized}": ${resource.error}`,
         });
       }
     }
   }
-
-  const base: LoadedScene = { path, text, doc, models, validation, loadIssues };
-  return { ...base, ...composeSceneState(base, opts.distance ?? 0) };
+  const base: LoadedScene = { path, text, doc, models, validation, loadIssues, resources };
+  return { ...base, ...composeSceneState(base, distance) };
 }
 
 function isSupportedSceneModel(ref: string): boolean {

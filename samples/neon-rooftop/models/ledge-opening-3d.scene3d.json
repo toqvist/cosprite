@@ -1,0 +1,516 @@
+{
+  "format": "cosprite/scene3d@1",
+  "units": "m",
+  "instances": [
+    {
+      "id": "left_building",
+      "name": "Left ledge building",
+      "model": "ledge-building.glb",
+      "transform": {
+        "p": [
+          -7.4,
+          0,
+          6.12
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "ninja",
+      "name": "Perched ninja",
+      "model": "ledge-ninja.glb",
+      "transform": {
+        "p": [
+          -5.55,
+          6.0,
+          6.82
+        ],
+        "r": [
+          0,
+          0.7071068,
+          0,
+          0.7071068
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "right_building",
+      "name": "Right wall",
+      "model": "ledge-right-building.glb",
+      "transform": {
+        "p": [
+          9.875,
+          0,
+          6.12
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_pink_left",
+      "name": "Left pink sign",
+      "model": "ledge-sign-pink-left.glb",
+      "transform": {
+        "p": [
+          -7.325,
+          0,
+          7.44
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_cyan_right",
+      "name": "Right cyan sign",
+      "model": "ledge-sign-cyan-right.glb",
+      "transform": {
+        "p": [
+          9.020000000000001,
+          0,
+          7.44
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_01",
+      "name": "Left tower T0a",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          -10.649999999999999,
+          0,
+          -1.08
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          2.391,
+          1.55,
+          1.739
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_02",
+      "name": "Left tower T0b",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          -8.325,
+          0,
+          -0.47999999999999954
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1.014,
+          1.344,
+          1.449
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_03",
+      "name": "Tower T1",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          -2.7600000000000002,
+          0,
+          1.12
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          2.174,
+          1.55,
+          1.739
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_04",
+      "name": "Tower T2",
+      "model": "tower.glb",
+      "transform": {
+        "p": [
+          0.36,
+          0,
+          0.1200000000000001
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1.449,
+          1.277,
+          1.449
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_05",
+      "name": "Tower T3",
+      "model": "tower-tall.glb",
+      "transform": {
+        "p": [
+          3.3,
+          0,
+          -0.08000000000000007
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          2.391,
+          1.55,
+          1.739
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_06",
+      "name": "Tower T4",
+      "model": "tower.glb",
+      "transform": {
+        "p": [
+          6.675,
+          0,
+          -0.47999999999999954
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1.884,
+          1.741,
+          1.739
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "tower_07",
+      "name": "Tower T5",
+      "model": "tower-short.glb",
+      "transform": {
+        "p": [
+          9.33125,
+          0,
+          0.1200000000000001
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1.3134,
+          1.511,
+          1.449
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_cyan_tall",
+      "name": "Tower T1 cyan sign",
+      "model": "ledge-sign-cyan-tall.glb",
+      "transform": {
+        "p": [
+          -3.1700000000000004,
+          6.02,
+          2.44
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_cyan_mid",
+      "name": "Tower T4 cyan sign",
+      "model": "ledge-sign-cyan-mid.glb",
+      "transform": {
+        "p": [
+          6.14,
+          3.54,
+          0.8399999999999999
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_pink_tall",
+      "name": "Tower T3 pink sign",
+      "model": "ledge-sign-pink-tall.glb",
+      "transform": {
+        "p": [
+          2.86,
+          7.3125,
+          1.2400000000000002
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_pink_mid",
+      "name": "Tower T5 pink sign",
+      "model": "ledge-sign-pink-mid.glb",
+      "transform": {
+        "p": [
+          9.3,
+          0,
+          1.2400000000000002
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_amber_tall",
+      "name": "Tower T2 amber sign",
+      "model": "ledge-sign-amber-tall.glb",
+      "transform": {
+        "p": [
+          0.13999999999999999,
+          2.285,
+          1.2400000000000002
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sign_amber_wide",
+      "name": "Tower T0b amber sign",
+      "model": "ledge-sign-amber-wide.glb",
+      "transform": {
+        "p": [
+          -8.54,
+          7.845,
+          0.6399999999999997
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "city_far",
+      "name": "Far skyline",
+      "model": "ledge-city-far.glb",
+      "transform": {
+        "p": [
+          0.3,
+          0,
+          -5.38
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "lightning",
+      "name": "Lightning bolt",
+      "model": "ledge-lightning.glb",
+      "transform": {
+        "p": [
+          2.7399999999999998,
+          0,
+          -6.4799999999999995
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "sky",
+      "name": "Storm sky bands",
+      "model": "ledge-sky.glb",
+      "transform": {
+        "p": [
+          0.3,
+          0,
+          -7.38
+        ],
+        "r": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "s": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    }
+  ],
+  "collision": [],
+  "lods": [],
+  "meta": {
+    "name": "Neon Rooftop \u2014 02-ledge-opening",
+    "style": "Path A static 320x180, 16 px/m, 39-colour palette"
+  }
+}

@@ -115,7 +115,7 @@ describe('sample project', () => {
     await seedSamples(dst, appDir);
     for (const f of ['characters/ninja/ninja.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
       'effects/rain-near.sprite.json', 'audio/music/rooftop-theme.mp3', 'fonts/rooftop-3x5.fnt', 'palettes/neon-rooftop.gpl', 'data/fight-cues.json',
-      'models/ninja.glb', 'models/neon-rooftop-3d.scene3d.json', 'models/neon-rooftop-3d.glb']) {
+      'models/ninja.glb', 'models/neon-rooftop-3d.scene3d.json', 'models/neon-rooftop-3d.glb', 'models/ledge-opening-3d.scene3d.json', 'models/ledge-opening-3d.glb']) {
       expect(fs.existsSync(path.join(dst, f)), f).toBe(true);
     }
     const ninja = parseSprite(fs.readFileSync(path.join(dst, 'characters/ninja/ninja.sprite.json'), 'utf8'));
@@ -137,6 +137,37 @@ describe('sample project', () => {
       expect(result.errors, f).toEqual([]);
       if (hasMaterialSeams) expect(result.warnings.every((w) => w.code === 'boundary-edge'), f).toBe(true);
       else expect(result.warnings, f).toEqual([]);
+    }
+  });
+  it('ships a valid 3D ledge-opening scene with 21 instances over 17 models', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const modelsDir = path.join(dir, 'models');
+    const scenePath = path.join(modelsDir, 'ledge-opening-3d.scene3d.json');
+    const scene = parseScene3d(fs.readFileSync(scenePath, 'utf8'));
+    const check = validateScene3d(scene, sceneContext(scenePath));
+    expect(check.errors).toEqual([]);
+    expect(check.ok).toBe(true);
+    expect(scene.instances).toHaveLength(21);
+    expect(new Set(scene.instances.map((i) => i.model)).size).toBe(17);
+    expect(scene.instances.some((i) => i.model === 'ledge-ninja.glb')).toBe(true);
+    const newModels = fs.readdirSync(modelsDir).filter((n) => n.startsWith('ledge-') && n.endsWith('.glb') && n !== 'ledge-opening-3d.glb');
+    expect(newModels).toHaveLength(14);
+    for (const f of [...newModels, 'tower-tall.glb', 'tower.glb', 'tower-short.glb']) {
+      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: true });
+      expect(result.errors, f).toEqual([]);
+      expect(result.warnings, f).toEqual([]);
+    }
+  });
+  it('maps an embedded palette texture onto the ledge ninja', () => {
+    const ninja = loadMeshFromFile(path.join(appDir, 'samples', 'neon-rooftop', 'models', 'ledge-ninja.glb'));
+    expect(ninja.images).toHaveLength(1);
+    expect(ninja.images[0].mimeType).toBe('image/png');
+    expect(ninja.images[0].bytes.length).toBeGreaterThan(0);
+    expect(ninja.primitives.length).toBeGreaterThan(0);
+    for (const prim of ninja.primitives) {
+      expect(prim.material?.textured).toBe(true);
+      expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
+      expect(prim.uvs?.length).toBeGreaterThan(0);
     }
   });
   it('every scene object points at a sprite that exists, with a real animation tag', async () => {

@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadMeshFromFile, writeMeshDocument, renderOutputKind, writeFrameSequence } from '../shared/mesh/io.js';
-import { renderFourView, renderTurntable, renderSheet, renderFrameSequence, VIEW_ORDER } from '../shared/mesh/render.js';
-import { parseRig3d, stringifyRig3d, validateRig3d, describeRig3d } from '../shared/rig3d/model.js';
+import { renderFourView, renderTurntable, renderSheet, renderFrameSequence, renderOnion, renderOnionSheet, renderTrails, renderTrailsSheet, VIEW_ORDER } from '../shared/mesh/render.js';
+import { parseRig3d, stringifyRig3d, validateRig3d, describeRig3d, roleChain } from '../shared/rig3d/model.js';
 import { parseAnim3d, stringifyAnim3d, validateAnim3d, describeAnim3d, findClip, sampleClip } from '../shared/rig3d/clips.js';
 import { prepareRig3d, evaluatePose } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
@@ -31,17 +31,23 @@ const help = `rig3d <command>
   render  <model.glb|gltf> [out.png|out.gif|out.mp4|out/] --rig rig3d.json [--anim anim3d.json]
           [--clip ID] [--frame N | --from A --to B] [--fps F] [--view front|right|back|left]
           [--sheets [--every N] [--columns C]] [--turntable N]
-          [--size S] [--views four|front,right,back,left] [--background transparent|#rrggbb] [--wireframe]
-          [--texture|--no-texture]
+          [--onion [--before N] [--after N] [--every N] [--ghost-every N]]
+          [--trails [--from A] [--to B] [--every N] [--joints id1,id2]]
+          [--size S] [--views four|front,right,back,left] [--view V] [--background transparent|#rrggbb]
+          [--wireframe] [--texture|--no-texture]
           Poses the model through the shared evaluator and renders with the deterministic rasterizer.
           .png writes one posed still (or four views); .gif animates with gifenc (no ffmpeg needed),
           .mp4 animates with ffmpeg, and a folder (out/ or no extension) writes frame_0000.png
           frames. Animation output defaults to the whole clip; looping clips omit the duplicate
           last frame unless --to is given. Base colour textures render by default; --no-texture
           shades with flat material colours.
+          --onion overlays faded frames before/after --frame; --trails draws joint paths over a frame
+          range. Both compose with --views (one panel per view), --columns and --sheets (an onion
+          sheet per frame, or progressive trails per sampled frame).
   analyze <model.glb|gltf> --rig rig3d.json [--anim anim3d.json] [--clip ID] [--ground Y] [--json]
           skeleton validity, rig parts (springs, params, shapes, switches), skin weight sums,
-          unweighted vertices, loop seam, pops, contacts, root motion; exits 1 on errors
+          unweighted vertices, loop seam, pops, contacts, twinning, IK reach, root motion;
+          exits 1 on errors
   ops     list ops and eases
 
 Rig sidecar:  <model>.rig3d.json   format cosprite/rig3d@1
@@ -262,8 +268,12 @@ try {
     const tag = `${clip ? clip.id + '.' : 'pose.'}f${frame}`;
     const outKind = renderOutputKind(outArg);
     try {
+      const onionMode = !!flags.onion;
+      const trailsMode = !!flags.trails;
+      if (onionMode && trailsMode) die('error: --onion and --trails cannot be combined');
       if (outKind !== 'png') {
         if (flags.sheets || flags.sheet || flags.turntable != null) die('error: --sheets and --turntable write PNG files; use a .png output');
+        if (onionMode || trailsMode) die('error: --onion and --trails write PNG files; use a .png output');
         if (!clip) die('error: animation output needs a clip (use --clip ID with an anim3d file)');
         const fps = flags.fps != null && flags.fps !== true ? Number(flags.fps) : sampleFps;
         if (!Number.isFinite(fps) || fps <= 0) die('error: --fps must be a positive number');
@@ -281,6 +291,151 @@ try {
         const transparent = background === 'transparent' || background === 'none';
         await writeFrameSequence(out, frames.length, (i) => frames[i], { fps, transparent, folder: outKind === 'frames' });
         console.log(`wrote ${outKind === 'frames' ? out + path.sep : out} (${frames.length} frames${outKind === 'frames' ? '' : ` at ${fps} fps`})`);
+      } else if (onionMode || trailsMode) {
+        if (!clip) die(`error: --${onionMode ? 'onion' : 'trails'} needs a clip`);
+        const sheetMode = !!(flags.sheets || flags.sheet);
+        const intFlag = (name, def, min) => {
+          const v = flags[name];
+          if (v == null || v === true) return def;
+          const n = Number(v);
+          if (!Number.isInteger(n) || n < min) die(`error: --${name} must be an integer >= ${min}`);
+          return n;
+        };
+        const parseViews = () => {
+          let raw;
+          if (flags.view != null && flags.view !== true) raw = [String(flags.view)];
+          else if (flags.views != null) raw = flags.views === true || flags.views === 'four' ? VIEW_ORDER : String(flags.views).split(',').map((v) => v.trim());
+          else raw = ['front'];
+          if (!raw.length) die('error: no views given');
+          for (const v of raw) if (!VIEW_ORDER.includes(v)) die(`error: unknown view "${v}" (use ${VIEW_ORDER.join(', ')})`);
+          return raw;
+        };
+        const views = parseViews();
+        const length = Math.round(clip.length);
+        const rangeFlag = (defaultTo) => {
+          const from = intFlag('from', 0, 0);
+          const to = intFlag('to', defaultTo, 0);
+          if (from > to) die('error: --from must be <= --to');
+          if (to > length) die(`error: --to must be <= ${length}`);
+          return { from, to };
+        };
+        const columnsFor = () => {
+          if (flags.columns != null && flags.columns !== true) return intFlag('columns', 4, 1);
+          if (sheetMode) return views.length > 1 ? views.length : 4;
+          return views.length > 1 ? 2 : 1;
+        };
+        const poseCache = new Map();
+        const posedAt = (f) => {
+          if (!poseCache.has(f)) poseCache.set(f, poseAt(f));
+          return poseCache.get(f);
+        };
+        if (onionMode) {
+          const before = intFlag('before', 3, 0);
+          const after = intFlag('after', 0, 0);
+          const ghostEvery = flags['ghost-every'] != null && flags['ghost-every'] !== true
+            ? intFlag('ghost-every', 2, 1)
+            : sheetMode ? 2 : intFlag('every', 2, 1);
+          const onionGroup = (center, viewName) => {
+            const beforeFrames = [];
+            for (let k = before; k >= 1; k--) {
+              const f = center - k * ghostEvery;
+              if (clip.loop || (f >= 0 && f <= length)) beforeFrames.push(f);
+            }
+            const afterFrames = [];
+            for (let k = after; k >= 1; k--) {
+              const f = center + k * ghostEvery;
+              if (clip.loop || (f >= 0 && f <= length)) afterFrames.push(f);
+            }
+            afterFrames.reverse();
+            const frames = [...beforeFrames, center, ...afterFrames];
+            return { models: frames.map(posedAt), current: beforeFrames.length, view: viewName };
+          };
+          const groups = [];
+          if (sheetMode) {
+            const every = intFlag('every', 1, 1);
+            const { from, to } = rangeFlag(clip.loop ? length - 1 : length);
+            const cells = [];
+            for (let f = from; f <= to; f += every) cells.push(f);
+            if (!cells.length) cells.push(from);
+            for (const f of cells) for (const v of views) groups.push(onionGroup(f, v));
+          } else {
+            for (const v of views) groups.push(onionGroup(frame, v));
+          }
+          const out = outArg ? path.resolve(outArg) : path.join(dir, sheetMode ? `${stem}.${clip.id}.onion.sheet.png` : `${stem}.${tag}.onion.png`);
+          if (!sheetMode && groups.length === 1) {
+            const g = groups[0];
+            const png = renderOnion(g.models, { current: g.current, size, background, wireframe, view: g.view, textures, onWarning });
+            fs.mkdirSync(path.dirname(out), { recursive: true });
+            fs.writeFileSync(out, png);
+            console.log(`wrote ${out}`);
+          } else {
+            const cols = columnsFor();
+            const png = renderOnionSheet(groups, { size, background, wireframe, columns: cols, textures, onWarning });
+            const rows = Math.ceil(groups.length / cols);
+            fs.mkdirSync(path.dirname(out), { recursive: true });
+            fs.writeFileSync(out, png);
+            console.log(`wrote ${out} (${cols * size}x${rows * size})`);
+          }
+        } else {
+          const every = intFlag('every', 1, 1);
+          const { from, to } = rangeFlag(length);
+          const samples = [];
+          for (let f = from; f <= to; f += every) samples.push(f);
+          if (samples.length && samples[samples.length - 1] !== to) samples.push(to);
+          if (!samples.length) samples.push(from);
+          const rawJoints = flags.joints != null && flags.joints !== true ? flags.joints
+            : flags['trail-joints'] != null && flags['trail-joints'] !== true ? flags['trail-joints']
+            : flags.bones != null && flags.bones !== true ? flags.bones : null;
+          let jointIds;
+          if (rawJoints != null) {
+            jointIds = [...new Set(String(rawJoints).split(',').map((s) => s.trim()).filter(Boolean))];
+            if (!jointIds.length) die('error: --joints needs at least one joint id');
+            for (const id of jointIds) if (!ctx.byId.has(id)) die(`error: unknown joint "${id}" for trails`);
+          } else {
+            const picked = [];
+            for (const role of ['arm_l', 'arm_r', 'leg_l', 'leg_r']) {
+              const chain = roleChain(rig, role);
+              if (chain.length) picked.push(chain[chain.length - 1]);
+            }
+            const head = roleChain(rig, 'head');
+            if (head.length) picked.push(head[0]);
+            jointIds = [...new Set(picked.filter((id) => ctx.byId.has(id)))];
+            if (!jointIds.length) {
+              const parents = new Set(rig.skeleton.joints.map((j) => j.parent).filter(Boolean));
+              jointIds = rig.skeleton.joints.filter((j) => !j.control && !parents.has(j.id)).map((j) => j.id);
+            }
+            if (!jointIds.length) die('error: no joints to trace');
+          }
+          const samplePoses = samples.map((f) => evaluatePose(ctx, sampleClip(clip, f, { fps: sampleFps }), { mesh: false }));
+          const trailAt = (count) => jointIds.map((id) => ({ id, points: samplePoses.slice(0, count).map((p) => p.joints[id].worldPos) }));
+          const panels = [];
+          if (sheetMode) {
+            for (let i = 0; i < samples.length; i++) {
+              const model = posedAt(samples[i]);
+              const trails = trailAt(i + 1);
+              for (const v of views) panels.push({ model, trails, view: v });
+            }
+          } else {
+            const model = posedAt(frame);
+            const trails = trailAt(samplePoses.length);
+            for (const v of views) panels.push({ model, trails, view: v });
+          }
+          const out = outArg ? path.resolve(outArg) : path.join(dir, sheetMode ? `${stem}.${clip.id}.trails.sheet.png` : `${stem}.${tag}.trails.png`);
+          if (!sheetMode && panels.length === 1) {
+            const p = panels[0];
+            const png = renderTrails(p.model, p.trails, { size, background, wireframe, view: p.view, textures, onWarning });
+            fs.mkdirSync(path.dirname(out), { recursive: true });
+            fs.writeFileSync(out, png);
+            console.log(`wrote ${out}: trails of ${jointIds.join(', ')}`);
+          } else {
+            const cols = columnsFor();
+            const png = renderTrailsSheet(panels, { size, background, wireframe, columns: cols, textures, onWarning });
+            const rows = Math.ceil(panels.length / cols);
+            fs.mkdirSync(path.dirname(out), { recursive: true });
+            fs.writeFileSync(out, png);
+            console.log(`wrote ${out} (${cols * size}x${rows * size}): trails of ${jointIds.join(', ')}`);
+          }
+        }
       } else if (flags.sheets || flags.sheet) {
         if (!clip) die('error: --sheets needs a clip');
         const every = flags.every != null && flags.every !== true ? Number(flags.every) : 1;

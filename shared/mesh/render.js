@@ -517,3 +517,270 @@ export function renderTurntable(model, { frames = 8, size = 256, background = 't
   for (let i = 0; i < count; i++) panels.push({ view: 'front', yaw: (2 * Math.PI * i) / count });
   return composeSheet(model, { size, background, shading, wireframe, turntable: true, panels, columns: cols, rows, textures, onWarning });
 }
+
+// ---------------------------------------------------------------------------------------
+// Onion skins, motion trails and layered contact sheets
+
+const TRAIL_COLORS = [[255, 55, 95], [10, 132, 255], [48, 209, 88], [255, 159, 10], [191, 90, 242], [100, 210, 255]];
+
+function finiteBounds(b) {
+  return !!b && !!b.min && !!b.max && [...b.min, ...b.max].every((v) => Number.isFinite(v));
+}
+
+function unionFrame(models, extraPoints, size) {
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  const addPoint = (p) => {
+    if (!Array.isArray(p) || p.length < 3 || ![p[0], p[1], p[2]].every((v) => Number.isFinite(v))) return;
+    for (let c = 0; c < 3; c++) {
+      min[c] = Math.min(min[c], p[c]);
+      max[c] = Math.max(max[c], p[c]);
+    }
+  };
+  for (const model of models) {
+    const b = model?.bounds;
+    if (!finiteBounds(b)) throw new MeshError('no-bounds', 'cannot render a mesh without finite bounds');
+    addPoint(b.min);
+    addPoint(b.max);
+  }
+  for (const p of extraPoints || []) addPoint(p);
+  if (!min.every(Number.isFinite) || !max.every(Number.isFinite)) {
+    throw new MeshError('no-bounds', 'cannot render a mesh without finite bounds');
+  }
+  const dims = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+  const maxDim = Math.max(dims[0], dims[1], dims[2]);
+  if (!(maxDim > 0)) throw new MeshError('zero-bounds', 'cannot render a mesh with zero-size bounds');
+  const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  return { center, ppu: size / (maxDim * 1.1) };
+}
+
+function fillPanel(buffer, bg) {
+  if (!bg) return;
+  for (let o = 0; o < buffer.length; o += 4) {
+    buffer[o] = bg[0]; buffer[o + 1] = bg[1]; buffer[o + 2] = bg[2]; buffer[o + 3] = 255;
+  }
+}
+
+function blendLayer(dst, src, opacity = 1) {
+  const op = Math.max(0, Math.min(1, opacity));
+  if (!(op > 0)) return;
+  for (let o = 0; o < dst.length; o += 4) {
+    const sa = (src[o + 3] / 255) * op;
+    if (!(sa > 0)) continue;
+    const da = dst[o + 3] / 255;
+    const oa = sa + da * (1 - sa);
+    if (!(oa > 0)) continue;
+    dst[o] = Math.round((src[o] * sa + dst[o] * da * (1 - sa)) / oa);
+    dst[o + 1] = Math.round((src[o + 1] * sa + dst[o + 1] * da * (1 - sa)) / oa);
+    dst[o + 2] = Math.round((src[o + 2] * sa + dst[o + 2] * da * (1 - sa)) / oa);
+    dst[o + 3] = Math.round(oa * 255);
+  }
+}
+
+function onionLayers(models, current) {
+  const maxK = Math.max(current, models.length - 1 - current);
+  const opacityFor = (k) => (k === 0 ? 1 : 0.12 + 0.18 * (1 - k / (maxK + 1)));
+  const layers = [];
+  for (let i = 0; i < current; i++) layers.push({ model: models[i], opacity: opacityFor(current - i) });
+  for (let i = models.length - 1; i > current; i--) layers.push({ model: models[i], opacity: opacityFor(i - current) });
+  layers.push({ model: models[current], opacity: 1 });
+  return layers;
+}
+
+function renderLayeredPanel(layers, { size, bg, view, shading, wireframe, yaw = 0, center, ppu, textureContext }) {
+  const out = new Uint8ClampedArray(size * size * 4);
+  fillPanel(out, bg);
+  for (const layer of layers) {
+    const src = renderPanel(layer.model, {
+      size, view, bg: null, shading, wireframe, yaw: layer.yaw ?? yaw, center, ppu, textureContext,
+    });
+    blendLayer(out, src, layer.opacity ?? 1);
+  }
+  return out;
+}
+
+function copyPanel(sheet, width, px, size, ox, oy) {
+  for (let y = 0; y < size; y++) {
+    const row = (oy + y) * width + ox;
+    sheet.set(px.subarray(y * size * 4, (y + 1) * size * 4), row * 4);
+  }
+}
+
+/**
+ * Onion skin PNG: `models` in temporal order, `current` is the sharp frame index; frames before and
+ * after fade by distance so a motion can be read frame against frame.
+ */
+export function renderOnion(models, opts = {}) {
+  const { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', yaw = 0, textures = true, onWarning = null } = opts;
+  if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderOnion needs at least one model');
+  const current = opts.current ?? models.length - 1;
+  if (!Number.isInteger(current) || current < 0 || current >= models.length) {
+    throw new MeshError('bad-input', `renderOnion current index ${current} is out of range`);
+  }
+  const frame = unionFrame(models, null, size);
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  const panel = renderLayeredPanel(onionLayers(models, current), {
+    size, bg, view, shading, wireframe, yaw, ...frame, textureContext: ctx,
+  });
+  return encodePng(panel, size, size);
+}
+
+/**
+ * Contact sheet of onion skins: `groups` is [{ models, current, view?, yaw? }], one panel per group,
+ * with a shared frame across all groups. `columns` sets the grid width.
+ */
+export function renderOnionSheet(groups, opts = {}) {
+  const { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4, textures = true, onWarning = null, view = 'front', yaw = 0 } = opts;
+  if (!Array.isArray(groups) || !groups.length) throw new MeshError('bad-input', 'renderOnionSheet needs at least one panel');
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  const all = [];
+  for (const group of groups) {
+    if (!group || !Array.isArray(group.models) || !group.models.length) {
+      throw new MeshError('bad-input', 'renderOnionSheet panel needs at least one model');
+    }
+    const current = group.current ?? group.models.length - 1;
+    if (!Number.isInteger(current) || current < 0 || current >= group.models.length) {
+      throw new MeshError('bad-input', `renderOnionSheet current index ${current} is out of range`);
+    }
+    all.push(...group.models);
+  }
+  const frame = unionFrame(all, null, size);
+  const cols = Math.max(1, Math.floor(columns));
+  const rows = Math.ceil(groups.length / cols);
+  const width = cols * size, height = rows * size;
+  const sheet = new Uint8ClampedArray(width * height * 4);
+  fillPanel(sheet, bg);
+  groups.forEach((group, i) => {
+    const current = group.current ?? group.models.length - 1;
+    const px = renderLayeredPanel(onionLayers(group.models, current), {
+      size, bg, view: group.view || view, shading, wireframe, yaw: group.yaw ?? yaw, ...frame, textureContext: ctx,
+    });
+    copyPanel(sheet, width, px, size, (i % cols) * size, Math.floor(i / cols) * size);
+  });
+  return encodePng(sheet, width, height);
+}
+
+function parseRgb(color) {
+  if (Array.isArray(color) && color.length >= 3 && color.slice(0, 3).every((v) => Number.isFinite(v))) {
+    return color.slice(0, 3).map((v) => Math.max(0, Math.min(255, Math.round(v))));
+  }
+  const m = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(String(color || '').trim());
+  if (!m) return null;
+  let hex = m[1];
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+  return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+}
+
+function normalizeTrails(trails) {
+  if (!Array.isArray(trails)) throw new MeshError('bad-input', 'renderTrails needs a trails array');
+  return trails
+    .filter((t) => t && Array.isArray(t.points))
+    .map((t) => ({
+      id: t.id ?? null,
+      color: t.color ?? null,
+      points: t.points.filter((p) => Array.isArray(p) && p.length >= 3 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2])),
+    }))
+    .filter((t) => t.points.length);
+}
+
+function blendPixelAt(pixels, o, rgb, alpha) {
+  const sa = Math.max(0, Math.min(1, alpha));
+  if (!(sa > 0)) return;
+  const da = pixels[o + 3] / 255;
+  const oa = sa + da * (1 - sa);
+  if (!(oa > 0)) return;
+  pixels[o] = Math.round((rgb[0] * sa + pixels[o] * da * (1 - sa)) / oa);
+  pixels[o + 1] = Math.round((rgb[1] * sa + pixels[o + 1] * da * (1 - sa)) / oa);
+  pixels[o + 2] = Math.round((rgb[2] * sa + pixels[o + 2] * da * (1 - sa)) / oa);
+  pixels[o + 3] = Math.round(oa * 255);
+}
+
+function drawDisc(pixels, size, cx, cy, radius, rgb, alpha) {
+  const r = Math.max(0, radius);
+  const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(size - 1, Math.ceil(cx + r));
+  const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(size - 1, Math.ceil(cy + r));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+      if (dx * dx + dy * dy > r * r) continue;
+      blendPixelAt(pixels, (y * size + x) * 4, rgb, alpha);
+    }
+  }
+}
+
+function drawTrail(pixels, size, points, rgb, { width, dotRadius }) {
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 2));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      drawDisc(pixels, size, a[0] + dx * t, a[1] + dy * t, width / 2, rgb, 0.85);
+    }
+  }
+  for (const p of points) drawDisc(pixels, size, p[0], p[1], dotRadius, rgb, 1);
+}
+
+function overlayTrails(pixels, size, trails, view, yaw, frame) {
+  if (!trails.length) return;
+  const basis = viewBasis(view);
+  const cam = camera(frame.center, frame.ppu, size, yaw);
+  const project = makeProjector(basis, cam);
+  const width = Math.max(1, Math.round(size / 96));
+  const dotRadius = Math.max(1, Math.round(size / 128));
+  trails.forEach((trail, i) => {
+    const rgb = parseRgb(trail.color) || TRAIL_COLORS[i % TRAIL_COLORS.length];
+    const points = trail.points.map((p) => { const q = project(p); return [q[0], q[1]]; });
+    drawTrail(pixels, size, points, rgb, { width, dotRadius });
+  });
+}
+
+/**
+ * Trails PNG: draw `trails` ([{ id, color?, points: [[x,y,z], ...] }]) over `model` from one view.
+ * The frame widens to cover both the model and every trail point so no path leaves the image.
+ */
+export function renderTrails(model, trails, opts = {}) {
+  const { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', yaw = 0, textures = true, onWarning = null } = opts;
+  if (!model) throw new MeshError('bad-input', 'renderTrails needs a model');
+  const list = normalizeTrails(trails);
+  const frame = unionFrame([model], list.flatMap((t) => t.points), size);
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  const pixels = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame, textureContext: ctx });
+  overlayTrails(pixels, size, list, view, yaw, frame);
+  return encodePng(pixels, size, size);
+}
+
+/**
+ * Contact sheet of trails panels: `panels` is [{ model, trails, view?, yaw? }], one panel per item,
+ * framed together so trails and poses line up across the grid.
+ */
+export function renderTrailsSheet(panels, opts = {}) {
+  const { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, columns = 4, textures = true, onWarning = null, view = 'front', yaw = 0 } = opts;
+  if (!Array.isArray(panels) || !panels.length) throw new MeshError('bad-input', 'renderTrailsSheet needs at least one panel');
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  const models = [], points = [];
+  const resolved = panels.map((panel) => {
+    if (!panel || !panel.model) throw new MeshError('bad-input', 'renderTrailsSheet panel needs a model');
+    const trails = normalizeTrails(panel.trails || []);
+    models.push(panel.model);
+    for (const trail of trails) for (const p of trail.points) points.push(p);
+    return { model: panel.model, trails, view: panel.view || view, yaw: panel.yaw ?? yaw };
+  });
+  const frame = unionFrame(models, points, size);
+  const cols = Math.max(1, Math.floor(columns));
+  const rows = Math.ceil(resolved.length / cols);
+  const width = cols * size, height = rows * size;
+  const sheet = new Uint8ClampedArray(width * height * 4);
+  fillPanel(sheet, bg);
+  resolved.forEach((panel, i) => {
+    const px = renderPanel(panel.model, {
+      size, view: panel.view, bg, shading, wireframe, yaw: panel.yaw, ...frame, textureContext: ctx,
+    });
+    overlayTrails(px, size, panel.trails, panel.view, panel.yaw, frame);
+    copyPanel(sheet, width, px, size, (i % cols) * size, Math.floor(i / cols) * size);
+  });
+  return encodePng(sheet, width, height);
+}

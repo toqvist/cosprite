@@ -22,7 +22,12 @@ through `{{RIG3D}} apply <model.glb> ops.json`. If the model has no rig yet, run
                   --clip walk --from 0 --to 23 --fps 24 --size 256
 {{RIG3D}} render  <model.glb> .studio/tmp/walk/ --rig <model>.rig3d.json --anim <model>.anim3d.json \
                   --clip walk --size 128
+{{RIG3D}} render  <model.glb> .studio/tmp/onion.png --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  --clip walk --frame 12 --onion --before 3 --after 2 --every 2 --size 128
+{{RIG3D}} render  <model.glb> .studio/tmp/trails.png --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  --clip walk --trails --from 0 --to 24 --every 2 --joints hand_l,hand_r,foot_l,foot_r --size 128
 ```
+
 
 Animated renders sample the shared pose evaluator frame by frame:
 
@@ -39,6 +44,17 @@ Pass `--from`/`--to` for a shorter range, `--fps` for playback speed (defaults t
 anim fps), `--view front|right|back|left` (default `front`), `--size`, `--background`,
 `--wireframe` and `--texture`/`--no-texture`. All animated frames share one camera framing, so the
 model does not jump in scale or centre as it moves.
+
+## Onion skin and trails
+
+- `--onion` ghosts frames around `--frame`: `--before N` and `--after N` choose how many
+  neighbouring frames to fade in, and `--every N` is the frame step between ghosts (default 2).
+- `--trails` draws motion paths across a frame range: `--from A` and `--to B` bound the range,
+  `--every N` samples every Nth frame, and `--joints id1,id2` picks joints to trace (default:
+  arm/leg tips and head, or the skeleton's leaf joints when no roles are assigned).
+- Both modes compose into contact sheets: add `--views four` (or a comma list) for one panel per
+  view, `--columns C` to set the grid width, or `--sheets` for a contact sheet of onion skins per
+  frame (`--ghost-every N` sets the ghost step) or progressive trails per sampled frame.
 
 ## Channels
 
@@ -84,11 +100,13 @@ and out of the seam. Key frame 0 and frame `length` equal, and match the neighbo
 ## Verify
 
 - `analyze` reports skeleton errors, unweighted vertices, weight sums, `pops` (sudden jumps),
-  `root-motion` drift, foot-contact slide and `loop-seam` (pose and velocity mismatch between the
-  first and last frame). Treat errors and `loop-seam` as blockers.
-- Render a contact sheet (`--sheets`) for each clip and **look at the PNG**, and render key
-  frames (`--frame N`) at the four views. For motion, render the clip to `.gif` or `.mp4` and
-  check the loop; use a PNG folder when you need every frame for inspection. The editor's 3D
-  viewport uses the same evaluator, so the frame you render at frame N shows the same pose the
-  editor shows when scrubbing to N.
+  `root-motion` drift, foot-contact slide, `loop-seam` (pose and velocity mismatch between the
+  first and last frame), `twinning` (left and right limbs moving in exact sync) and `ik-reach`
+  (an IK solver cannot reach its target on one or more frames). Treat errors and `loop-seam` as
+  blockers.
+- Render a contact sheet (`--sheets`) for each clip and **look at the PNG**, render key frames
+  (`--frame N`) at the four views, and check arcs with `--onion` and `--trails`. For motion,
+  render the clip to `.gif` or `.mp4` and check the loop; use a PNG folder when you need every
+  frame for inspection. The editor's 3D viewport uses the same evaluator, so the frame you render
+  at frame N shows the same pose the editor shows when scrubbing to N.
 - Keep preview images and animations in `.studio/tmp/`.

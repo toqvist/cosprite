@@ -9,7 +9,7 @@ import {
 import { I } from '../components/Icons';
 import { showDialog } from '../components/Menu';
 import { set as setApp } from '../store';
-import { api } from '../lib/api';
+import { api, isScene3dPath } from '../lib/api';
 
 const VIEWS: { id: ModelView; label: string; title: string }[] = [
   { id: 'persp', label: 'Persp', title: 'Three-quarter view' },
@@ -51,6 +51,7 @@ export function ModelToolbar() {
   const rig = useM((s) => s.rig);
   const tool = useM((s) => s.tool);
   const sel = useM((s) => s.sel);
+  const isScene = useM((s) => s.format === 'scene3d');
   const model = useM((s) => s.model);
   const hasTextures = !!model?.materials?.some((m: any) => !!m.baseColorTexture);
   const hasRig = !!(rig?.skeleton?.joints || []).length;
@@ -58,7 +59,7 @@ export function ModelToolbar() {
 
   useEffect(() => {
     const kd = (e: KeyboardEvent) => {
-      if (isTyping(e)) return;
+      if (isTyping(e) || mget().format === 'scene3d') return;
       const mod = e.metaKey || e.ctrlKey;
       const k = e.key.toLowerCase();
       if (mod) {
@@ -80,23 +81,27 @@ export function ModelToolbar() {
 
   return (
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
-      <div className="model-tools" role="group" aria-label="Transform tools">
-        {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
-          <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
-            title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
-        ))}
-      </div>
-      <span className="tbar-sep" />
-      <div className="model-add" role="group" aria-label="Add primitive">
-        {PRIMITIVES.map(({ id, label, icon: Icon }) => (
-          <button key={id} className="tbar-btn" onClick={() => modelAddPrimitive(id)}
-            title={`Add ${label.toLowerCase()}`} aria-label={`Add ${label}`}><Icon size={17} /></button>
-        ))}
-      </div>
-      <span className="tbar-sep" />
-      <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
-      <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
-      <span className="tbar-sep" />
+      {!isScene && (
+        <>
+          <div className="model-tools" role="group" aria-label="Transform tools">
+            {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
+              <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
+                title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
+            ))}
+          </div>
+          <span className="tbar-sep" />
+          <div className="model-add" role="group" aria-label="Add primitive">
+            {PRIMITIVES.map(({ id, label, icon: Icon }) => (
+              <button key={id} className="tbar-btn" onClick={() => modelAddPrimitive(id)}
+                title={`Add ${label.toLowerCase()}`} aria-label={`Add ${label}`}><Icon size={17} /></button>
+            ))}
+          </div>
+          <span className="tbar-sep" />
+          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
+          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
+          <span className="tbar-sep" />
+        </>
+      )}
       <div className="seg model-views" role="group" aria-label="Camera view">
         {VIEWS.map((v) => (
           <button key={v.id} className={view === v.id ? 'on' : ''} onClick={() => mset({ view: v.id })} title={v.title}>{v.label}</button>
@@ -127,10 +132,14 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
   const anim = useM((s) => s.anim);
   const clipId = useM((s) => s.clipId);
   const name = path.split('/').pop() || 'model';
-  const base = name.replace(/\.(glb|gltf)$/i, '');
-  const clip = clipId ? (anim?.clips || []).find((c: any) => c.id === clipId) : null;
+  const isScene = isScene3dPath(path);
+  const base = name.replace(isScene ? /\.scene3d\.json$/i : /\.(glb|gltf)$/i, '');
+  const clip = !isScene && clipId ? (anim?.clips || []).find((c: any) => c.id === clipId) : null;
   const target = format === 'frames' ? `.studio/tmp/${base}.${clip?.id || 'clip'}/` : `.studio/tmp/${base}.${clip?.id || 'clip'}.${format}`;
   const command = `node bin/rig3d.mjs render ${path} ${target} --clip ${clip?.id || 'clip'}`;
+  const cli = isScene
+    ? `node bin/scene.mjs render ${path} .studio/tmp/${base}.png`
+    : `node bin/mesh.mjs render ${path} .studio/tmp/${base}.png`;
   const copy = async () => {
     try { await navigator.clipboard?.writeText(command); mtoast('Copied render command'); }
     catch { mtoast('Could not copy the command'); }
@@ -152,7 +161,7 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
     <div>
       <h2>Export model</h2>
       <p className="muted"><span className="mono">{path}</span></p>
-      <p className="faint">Download the file itself, or render stills with the mesh CLI: <span className="mono">node bin/mesh.mjs render {path} .studio/tmp/{base}.png</span></p>
+      <p className="faint">Download the file itself, or render stills with the {isScene ? 'scene' : 'mesh'} CLI: <span className="mono">{cli}</span></p>
       {clip ? (
         <>
           <div className="row"><label>Render clip</label>
@@ -171,7 +180,7 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
         </>
       ) : (
         <>
-          <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>
+          {!isScene && <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>}
           <div className="actions">
             <button className="btn ghost" onClick={close}>Cancel</button>
             <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>

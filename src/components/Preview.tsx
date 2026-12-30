@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { showDialog } from './Menu';
-import { api, kindOfPath, AssetKind } from '../lib/api';
+import { api, kindOfPath, AssetKind, isScene3dPath, opensIn3DView } from '../lib/api';
 import { useStore, openPath, set, get, commit, refreshTree, toast } from '../store';
 import { addRef } from '../agentStore';
 import { I } from './Icons';
@@ -136,11 +136,12 @@ function PreviewBody({ path, kind, close }: { path: string; kind: AssetKind; clo
   const [extra, setExtra] = useState<React.ReactNode>(null);
   useEffect(() => () => stopAudio(), []);
   const stageClass = kind === 'audio' || kind === 'tracker' ? 'audio' : kind === 'text' || kind === 'code' || kind === 'model' || kind === 'font' ? 'plain' : 'checker';
+  const kindName = kind === 'model' && isScene3dPath(path) ? '3D scene' : KIND_NAME[kind];
   return (
     <div className="preview">
       <div className="preview-h">
-        <div className="preview-title"><b>{name.replace(/\.(sprite|scene)\.json$/, '')}</b><span className="faint mono">{path}{meta ? ' · ' + meta : ''}</span></div>
-        <span className="kind-pill">{KIND_NAME[kind]}</span>
+        <div className="preview-title"><b>{name.replace(/\.(sprite|scene3d|scene)\.json$/, '')}</b><span className="faint mono">{path}{meta ? ' · ' + meta : ''}</span></div>
+        <span className="kind-pill">{kindName}</span>
         <button className="icon-btn" onClick={() => close()} title="Close (Esc)"><I.close size={15} /></button>
       </div>
       <div className={'preview-stage ' + stageClass}>
@@ -162,7 +163,7 @@ function PreviewBody({ path, kind, close }: { path: string; kind: AssetKind; clo
         <button className="btn" onClick={() => api.post('/api/reveal', { path })}><I.folder size={14} />Show in Finder</button>
         <button className="btn" onClick={() => { addRef(path, true); close(); }}><I.sparkle size={14} />Use in chat</button>
         {extra}
-        {(kind === 'sprite' || kind === 'scene' || (kind === 'model' && /\.(glb|gltf)$/i.test(path))) && <button className="btn primary" onClick={() => { close(); openPath(path); set({ assetsFull: false }); }}>Open</button>}
+        {(kind === 'sprite' || kind === 'scene' || (kind === 'model' && opensIn3DView(path))) && <button className="btn primary" onClick={() => { close(); openPath(path); set({ assetsFull: false }); }}>Open</button>}
       </div>
     </div>
   );
@@ -323,7 +324,11 @@ function ModelView({ path, setMeta }: { path: string } & MetaProps) {
   const [err, setErr] = useState('');
   useEffect(() => {
     let dispose: (() => void) | null = null, on = true;
-    import('../lib/model3d').then((m) => m.mountModel(ref.current!, path, (s) => on && setMeta(s))).then((d) => { if (on) dispose = d; else d(); }).catch((e) => setErr(String(e.message || e)));
+    setErr(''); setMeta('');
+    import('../lib/model3d')
+      .then((m) => (isScene3dPath(path) ? m.mountScene3d(ref.current!, path, (s) => on && setMeta(s)) : m.mountModel(ref.current!, path, (s) => on && setMeta(s))))
+      .then((d) => { if (on) dispose = d; else d(); })
+      .catch((e) => on && setErr(String(e.message || e)));
     return () => { on = false; dispose?.(); };
   }, [path]);
   return <div className="model-view" ref={ref}>{err ? <div className="err">{err}</div> : <span className="model-hint">Drag to rotate · scroll to zoom</span>}</div>;

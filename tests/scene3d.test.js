@@ -8,7 +8,7 @@ import { PNG } from 'pngjs';
 import { loadMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import {
-  SCENE3D_FORMAT, Scene3dError, createScene3d, parseScene3d, stringifyScene3d, normalizeRef,
+  SCENE3D_FORMAT, Scene3dError, createScene3d, parseScene3d, stringifyScene3d, normalizeRef, resolveSceneRef,
   validateScene3d, describeScene3d,
 } from '../shared/scene3d/model.js';
 import { collisionReport, computeCollider, shapesIntersect, instanceBounds } from '../shared/scene3d/collision.js';
@@ -106,6 +106,15 @@ describe('scene3d format', () => {
     expect(normalizeRef('https://example.test/hero.glb')).toMatchObject({ ok: false, code: 'absolute-ref' });
     expect(normalizeRef('models/a\0b.glb')).toMatchObject({ ok: false, code: 'bad-ref' });
     expect(normalizeRef('')).toMatchObject({ ok: false, code: 'bad-ref' });
+  });
+
+  it('resolves references relative to the scene folder and rejects escapes', () => {
+    expect(resolveSceneRef('scenes/demo.scene3d.json', 'models/cube.glb')).toEqual({ ok: true, path: 'scenes/models/cube.glb' });
+    expect(resolveSceneRef('demo.scene3d.json', 'models/../models/cube.glb')).toEqual({ ok: true, path: 'models/cube.glb' });
+    expect(resolveSceneRef('scenes/demo.scene3d.json', '../secret.glb')).toMatchObject({ ok: false, code: 'escaping-ref' });
+    expect(resolveSceneRef('scenes/demo.scene3d.json', '/abs/cube.glb')).toMatchObject({ ok: false, code: 'absolute-ref' });
+    expect(resolveSceneRef('../outside/demo.scene3d.json', 'cube.glb')).toMatchObject({ ok: false, code: 'escaping-ref' });
+    expect(resolveSceneRef('/outside/demo.scene3d.json', 'cube.glb')).toMatchObject({ ok: false, code: 'bad-path' });
   });
 
   it('describes instances, transforms and counts', () => {

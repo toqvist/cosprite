@@ -6,8 +6,10 @@ import {
   openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs,
   setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint,
   modelAddPrimitive, modelDuplicateSelection, modelDeleteSelection, modelSetTool, modelTransformSelection,
-  beginModelGesture, endModelGesture,
+  beginModelGesture, endModelGesture, setSceneViewDistance,
 } from '../src/model3d/mstore.ts';
+import { loadSceneFile } from '../src/model3d/scene.ts';
+import { kindOfPath, isScene3dPath, isGltfPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
 import { trsMatrix, eulerToQuat } from '../shared/mesh/gltf.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
@@ -53,6 +55,7 @@ beforeEach(() => {
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
     posed: null, clipId: null, frame: 0, playing: false,
+    scene: null,
   });
 });
 
@@ -681,5 +684,165 @@ describe('3D rig report formatting', () => {
     const info = formatAnalyzeReport(runRigAnalysis(cubeModel, cubeRig, null, null));
     expect(info).toMatchObject({ ok: true, errors: 0, warnings: 0, infos: 1 });
     expect(info.lines).toEqual([expect.objectContaining({ level: 'info', code: 'no-skin' })]);
+  });
+});
+
+describe('3D scene routing helpers', () => {
+  it('recognises .scene3d.json as a scene that opens in the 3D view while .scene.json stays 2D', () => {
+    expect(isScene3dPath('models/rooftop.scene3d.json')).toBe(true);
+    expect(isScene3dPath('models/rooftop.glb')).toBe(false);
+    expect(isGltfPath('models/rooftop.glb')).toBe(true);
+    expect(isGltfPath('models/rooftop.gltf')).toBe(true);
+    expect(isGltfPath('models/rooftop.scene3d.json')).toBe(false);
+    expect(model3dKindOfPath('models/rooftop.scene3d.json')).toBe('scene3d');
+    expect(model3dKindOfPath('models/rooftop.glb')).toBe('gltf');
+    expect(model3dKindOfPath('models/level.scene.json')).toBeNull();
+    expect(opensIn3DView('models/rooftop.scene3d.json')).toBe(true);
+    expect(opensIn3DView('models/rooftop.glb')).toBe(true);
+    expect(opensIn3DView('sprites/hero.sprite.json')).toBe(false);
+    expect(kindOfPath('models/rooftop.scene3d.json')).toBe('model');
+    expect(kindOfPath('models/level.scene.json')).toBe('scene');
+  });
+});
+
+describe('3D scene loading and preview helpers', () => {
+  const sceneDoc = (extra = {}) => ({
+    format: 'cosprite/scene3d@1',
+    units: 'm',
+    instances: [
+      { id: 'a', name: 'Cube A', model: 'models/cube.glb', transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true },
+      { id: 'b', name: 'Cube B', model: 'models/cube.glb', transform: { p: [3, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [1, 1, 1] }, visible: true },
+      { id: 'hidden', name: 'Hidden cube', model: 'models/cube.glb', transform: { p: [10, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: false },
+    ],
+    collision: [{ id: 'a_box', instance: 'a', type: 'box' }, { id: 'b_box', instance: 'b', type: 'box' }],
+    lods: [],
+    meta: { name: 'Test scene' },
+    ...extra,
+  });
+
+  it('loads instances relative to the scene folder, validates, composes transforms and selects LODs', async () => {
+    served.set('scenes/models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    served.set('scenes/models/low.glb', { bytes: new Uint8Array(cubeGLB({ openBox: true })) });
+    served.set('scenes/demo.scene3d.json', {
+      text: JSON.stringify(sceneDoc({
+        lods: [
+          { id: 'a_near', instance: 'a', model: 'models/cube.glb', maxDistance: 10 },
+          { id: 'a_far', instance: 'a', model: 'models/low.glb' },
+        ],
+      })),
+    });
+    expect(await openModel('scenes/demo.scene3d.json')).toBe(true);
+    let s = mget();
+    expect(s.error).toBeNull();
+    expect(s.format).toBe('scene3d');
+    expect(s.scene.summary).toMatchObject({
+      format: 'cosprite/scene3d@1', units: 'm', name: 'Test scene', ok: true, distance: 0,
+      counts: { instances: 3, visible: 2, hidden: 1, collision: 2, lods: 2, lodGroups: 1, triangles: 24, vertices: 48 },
+    });
+    expect(s.scene.summary.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(s.scene.summary.bounds.max).toEqual([3.5, 1, 0.5]);
+    expect(s.scene.summary.errors).toEqual([]);
+    expect(s.scene.summary.instances[0]).toMatchObject({ id: 'a', modelRef: 'models/cube.glb', lodId: 'a_near', visible: true, triangles: 12 });
+    expect(s.scene.summary.instances[1]).toMatchObject({ id: 'b', modelRef: 'models/cube.glb', lodId: null, visible: true, triangles: 12 });
+    expect(s.scene.summary.instances[2]).toMatchObject({ id: 'hidden', visible: false });
+    expect(s.scene.summary.lodSelections).toEqual([
+      { instance: 'a', lod: 'a_near', model: 'models/cube.glb', maxDistance: 10 },
+    ]);
+    // Hidden instance at x=10 is skipped; visible instances keep their transforms.
+    expect(s.model.primitives).toHaveLength(2);
+    expect(s.model.nodes.map((n) => n.name)).toEqual(['Cube A', 'Cube B', 'Hidden cube']);
+    expect(s.model.stats.triangles).toBe(24);
+
+    // A view distance inside the same LOD level keeps the composed model and selection.
+    const before = s.model;
+    setSceneViewDistance(5);
+    expect(mget().model).toBe(before);
+
+    // A farther view distance selects the low-detail LOD for instance a.
+    setSceneViewDistance(11);
+    s = mget();
+    expect(s.scene.summary.distance).toBe(11);
+    expect(s.scene.summary.lodSelections).toEqual([
+      { instance: 'a', lod: 'a_far', model: 'models/low.glb', maxDistance: null },
+    ]);
+    expect(s.scene.summary.instances[0]).toMatchObject({ lodId: 'a_far', modelRef: 'models/low.glb', triangles: 10 });
+    expect(s.scene.summary.counts).toMatchObject({ triangles: 22, vertices: 44 });
+    expect(s.model.primitives).toHaveLength(2);
+    expect(s.model.stats.triangles).toBe(22);
+    expect(s.scene.summary.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(s.scene.summary.bounds.max).toEqual([3.5, 1, 0.5]);
+
+    // The existing 3D view still opens glTF files unchanged after a scene.
+    served.set('models/plain.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/plain.glb')).toBe(true);
+    expect(mget().format).toBe('glb');
+    expect(mget().scene).toBeNull();
+  });
+
+  it('resolves rigs relative to the scene folder and reports a missing rig clearly', async () => {
+    served.set('scenes/models/bar.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('scenes/models/bar.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
+    served.set('scenes/rig.scene3d.json', {
+      text: JSON.stringify({
+        format: 'cosprite/scene3d@1',
+        instances: [{ id: 'bar', model: 'models/bar.glb', rig: 'models/bar.rig3d.json' }],
+      }),
+    });
+    const good = await loadSceneFile('scenes/rig.scene3d.json');
+    expect(good.summary.ok).toBe(true);
+    expect(good.summary.instances[0]).toMatchObject({ id: 'bar', rig: 'models/bar.rig3d.json', modelRef: 'models/bar.glb' });
+
+    served.delete('scenes/models/bar.rig3d.json');
+    const missing = await loadSceneFile('scenes/rig.scene3d.json');
+    expect(missing.summary.ok).toBe(false);
+    const issue = missing.summary.errors.find((e) => e.code === 'missing-rig');
+    expect(issue).toBeTruthy();
+    expect(issue.path).toBe('instances[0].rig');
+    expect(issue.message).toBe('instance "bar" references missing rig "models/bar.rig3d.json"');
+  });
+
+  it('reports missing and escaping model references with clear messages and no unsafe fetch', async () => {
+    served.set('scenes/models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    served.set('scenes/broken.scene3d.json', {
+      text: JSON.stringify({
+        format: 'cosprite/scene3d@1',
+        instances: [
+          { id: 'ok', model: 'models/cube.glb' },
+          { id: 'gone', model: 'models/missing.glb' },
+          { id: 'escape', model: '../outside.glb' },
+        ],
+      }),
+    });
+    expect(await openModel('scenes/broken.scene3d.json')).toBe(true);
+    const s = mget();
+    expect(s.error).toBeNull();
+    expect(s.scene.summary.ok).toBe(false);
+    expect(s.scene.summary.counts).toMatchObject({ instances: 3, visible: 3, triangles: 12 });
+    expect(s.scene.summary.errors.map((e) => e.code)).toEqual(expect.arrayContaining(['missing-model', 'escaping-ref']));
+    const missing = s.scene.summary.errors.find((e) => e.code === 'missing-model');
+    expect(missing.message).toBe('instance "gone" references missing model "models/missing.glb"');
+    const escape = s.scene.summary.errors.find((e) => e.code === 'escaping-ref');
+    expect(escape.message).toBe('instance "escape" reference escapes its folder: ../outside.glb');
+    // The valid instance still renders; the bad references never reached the file API.
+    expect(s.model.primitives).toHaveLength(1);
+    const fetched = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(fetched.some((url) => url.includes('outside.glb'))).toBe(false);
+    expect(fetched.some((url) => url.includes('missing.glb'))).toBe(true);
+
+    // A scene with only bad references opens with an empty composition and errors listed.
+    served.set('scenes/gone.scene3d.json', {
+      text: JSON.stringify({ format: 'cosprite/scene3d@1', instances: [{ id: 'x', model: 'models/missing.glb' }] }),
+    });
+    expect(await openModel('scenes/gone.scene3d.json')).toBe(true);
+    expect(mget().scene.summary.ok).toBe(false);
+    expect(mget().model.primitives).toEqual([]);
+  });
+
+  it('rejects a malformed scene document with the parser error message', async () => {
+    served.set('scenes/notascene.scene3d.json', { text: '{"format":"cosprite/scene@1"}' });
+    await expect(loadSceneFile('scenes/notascene.scene3d.json')).rejects.toThrow(/expected format "cosprite\/scene3d@1"/);
+    expect(await openModel('scenes/notascene.scene3d.json')).toBe(false);
+    expect(mget().error).toMatch(/expected format/);
+    expect(mget().scene).toBeNull();
   });
 });

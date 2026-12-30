@@ -25,7 +25,7 @@ import ModelCanvas from './model3d/ModelCanvas';
 import ModelInspector from './model3d/ModelInspector';
 import { ModelToolbar } from './model3d/ModelToolbar';
 import ModelTimeline from './model3d/ModelTimeline';
-import { useM, saveModel } from './model3d/mstore';
+import { useM, mget, saveModel } from './model3d/mstore';
 
 const TOOL_KEYS: Record<string, Tool> = { b: 'pencil', p: 'pencil', e: 'eraser', g: 'fill', l: 'line', u: 'rect', o: 'ellipse', i: 'picker', m: 'select', v: 'move', h: 'hand' };
 
@@ -81,7 +81,12 @@ export default function App() {
       if (isTyping(e)) return;
       if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
       if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } })); return; }
+      if (mod && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (s.view === 'model' && mget().format === 'scene3d') { set({ toast: { text: '3D scenes are read-only in the editor', id: Date.now() } }); return; }
+        (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } }));
+        return;
+      }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'e') { e.preventDefault(); if (s.view === 'sprite') exportDialog(); if (s.view === 'vector') exportVectorDialog(); return; }
       if (e.key === 'Tab' && !mod) { e.preventDefault(); setHidden((h) => !h); return; }
       if (e.key === '?') { shortcutsDialog(); return; }
@@ -154,7 +159,7 @@ export default function App() {
                   {booted && booted !== 'ok' ? <><I.closeCircle size={36} /><h2>Can’t reach the cosprite server</h2><p className="muted">{booted}</p></> : <>
                     {view === 'model' ? <I.cube size={36} /> : <I.sprite size={36} />}
                     <h2>{view === 'sprite' ? 'Open or create a sprite' : view === 'vector' ? 'Open or create a vector drawing' : view === 'model' ? 'Open a 3D model' : 'Open or create a scene'}</h2>
-                    <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets, or drop a .glb or .gltf model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
+                    <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets to pick a .glb, .gltf or .scene3d.json file, or drop a .glb or .gltf model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
                       <button className="btn" onClick={() => toggleBottom('assets', true)}>Browse assets</button>
                       {view !== 'model' && <button className="btn primary" onClick={() => newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite')}>New {view === 'vector' ? 'drawing' : view}</button>}

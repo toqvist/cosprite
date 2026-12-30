@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, bytesToBase64, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
+import { api, bytesToBase64, isGltfPath, isScene3dPath, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
 import { parseSprite, stringifySprite, fromHex, createSprite, createScene } from '../shared/spritefmt.js';
 import type { SpriteDoc, Rect } from './lib/ops';
 import { withCel } from './lib/ops';
@@ -154,7 +154,7 @@ export async function openPath(path: string) {
   if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) return openImage(path);
   if (path.endsWith('.sprite.json')) return openSprite(path);
   if (path.endsWith('.scene.json')) return openScene(path);
-  if (/\.(glb|gltf)$/i.test(path)) { await openModel(path); setView('model'); return; }
+  if (isScene3dPath(path) || isGltfPath(path)) { await openModel(path); setView('model'); return; }
   const side = path.match(/^(.*)\.(rig3d|anim3d)\.json$/i);
   if (side) {
     const files = flatten(get().tree).map((n) => n.path);
@@ -207,8 +207,11 @@ export async function onFsEvent(ev: { event: string; path: string }) {
   if (['add', 'unlink', 'addDir', 'unlinkDir'].includes(ev.event)) refreshTree();
   else if (ev.event === 'change') refreshTree();
   if (ev.event === 'unlink' || ev.event === 'unlinkDir') return;
-  if (/\.(glb|gltf)$/i.test(ev.path)) {
-    if (await onModelFs(ev.path)) { set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } })); toast('Model updated on disk. ⌘Z to undo the change.'); }
+  if (isScene3dPath(ev.path) || isGltfPath(ev.path)) {
+    if (await onModelFs(ev.path)) {
+      set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } }));
+      toast(isScene3dPath(ev.path) || mget().format === 'scene3d' ? 'Scene updated on disk.' : 'Model updated on disk. ⌘Z to undo the change.');
+    }
     return;
   }
   if (/\.(rig3d|anim3d)\.json$/i.test(ev.path)) {

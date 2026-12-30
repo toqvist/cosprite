@@ -7,6 +7,9 @@ import * as rig3dClips from '../../shared/rig3d/clips.js';
 import * as rig3dEvaluate from '../../shared/rig3d/evaluate.js';
 import * as rig3dAnalyze from '../../shared/rig3d/analyze.js';
 import * as rig3dMath from '../../shared/rig3d/math.js';
+import * as scene3dModel from '../../shared/scene3d/model.js';
+import * as scene3dLod from '../../shared/scene3d/lod.js';
+import * as scene3dCollision from '../../shared/scene3d/collision.js';
 
 export const GL: any = gltf;
 export const MM: any = model;
@@ -16,6 +19,9 @@ export const R3C: any = rig3dClips;
 export const R3E: any = rig3dEvaluate;
 export const R3A: any = rig3dAnalyze;
 export const R3M: any = rig3dMath;
+export const S3: any = scene3dModel;
+export const S3L: any = scene3dLod;
+export const S3C: any = scene3dCollision;
 
 export interface Bounds {
   min: [number, number, number];

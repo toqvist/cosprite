@@ -10,7 +10,7 @@ import { addRef, useAgents } from '../agentStore';
 import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
-import { ASSET_KINDS } from '../lib/api';
+import { ASSET_KINDS, isGltfPath, isScene3dPath, opensIn3DView } from '../lib/api';
 import { sheetImportDialog, generateInChat } from './Generate';
 
 export function addSpriteToScene(path: string, x?: number, y?: number) {
@@ -158,8 +158,8 @@ function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
           const add = !!(e.shiftKey || e.metaKey || e.ctrlKey);
           addRef(n.path, false, add);
           if (add) return; // multi-select only collects references
-          if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json') || (n.kind === 'model' && /\.(glb|gltf)$/i.test(n.path))) { openPath(n.path); onOpen(); }
-          else previewAsset(n.path, n.kind); // everything else opens in its preview
+          if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json') || (n.kind === 'model' && isGltfPath(n.path))) { openPath(n.path); onOpen(); }
+          else previewAsset(n.path, n.kind); // 3D scenes and everything else open in their preview
         };
         return (
           <div key={n.path + (t || '')} className={'acard ' + ((view === 'sprite' ? spritePath : view === 'vector' ? vpath : view === 'model' ? mpath : view === 'image' ? imagePath : scenePath) === n.path ? 'sel ' : '') + (refs.includes(n.path) ? 'ref ' : '') + (t && Date.now() - t < 3000 ? 'touched' : '')} title={n.path}
@@ -172,8 +172,8 @@ function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
             <div className={'athumb ' + (n.kind === 'audio' || n.kind === 'tracker' ? 'sound' : ['text', 'code', 'font', 'model', 'tilemap', 'palette'].includes(n.kind || '') ? 'plain' : 'checker')}>
               <AssetThumb path={n.path} kind={n.kind} />
             </div>
-            <span className="aname">{n.name.replace(/\.(sprite|scene|vector)\.json$/, '')}</span>
-            <span className="akind">{KIND_NAME[n.kind || 'file']}{['audio', 'font', 'model', 'text', 'code', 'tilemap', 'palette'].includes(n.kind || '') ? ' · ' + n.name.split('.').pop() : ''}</span>
+            <span className="aname">{n.name.replace(/\.(sprite|scene3d|scene|vector)\.json$/, '')}</span>
+            <span className="akind">{n.kind === 'model' && isScene3dPath(n.path) ? '3D scene' : KIND_NAME[n.kind || 'file']}{['audio', 'font', 'model', 'text', 'code', 'tilemap', 'palette'].includes(n.kind || '') ? ' · ' + n.name.split('.').pop() : ''}</span>
           </div>
         );
       })}
@@ -183,9 +183,9 @@ function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
 
 function fileMenu(e: React.MouseEvent, n: TreeNode) {
   e.preventDefault();
-  const ext = n.name.match(/(\.sprite\.json|\.scene\.json|\.[a-z0-9]+)$/i)?.[0] || '';
+  const ext = n.name.match(/(\.sprite\.json|\.scene3d\.json|\.scene\.json|\.[a-z0-9]+)$/i)?.[0] || '';
   openMenu(e, [
-    ...(n.kind === 'sprite' || n.kind === 'scene' || n.path.endsWith('.vector.json') || (n.kind === 'model' && /\.(glb|gltf)$/i.test(n.path)) ? [{ label: 'Open', onClick: () => openPath(n.path) }] : []),
+    ...(n.kind === 'sprite' || n.kind === 'scene' || n.path.endsWith('.vector.json') || (n.kind === 'model' && opensIn3DView(n.path)) ? [{ label: 'Open', onClick: () => openPath(n.path) }] : []),
     ...(n.kind === 'sprite' ? [{ label: 'Add to current scene', onClick: () => { addSpriteToScene(n.path); setView('scene'); } }] : []),
     ...(n.kind === 'aseprite' ? [{ label: 'Import as sprite', onClick: async () => { const r = await api.post<{ path: string }>('/api/import-aseprite', { path: n.path }); await refreshTree(); openPath(r.path); } }] : []),
     ...(n.kind !== 'sprite' && n.kind !== 'scene' ? [{ label: 'Preview', onClick: () => previewAsset(n.path, n.kind) }] : []),

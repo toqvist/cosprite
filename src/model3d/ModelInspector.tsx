@@ -52,6 +52,11 @@ export function runRigAnalysis(model: any, rig: any, anim: any, clipId: string |
 }
 
 export default function ModelInspector() {
+  const scene = useM((s) => s.scene);
+  return scene ? <SceneInspector /> : <GltfModelInspector />;
+}
+
+function GltfModelInspector() {
   const doc = useM((s) => s.doc);
   const model = useM((s) => s.model) as MeshModel | null;
   const sel = useM((s) => s.sel);
@@ -224,6 +229,60 @@ function RigCheckCard({ model, rig }: { model: MeshModel; rig: any }) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function SceneInspector() {
+  const scene = useM((s) => s.scene);
+  const sel = useM((s) => s.sel);
+  if (!scene) return null;
+  const summary = scene.summary;
+  const b = summary.bounds;
+  const c = summary.counts;
+  return (
+    <div className="side mside">
+      <div className="card grow">
+        <div className="card-h">{summary.name || 'Scene'}<span className="grow" /><span className="faint mono">{summary.units}</span></div>
+        <div className="scroll">
+          <div className="section">
+            <div className="section-t">Scene</div>
+            <div className="row"><label>Instances</label><span className="mono">{c.instances}</span><span className="faint">·</span><span className="faint">{c.visible} visible</span>{c.hidden > 0 && <><span className="faint">·</span><span className="faint">{c.hidden} hidden</span></>}</div>
+            <div className="row"><label>Triangles</label><span className="mono">{c.triangles.toLocaleString()}</span></div>
+            <div className="row"><label>Size</label><span className="mono">{b ? fmtVec(b.size) : '—'}</span></div>
+            <div className="row"><label>Bounds</label><span className="mono">{b ? `(${fmtVec(b.min, 2)}) → (${fmtVec(b.max, 2)})` : '—'}</span></div>
+            <div className="row"><label>Collision</label><span className="mono">{c.collision}</span></div>
+            <div className="row"><label>LODs</label><span className="mono">{c.lods}</span>{c.lodGroups > 0 && <><span className="faint">·</span><span className="faint">{c.lodGroups} group{c.lodGroups === 1 ? '' : 's'}</span></>}</div>
+          </div>
+          <div className="section">
+            <div className="section-t">Instances<span className="grow" /><span className="faint">{c.visible} visible</span></div>
+            <div className="layer-list">
+              {summary.instances.map((inst, i) => (
+                <div key={inst.id + ':' + i} className={'layer-row mrow ' + (sel.includes(i) ? 'sel' : '')}
+                  onClick={() => mset({ sel: sel.includes(i) ? [] : [i] })} title={inst.model}>
+                  <span className="vicon">{inst.visible ? <I.cube size={14} /> : <span className="dot" style={{ background: 'var(--faint)' }} />}</span>
+                  <span className="lname">{inst.name || inst.id}</span>
+                  {!inst.visible && <span className="vtag">hidden</span>}
+                  {inst.lodId && <span className="vtag">{inst.lodId}</span>}
+                </div>
+              ))}
+              {!summary.instances.length && <div className="faint" style={{ padding: '8px 12px' }}>No instances</div>}
+            </div>
+          </div>
+          <div className="section">
+            <div className="section-t">Checks<span className="grow" />
+              <span className={summary.ok ? 'faint' : 'mono'} style={summary.ok ? undefined : { color: 'var(--danger)' }}>
+                {summary.ok ? (summary.warnings.length ? `${summary.warnings.length} warning${summary.warnings.length === 1 ? '' : 's'}` : 'Passed') : `${summary.errors.length} error${summary.errors.length === 1 ? '' : 's'}`}
+              </span>
+            </div>
+            <div className="vreport">
+              {summary.ok && summary.warnings.length === 0 && <div className="ok">No problems found.</div>}
+              {summary.errors.map((e, i) => <div key={'e' + i} className="w error"><b className="mono">{e.code}</b> {e.message}</div>)}
+              {summary.warnings.map((w, i) => <div key={'w' + i} className="w warn"><b className="mono">{w.code}</b> {w.message}</div>)}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

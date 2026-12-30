@@ -42,7 +42,7 @@ export function resolveRelPath(basePath: string, uri: string): string {
   return parts.join('/');
 }
 
-async function fetchBytes(path: string): Promise<Uint8Array> {
+export async function fetchBytes(path: string): Promise<Uint8Array> {
   const res = await fetch(api.fileUrl(path, Date.now()));
   if (!res.ok) {
     let msg = res.statusText;
@@ -64,11 +64,11 @@ async function fetchExternalImages(path: string, doc: GltfDoc): Promise<Record<s
 }
 
 /** Read a model from the project and parse it into the shared normalised model. */
-export async function loadModelFile(path: string): Promise<LoadedModelFile> {
+export async function loadModelFile(path: string, preloaded?: Uint8Array): Promise<LoadedModelFile> {
   const format = modelFormat(path);
   if (!format) throw new Error(`only .glb and .gltf models open in the 3D tab (got ${path.split('/').pop()})`);
   if (format === 'glb') {
-    const bytes = await fetchBytes(path);
+    const bytes = preloaded || await fetchBytes(path);
     const savedText = bytesToBase64(bytes);
     const doc = GL.parseMesh(bytes).json as GltfDoc;
     // GLBs can reference sibling images by relative URI instead of embedding them.
@@ -76,7 +76,7 @@ export async function loadModelFile(path: string): Promise<LoadedModelFile> {
     const model = MM.loadMesh(bytes, { images }) as MeshModel;
     return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
   }
-  const text = await api.read(path);
+  const text = preloaded ? new TextDecoder().decode(preloaded) : await api.read(path);
   const doc = GL.parseMesh(text).json as GltfDoc;
   const external: Record<string, Uint8Array> = {};
   for (const def of doc.buffers || []) {

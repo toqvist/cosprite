@@ -4,8 +4,10 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { api } from './api';
+import { api, isScene3dPath } from './api';
 import { readVox } from './formats';
+import { formatSceneErrors, loadSceneFile } from '../model3d/scene';
+import { buildTHREEScene, createTextureCache } from '../model3d/load';
 
 export type ViewName = 'persp' | 'front' | 'right' | 'back' | 'left';
 
@@ -104,6 +106,8 @@ export interface Viewer {
   gridVisible: boolean;
   axesVisible: boolean;
   onPick?: (hit: PickHit | null, shift: boolean) => void;
+  /** Called when the camera's distance to the orbit target changes (for camera-driven LOD selection). */
+  onCameraChange?: (distance: number) => void;
   setContent(object: THREE.Object3D | null, opts?: { bounds?: { min: number[]; max: number[] } | null; frame?: boolean }): void;
   setView(view: ViewName): void;
   setWireframe(on: boolean): void;
@@ -307,13 +311,24 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
   renderer.domElement.addEventListener('pointerdown', onDown);
   renderer.domElement.addEventListener('pointerup', onUp);
 
-  const loop = () => { controls.update(); renderer.render(scene, camera); raf = requestAnimationFrame(loop); };
+  let lastDistance = -1;
+  const loop = () => {
+    controls.update();
+    const distance = controls.target.distanceTo(camera.position);
+    if (Math.abs(distance - lastDistance) > 1e-4) {
+      lastDistance = distance;
+      viewer.onCameraChange?.(distance);
+    }
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(loop);
+  };
   loop();
   return viewer;
 }
 
 /** Preview dialog model viewer (glTF, OBJ, MagicaVoxel) with slow auto-rotation until touched. */
 export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: string) => void): Promise<() => void> {
+  if (isScene3dPath(path)) throw new Error('scene3d files open with the scene preview');
   const viewer = createViewer(host, { autoRotate: true });
   const ext = path.split('.').pop()!.toLowerCase();
   let obj: THREE.Object3D;
@@ -357,4 +372,26 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
   const pump = () => { tick(); tickRaf = requestAnimationFrame(pump); };
   pump();
   return () => { cancelAnimationFrame(tickRaf); viewer.dispose(); };
+}
+
+/** Preview a .scene3d.json prefab: assembled visible instances with transforms and LOD selection. */
+export async function mountScene3d(host: HTMLElement, path: string, onInfo?: (s: string) => void): Promise<() => void> {
+  const loaded = await loadSceneFile(path, { distance: 0 });
+  if (loaded.summary.errors.length) throw new Error(formatSceneErrors(loaded.summary.errors));
+  if (!loaded.composed.primitives.length) throw new Error('This scene has no visible instances to show.');
+  const viewer = createViewer(host, { autoRotate: true });
+  const cache = createTextureCache();
+  try {
+    const { object, bounds } = await buildTHREEScene(loaded.composed, { textures: true, textureCache: cache });
+    viewer.setContent(object, { bounds: bounds || undefined, frame: true });
+  } catch (e) {
+    cache.dispose();
+    viewer.dispose();
+    throw e;
+  }
+  const s = loaded.summary;
+  const size = loaded.composed.bounds?.size;
+  const dims = size ? ` · ${size[0].toFixed(2)} × ${size[1].toFixed(2)} × ${size[2].toFixed(2)}` : '';
+  onInfo?.(`${s.counts.visible} instance${s.counts.visible === 1 ? '' : 's'} · ${s.counts.triangles.toLocaleString()} triangles${dims}`);
+  return () => { cache.dispose(); viewer.dispose(); };
 }

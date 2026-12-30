@@ -3,7 +3,7 @@
 // an on-canvas transform gizmo for the move, rotate and scale tools.
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection,
+  useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection, setSceneViewDistance,
 } from './mstore';
 import { GL, MM } from './lib';
 import { createTextureCache } from './load';
@@ -18,6 +18,8 @@ export default function ModelCanvas() {
   const error = useM((s) => s.error);
   const tool = useM((s) => s.tool);
   const sel = useM((s) => s.sel);
+  const scene = useM((s) => s.scene);
+  const format = useM((s) => s.format);
   const view = useM((s) => s.view);
   const wireframe = useM((s) => s.wireframe);
   const textures = useM((s) => s.textures);
@@ -64,6 +66,9 @@ export default function ModelCanvas() {
         const n = hit.nodeIndex as number;
         mset({ sel: shift ? (st.sel.includes(n) ? st.sel.filter((x) => x !== n) : [...st.sel, n]) : [n] });
       };
+      viewer.onCameraChange = (distance: number) => {
+        if (mget().format === 'scene3d') setSceneViewDistance(distance);
+      };
       const st = mget();
       viewer.setGrid(st.grid);
       viewer.setAxes(st.axes);
@@ -85,7 +90,7 @@ export default function ModelCanvas() {
   // TransformControls. Each drag edits the live model without history and commits one step.
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !doc) return;
+    if (!viewer || !doc || format === 'scene3d') return;
     let cancelled = false;
     let THREE: any = null;
     let controls: any = null;
@@ -176,7 +181,7 @@ export default function ModelCanvas() {
       if (tcRef.current === controls) tcRef.current = null;
       if (proxyRef.current === proxy) proxyRef.current = null;
     };
-  }, [ready, path, !!doc]);
+  }, [ready, path, !!doc, format]);
 
   const syncGizmo = () => {
     const controls = tcRef.current;
@@ -263,7 +268,7 @@ export default function ModelCanvas() {
       <div className="empty model-error">
         <div>
           <I.closeCircle size={36} />
-          <h2>Can’t open this model</h2>
+          <h2>Can’t open this {format === 'scene3d' ? 'scene' : 'model'}</h2>
           <p className="muted">{error}</p>
         </div>
       </div>
@@ -280,9 +285,28 @@ export default function ModelCanvas() {
       </div>
     );
   }
+  const sceneErrors = scene?.summary.errors || [];
+  if (scene && !model?.primitives?.length && sceneErrors.length) {
+    return (
+      <div className="empty model-error">
+        <div>
+          <I.closeCircle size={36} />
+          <h2>Can’t assemble this scene</h2>
+          <p className="muted">{sceneErrors.map((e) => e.message).join('\n')}</p>
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="model-stage" ref={host}>
-      {!ready && <span className="model-hint">Loading 3D view…</span>}
-    </div>
+    <>
+      <div className="model-stage" ref={host}>
+        {!ready && <span className="model-hint">Loading 3D view…</span>}
+      </div>
+      {sceneErrors.length > 0 && (
+        <div className="model-scene-errors" role="alert">
+          {sceneErrors.map((e, i) => <div key={i}><b className="mono">{e.code}</b> {e.message}</div>)}
+        </div>
+      )}
+    </>
   );
 }

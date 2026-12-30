@@ -1,4 +1,5 @@
-// Node-side rasterising for vector documents: SVG -> PNG (resvg), frames -> MP4 (ffmpeg) or GIF.
+// Node-side rasterising: SVG -> PNG (resvg), and frame sequences (SVG or raw RGBA) -> PNG
+// frames, animated GIF (gifenc) or MP4 (ffmpeg).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -25,8 +26,65 @@ export async function svgToRGBA(svg, opts = {}) {
   return { width: img.width, height: img.height, data: img.data };
 }
 
+const NO_FFMPEG_MP4 = 'MP4 needs ffmpeg on PATH; render a .gif or a PNG folder (out/) instead';
+
 export function hasFfmpeg() {
   try { return spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0; } catch { return false; }
+}
+
+function pngFromRgba({ width, height, data }) {
+  if (!(width > 0) || !(height > 0) || !data || data.length !== width * height * 4) {
+    throw new Error('frame must carry width * height * 4 RGBA bytes');
+  }
+  const bytes = data instanceof Uint8Array ? data : Uint8Array.from(data);
+  const png = new PNG({ width, height });
+  png.data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return PNG.sync.write(png);
+}
+
+/** Encode one raw RGBA frame ({ width, height, data }) as PNG bytes. */
+export function encodeRgbaPng(frame) { return pngFromRgba(frame); }
+
+function gifBytes(data) {
+  const bytes = data instanceof Uint8Array ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : Uint8Array.from(data);
+  // gifenc addresses pixels through the whole backing buffer, ignoring byteOffset and length.
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+}
+
+async function writeGif(out, count, frameAt, { fps = 24, transparent = false } = {}) {
+  // gifenc's Node entry is CommonJS (default export), while browsers/Vite see its named ESM exports.
+  const mod = await import('gifenc');
+  const { GIFEncoder, quantize, applyPalette } = mod.GIFEncoder ? mod : (mod.default || {});
+  const gif = GIFEncoder();
+  const format = transparent ? 'rgba4444' : 'rgb565';
+  const delay = Math.round(1000 / fps);
+  for (let i = 0; i < count; i++) {
+    const { width, height, data } = await frameAt(i);
+    const raw = gifBytes(data);
+    const palette = quantize(raw, 256, transparent ? { format, oneBitAlpha: true } : { format });
+    const index = applyPalette(raw, palette, format);
+    const transparentIndex = transparent ? palette.findIndex((p) => p.length >= 4 && p[3] === 0) : -1;
+    gif.writeFrame(index, width, height, {
+      palette, delay,
+      ...(transparentIndex >= 0 ? { transparent: true, transparentIndex, dispose: 2 } : {}),
+    });
+  }
+  gif.finish();
+  fs.writeFileSync(out, Buffer.from(gif.bytes()));
+  return out;
+}
+
+async function writeMp4(out, count, framePngAt, { fps = 24, crf = 18 } = {}) {
+  if (!hasFfmpeg()) throw new Error(NO_FFMPEG_MP4);
+  const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'png', '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', String(crf), '-preset', 'medium', '-movflags', '+faststart', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', out];
+  const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
+  const done = new Promise((resolve, reject) => { ff.on('error', reject); ff.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error('ffmpeg exited with ' + code)))); });
+  for (let i = 0; i < count; i++) {
+    const png = await framePngAt(i);
+    if (!ff.stdin.write(Buffer.from(png))) await new Promise((r) => ff.stdin.once('drain', r));
+  }
+  ff.stdin.end();
+  return done;
 }
 
 /**
@@ -42,27 +100,34 @@ export async function encodeFrames(out, count, frameAt, opts = {}) {
     return out;
   }
   if (out.toLowerCase().endsWith('.gif')) {
-    const { GIFEncoder, quantize, applyPalette } = await import('gifenc');
-    const gif = GIFEncoder();
+    return writeGif(out, count, (i) => svgToRGBA(frameAt(i), opts), { fps });
+  }
+  return writeMp4(out, count, (i) => svgToPng(frameAt(i), opts), { fps, crf: opts.crf });
+}
+
+/**
+ * Encode raw RGBA frames (`frameAt(i)` -> { width, height, data }) as a PNG folder (ending in /
+ * or opts.folder), an animated GIF via gifenc, or an MP4 via ffmpeg. Returns the written path.
+ */
+export async function encodeRgbaFrames(out, count, frameAt, opts = {}) {
+  const fps = opts.fps || 24;
+  const folder = opts.folder === true || out.endsWith('/') || out.endsWith(path.sep) || (fs.existsSync(out) && fs.statSync(out).isDirectory());
+  if (folder) {
+    fs.mkdirSync(out, { recursive: true });
     for (let i = 0; i < count; i++) {
-      const { width, height, data } = await svgToRGBA(frameAt(i), opts);
-      const palette = quantize(data, 256);
-      gif.writeFrame(applyPalette(data, palette), width, height, { palette, delay: Math.round(1000 / fps) });
+      const frame = await frameAt(i);
+      fs.writeFileSync(path.join(out, `frame_${String(i).padStart(4, '0')}.png`), encodeRgbaPng(frame));
     }
-    gif.finish();
-    fs.writeFileSync(out, Buffer.from(gif.bytes()));
     return out;
   }
-  if (!hasFfmpeg()) throw new Error('MP4 needs ffmpeg on PATH; render a .gif or a PNG folder (out/) instead');
-  const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'png', '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', String(opts.crf ?? 18), '-preset', 'medium', '-movflags', '+faststart', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', out];
-  const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
-  const done = new Promise((resolve, reject) => { ff.on('error', reject); ff.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error('ffmpeg exited with ' + code)))); });
-  for (let i = 0; i < count; i++) {
-    const png = await svgToPng(frameAt(i), opts);
-    if (!ff.stdin.write(Buffer.from(png))) await new Promise((r) => ff.stdin.once('drain', r));
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  if (out.toLowerCase().endsWith('.gif')) {
+    return writeGif(out, count, frameAt, { fps, transparent: !!opts.transparent });
   }
-  ff.stdin.end();
-  return done;
+  if (out.toLowerCase().endsWith('.mp4')) {
+    return writeMp4(out, count, async (i) => encodeRgbaPng(await frameAt(i)), { fps, crf: opts.crf });
+  }
+  throw new Error('unknown frame sequence output (use .gif, .mp4 or a PNG folder)');
 }
 
 /** Read a raster image as RGBA. PNG natively; other formats through ffmpeg when available. */

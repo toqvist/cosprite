@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { loadMesh } from '../shared/mesh/model.js';
@@ -21,6 +21,7 @@ import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evalu
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { applyOps } from '../shared/rig3d/api.js';
 import { quatRotate, eulerDegFromQuat } from '../shared/rig3d/math.js';
+import { renderFourView } from '../shared/mesh/render.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, '..', 'bin', 'rig3d.mjs');
@@ -49,6 +50,42 @@ function chainRig({ ik = [], constraints = [] } = {}) {
     controls: [],
     meta: {},
   };
+}
+let ffmpegAvailable = true;
+try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); } catch { ffmpegAvailable = false; }
+
+/** Minimal GIF89a block reader: canvas size, frame count, delays and whether any frame is transparent. */
+function readGif(buf) {
+  expect(buf.subarray(0, 6).toString('ascii')).toBe('GIF89a');
+  const width = buf.readUInt16LE(6), height = buf.readUInt16LE(8);
+  const packed = buf[10];
+  let p = 13;
+  if (packed & 0x80) p += 3 * (1 << ((packed & 7) + 1));
+  const skipBlocks = () => { for (;;) { const n = buf[p++]; if (n === 0) break; p += n; } };
+  const delays = [];
+  let frames = 0, transparent = false;
+  while (p < buf.length) {
+    const marker = buf[p++];
+    if (marker === 0x3b) break;
+    if (marker === 0x21) {
+      const label = buf[p++];
+      if (label === 0xf9) {
+        const size = buf[p++];
+        if (buf[p] & 1) transparent = true;
+        delays.push(buf.readUInt16LE(p + 1) * 10);
+        p += size;
+        skipBlocks();
+      } else skipBlocks();
+    } else if (marker === 0x2c) {
+      frames++;
+      const imgPacked = buf[p + 8];
+      p += 9;
+      if (imgPacked & 0x80) p += 3 * (1 << ((imgPacked & 7) + 1));
+      p += 1;
+      skipBlocks();
+    } else throw new Error('unexpected GIF block 0x' + marker.toString(16));
+  }
+  return { width, height, frames, delays, transparent };
 }
 
 function writeProject(dir, opts = {}) {
@@ -723,6 +760,104 @@ describe('bin/rig3d.mjs CLI', () => {
     const rendered = runCli(['render', glb, out, '--clip', 'hold', '--size', '32']);
     expect(rendered.status).toBe(0);
     expect(fs.existsSync(out)).toBe(true);
+  });
+
+  it('renders a PNG frame folder from evaluated poses deterministically', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const outDir = path.join(dir, 'frames');
+    const res = runCli(['render', glb, outDir, '--clip', 'bend', '--from', '0', '--to', '2', '--size', '32']);
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe('');
+    const names = fs.readdirSync(outDir).sort();
+    expect(names).toEqual(['frame_0000.png', 'frame_0001.png', 'frame_0002.png']);
+    // The 90° bend clip evaluates to the same pose the shared evaluator gives; the front view
+    // matches renderFourView byte for byte when every frame has the same bounds.
+    const pose = evaluateFrame(modelOf(), barRig(), anim3d([bendClip()]), 'bend', 1).model;
+    const expected = renderFourView(pose, { size: 32, views: ['front'] });
+    for (const name of names) expect(fs.readFileSync(path.join(outDir, name)).equals(expected)).toBe(true);
+    // A folder given with a trailing slash writes the same deterministic bytes.
+    const outDir2 = path.join(dir, 'frames2');
+    const again = runCli(['render', glb, outDir2 + '/', '--clip', 'bend', '--from', '0', '--to', '2', '--size', '32']);
+    expect(again.status).toBe(0);
+    for (const name of names) expect(fs.readFileSync(path.join(outDir2, name)).equals(fs.readFileSync(path.join(outDir, name)))).toBe(true);
+    // Animation flags reach the shared renderer: white background and flat colours.
+    const whiteDir = path.join(dir, 'white');
+    const white = runCli(['render', glb, whiteDir, '--clip', 'bend', '--from', '0', '--to', '0', '--size', '32', '--background', '#ffffff', '--no-texture']);
+    expect(white.status).toBe(0);
+    const flat = renderFourView(pose, { size: 32, views: ['front'], background: '#ffffff', textures: false });
+    expect(fs.readFileSync(path.join(whiteDir, 'frame_0000.png')).equals(flat)).toBe(true);
+  });
+
+  it('collects loop frames deterministically: a looping clip omits the duplicate end frame', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const outDir = path.join(dir, 'spin');
+    const res = runCli(['render', glb, outDir, '--clip', 'spin', '--size', '16']);
+    expect(res.status).toBe(0);
+    const names = fs.readdirSync(outDir).sort();
+    expect(names.length).toBe(24);
+    expect(names[0]).toBe('frame_0000.png');
+    expect(names[23]).toBe('frame_0023.png');
+    // A full spin changes pose between frame 0 and frame 6 (quarter turn).
+    expect(fs.readFileSync(path.join(outDir, 'frame_0000.png')).equals(fs.readFileSync(path.join(outDir, 'frame_0006.png')))).toBe(false);
+    // An explicit range writes exactly the requested inclusive frames, deterministically.
+    const rangeDir = path.join(dir, 'range');
+    const rangeAgainDir = path.join(dir, 'range2');
+    const range = runCli(['render', glb, rangeDir, '--clip', 'spin', '--from', '2', '--to', '4', '--size', '16']);
+    const rangeAgain = runCli(['render', glb, rangeAgainDir, '--clip', 'spin', '--from', '2', '--to', '4', '--size', '16']);
+    expect(range.status).toBe(0);
+    expect(rangeAgain.status).toBe(0);
+    expect(fs.readdirSync(rangeDir).sort()).toEqual(['frame_0000.png', 'frame_0001.png', 'frame_0002.png']);
+    for (const name of fs.readdirSync(rangeDir)) {
+      expect(fs.readFileSync(path.join(rangeAgainDir, name)).equals(fs.readFileSync(path.join(rangeDir, name)))).toBe(true);
+    }
+    expect(fs.readFileSync(path.join(rangeDir, 'frame_0000.png')).equals(fs.readFileSync(path.join(rangeDir, 'frame_0001.png')))).toBe(false);
+  });
+
+  it('renders an animated GIF with gifenc without ffmpeg and writes it deterministically', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const emptyPath = path.join(dir, 'empty-path');
+    fs.mkdirSync(emptyPath);
+    const env = { ...process.env, PATH: emptyPath };
+    const outA = path.join(dir, 'spin.gif');
+    const outB = path.join(dir, 'spin2.gif');
+    const args = (out) => ['render', glb, out, '--clip', 'spin', '--from', '0', '--to', '3', '--size', '16', '--fps', '10'];
+    const a = spawnSync(process.execPath, [CLI, ...args(outA)], { encoding: 'utf8', env });
+    expect(a.status).toBe(0);
+    expect(a.stderr).toBe('');
+    const bufA = fs.readFileSync(outA);
+    expect(readGif(bufA)).toEqual({ width: 16, height: 16, frames: 4, delays: [100, 100, 100, 100], transparent: true });
+    const b = spawnSync(process.execPath, [CLI, ...args(outB)], { encoding: 'utf8', env });
+    expect(b.status).toBe(0);
+    expect(bufA.equals(fs.readFileSync(outB))).toBe(true);
+  });
+
+  it('renders an animated MP4 when ffmpeg is present and fails clearly without it', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const emptyPath = path.join(dir, 'empty-path');
+    fs.mkdirSync(emptyPath);
+    const missingOut = path.join(dir, 'missing.mp4');
+    const missing = spawnSync(process.execPath, [CLI, 'render', glb, missingOut, '--clip', 'spin', '--from', '0', '--to', '1', '--size', '16'], {
+      encoding: 'utf8', env: { ...process.env, PATH: emptyPath },
+    });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toMatch(/MP4 needs ffmpeg on PATH; render a \.gif or a PNG folder/);
+    expect(fs.existsSync(missingOut)).toBe(false);
+    if (!ffmpegAvailable) return;
+    const out = path.join(dir, 'spin.mp4');
+    const res = runCli(['render', glb, out, '--clip', 'spin', '--from', '0', '--to', '3', '--size', '32', '--fps', '12']);
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe('');
+    expect(fs.statSync(out).size).toBeGreaterThan(100);
+    const dec = spawnSync('ffmpeg', ['-v', 'error', '-i', out, '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'png', '-'], { maxBuffer: 1 << 24 });
+    expect(dec.status).toBe(0);
+    const frame = PNG.sync.read(dec.stdout);
+    expect([frame.width, frame.height]).toEqual([32, 32]);
+    const all = spawnSync('ffmpeg', ['-v', 'error', '-i', out, '-f', 'null', '-'], { encoding: 'utf8' });
+    expect(all.status).toBe(0);
   });
 
   it('fails clearly on a missing rig or malformed ops file', () => {

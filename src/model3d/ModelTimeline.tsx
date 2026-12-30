@@ -2,6 +2,7 @@
 import React, { useEffect } from 'react';
 import { useM, setClipId, setFrame, setPlaying, advanceFrame } from './mstore';
 import { I } from '../components/Icons';
+import { modelExportDialog } from './ModelToolbar';
 
 export default function ModelTimeline() {
   const anim = useM((s) => s.anim);
@@ -37,6 +38,7 @@ export default function ModelTimeline() {
         disabled={!clip} aria-label="Clip frame"
       />
       <span className="mono model-frame">{clip ? `${frame} / ${length}` : 'rest'}{clip?.loop ? ' · loop' : ''}</span>
+      <button className="ib" onClick={modelExportDialog} disabled={!clip} title={clip ? 'Render the active clip…' : 'Select a clip to render'} aria-label="Render the active clip"><I.export size={13} /></button>
     </div>
   );
 }

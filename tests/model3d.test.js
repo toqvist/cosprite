@@ -22,6 +22,8 @@ import {
   rigAddJoint, rigUpdateJoint, rigRenameJoint, rigDeleteJoint, rigAssignRole, rigRemoveRole,
   rigAutoRig, rigBindMesh, rigUnbindMesh, rigAddIK, rigUpdateIK, rigDeleteIK,
   rigAddConstraint, rigUpdateConstraint, rigDeleteConstraint, autoRigLandmarks,
+  sceneAddModel, sceneReplaceModel, sceneUpdateInstance, sceneDuplicateSelection,
+  sceneAddCollider, sceneUpdateCollider, sceneAddLod, sceneUpdateLod, sceneSetLodModel, sceneTransformSelection,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
 import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
@@ -1778,7 +1780,7 @@ describe('3D keyboard shortcuts', () => {
     expect(mget().frame).toBe(0);
   });
 
-  it('leaves state untouched for typing, dialog, modifier and global keys, and in read-only scenes', async () => {
+  it('leaves state untouched for typing, dialog, modifier and global keys, and when readOnly is set', async () => {
     served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
     expect(await openModel('models/cube.glb')).toBe(true);
     const nodes0 = mget().doc.nodes.length;
@@ -2032,5 +2034,268 @@ describe('3D rig authoring actions', () => {
     expect(mark).toBeTruthy();
     expect(Array.from(mark.geometry.attributes.position.array)).toEqual([0, 1, 0]);
     expect(createBoneOverlayObject(rig, pose, { selectedJoint: null }).getObjectByName('selected-joint')).toBeUndefined();
+  });
+});
+
+describe('3D scene composer: edit, save, reload, undo and live composition', () => {
+  const editScene = (extra = {}) => ({
+    format: 'cosprite/scene3d@1',
+    units: 'm',
+    instances: [
+      { id: 'a', name: 'Cube A', model: 'models/cube.glb', transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true },
+    ],
+    collision: [],
+    lods: [],
+    meta: { name: 'Edit scene' },
+    ...extra,
+  });
+
+  const seedScene = (scenePath = 'scenes/demo.scene3d.json', scene = editScene()) => {
+    served.set('scenes/models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    served.set('scenes/models/low.glb', { bytes: new Uint8Array(cubeGLB({ openBox: true })) });
+    served.set('assets/other.glb', { bytes: new Uint8Array(cubeGLB()) });
+    served.set(scenePath, { text: JSON.stringify(scene, null, 2) });
+  };
+
+  it('opens a scene, adds and places a model, edits collision and LODs, saves and reloads it', async () => {
+    seedScene();
+    expect(await openModel('scenes/demo.scene3d.json')).toBe(true);
+    expect(mget().scene.summary.ok).toBe(true);
+    expect(mget().scene.summary.counts.triangles).toBe(12);
+
+    expect(await sceneAddModel('scenes/models/low.glb')).toBe(true);
+    let s = mget();
+    expect(s.doc.instances.map((i) => i.id)).toEqual(['a', 'low']);
+    expect(s.doc.instances[1]).toEqual({
+      id: 'low', model: 'models/low.glb',
+      transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true,
+    });
+    expect(s.sel).toEqual([1]);
+    expect(s.past.length).toBe(1);
+    expect(s.saveState).toBe('dirty');
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.counts).toMatchObject({ instances: 2, triangles: 22 });
+    expect(s.model.primitives).toHaveLength(2);
+    expect(s.model.stats.triangles).toBe(22);
+
+    // Place and rotate the new model: the composed viewport bounds update immediately.
+    expect(sceneUpdateInstance(1, { transform: { p: [2, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2] } })).toBe(true);
+    s = mget();
+    expect(s.doc.instances[1].transform).toEqual({
+      p: [2, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [1, 1, 1],
+    });
+    expect(s.scene.summary.bounds.min[0]).toBeCloseTo(-0.5, 6);
+    expect(s.scene.summary.bounds.max[0]).toBeCloseTo(2.5, 6);
+    expect(s.model.bounds.max[0]).toBeCloseTo(2.5, 6);
+    expect(s.past.length).toBe(2);
+
+    // Add all three collision shapes; invalid values reach validateScene3d and clear on repair.
+    expect(sceneAddCollider('box', 1)).toBe(true);
+    expect(sceneUpdateCollider('low_box', { size: [2, 2, 2], center: [0, 1, 0] })).toBe(true);
+    expect(sceneAddCollider('sphere', 1)).toBe(true);
+    expect(sceneUpdateCollider('low_sphere', { radius: 0.75, center: [0, 1, 0] })).toBe(true);
+    expect(sceneAddCollider('convex', 1)).toBe(true);
+    expect(sceneUpdateCollider('low_convex', { points: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]] })).toBe(true);
+    s = mget();
+    expect(s.doc.collision).toEqual([
+      { id: 'low_box', instance: 'low', type: 'box', size: [2, 2, 2], center: [0, 1, 0] },
+      { id: 'low_sphere', instance: 'low', type: 'sphere', radius: 0.75, center: [0, 1, 0] },
+      { id: 'low_convex', instance: 'low', type: 'convex', points: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    ]);
+    expect(s.scene.summary.ok).toBe(true);
+    expect(sceneUpdateCollider('low_box', { size: [0, 2, 2] })).toBe(true);
+    s = mget();
+    expect(s.scene.summary.ok).toBe(false);
+    expect(s.scene.summary.errors).toEqual([expect.objectContaining({ code: 'bad-collider-size', path: 'collision[0].size' })]);
+    expect(sceneUpdateCollider('low_box', { size: [2, 2, 2] })).toBe(true);
+    expect(mget().scene.summary.ok).toBe(true);
+
+    // Add two LOD levels with distances and a replaced model, then check live LOD switching.
+    expect(sceneAddLod(1)).toBe(true);
+    expect(sceneUpdateLod('low_lod', { maxDistance: 8 })).toBe(true);
+    expect(sceneAddLod(1)).toBe(true);
+    expect(await sceneSetLodModel('low_lod_2', 'scenes/models/cube.glb')).toBe(true);
+    s = mget();
+    expect(s.doc.lods).toEqual([
+      { id: 'low_lod', instance: 'low', model: 'models/low.glb', maxDistance: 8 },
+      { id: 'low_lod_2', instance: 'low', model: 'models/cube.glb' },
+    ]);
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.lodSelections).toEqual([
+      { instance: 'low', lod: 'low_lod', model: 'models/low.glb', maxDistance: 8 },
+    ]);
+    expect(s.scene.summary.instances[1].lodId).toBe('low_lod');
+    expect(s.model.stats.triangles).toBe(22);
+    setSceneViewDistance(10);
+    s = mget();
+    expect(s.scene.summary.lodSelections).toEqual([
+      { instance: 'low', lod: 'low_lod_2', model: 'models/cube.glb', maxDistance: null },
+    ]);
+    expect(s.scene.summary.instances[1].lodId).toBe('low_lod_2');
+    expect(s.model.stats.triangles).toBe(24);
+    expect(sceneUpdateLod('low_lod', { maxDistance: 0 })).toBe(true);
+    s = mget();
+    expect(s.scene.summary.ok).toBe(false);
+    expect(s.scene.summary.errors).toEqual([expect.objectContaining({ code: 'bad-lod-distance', path: 'lods[0].maxDistance' })]);
+    expect(sceneUpdateLod('low_lod', { maxDistance: 8 })).toBe(true);
+    expect(mget().scene.summary.ok).toBe(true);
+
+    // Save writes the canonical .scene3d.json; reloading from it gives the same scene.
+    await saveModel();
+    expect(writes.length).toBe(1);
+    expect(writes[0].path).toBe('scenes/demo.scene3d.json');
+    const saved = JSON.parse(writes[0].content);
+    expect(saved.instances.map((i) => i.id)).toEqual(['a', 'low']);
+    expect(saved.instances[1]).toMatchObject({
+      id: 'low', model: 'models/low.glb',
+      transform: { p: [2, 0, 0], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [1, 1, 1] },
+    });
+    expect(saved.collision).toHaveLength(3);
+    expect(saved.lods).toEqual([
+      { id: 'low_lod', instance: 'low', model: 'models/low.glb', maxDistance: 8 },
+      { id: 'low_lod_2', instance: 'low', model: 'models/cube.glb' },
+    ]);
+    expect(mget().savedText).toBe(writes[0].content);
+    expect(mget().saveState).toBe('saved');
+
+    mset({ path: null, format: null, doc: null, model: null, scene: null, past: [], future: [], sel: [], savedText: '' });
+    expect(await openModel('scenes/demo.scene3d.json')).toBe(true);
+    s = mget();
+    expect(s.error).toBeNull();
+    expect(s.doc.instances.map((i) => i.id)).toEqual(['a', 'low']);
+    expect(s.doc.instances[1].transform.p).toEqual([2, 0, 0]);
+    expect(s.doc.collision).toHaveLength(3);
+    expect(s.doc.lods).toHaveLength(2);
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.errors).toEqual([]);
+    expect(s.scene.summary.bounds.max[0]).toBeCloseTo(2.5, 6);
+    expect(s.model.primitives).toHaveLength(2);
+    setSceneViewDistance(10);
+    expect(mget().scene.summary.lodSelections[0].lod).toBe('low_lod_2');
+    expect(mget().model.stats.triangles).toBe(24);
+  });
+
+  it('replaces and hides a model, follows reference rules, and undoes or redoes edits', async () => {
+    seedScene('scenes/replace.scene3d.json', editScene({ meta: { name: 'Replace scene' } }));
+    expect(await openModel('scenes/replace.scene3d.json')).toBe(true);
+    mset({ sel: [0] });
+
+    expect(await sceneReplaceModel('scenes/models/low.glb')).toBe(true);
+    let s = mget();
+    expect(s.doc.instances[0].model).toBe('models/low.glb');
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.instances[0].modelRef).toBe('models/low.glb');
+    expect(s.model.stats.triangles).toBe(10);
+    expect(s.past.length).toBe(1);
+
+    // A model outside the scene folder violates the reference rule and leaves the scene untouched.
+    const beforeReject = JSON.stringify(s.doc);
+    const fetchCount = fetchMock.mock.calls.length;
+    expect(await sceneReplaceModel('assets/other.glb')).toBe(false);
+    s = mget();
+    expect(JSON.stringify(s.doc)).toBe(beforeReject);
+    expect(s.past.length).toBe(1);
+    expect(fetchMock.mock.calls.length).toBe(fetchCount);
+
+    // Hiding updates the live composition; undo restores visibility, then the previous model.
+    expect(sceneUpdateInstance(0, { name: 'Low', visible: false })).toBe(true);
+    s = mget();
+    expect(s.doc.instances[0]).toMatchObject({ name: 'Low', visible: false, model: 'models/low.glb' });
+    expect(s.scene.summary.counts).toMatchObject({ instances: 1, visible: 0, hidden: 1, triangles: 0 });
+    expect(s.model.primitives).toHaveLength(0);
+    expect(s.past.length).toBe(2);
+
+    modelUndo();
+    s = mget();
+    expect(s.doc.instances[0]).toMatchObject({ model: 'models/low.glb', visible: true });
+    expect(s.doc.instances[0].name).toBe('Cube A');
+    expect(s.model.stats.triangles).toBe(10);
+    expect(s.future.length).toBe(1);
+
+    modelUndo();
+    s = mget();
+    expect(s.doc.instances[0].model).toBe('models/cube.glb');
+    expect(s.model.stats.triangles).toBe(12);
+    expect(s.past.length).toBe(0);
+
+    modelRedo();
+    s = mget();
+    expect(s.doc.instances[0].model).toBe('models/low.glb');
+    expect(s.model.stats.triangles).toBe(10);
+    expect(s.future.length).toBe(1);
+
+    await saveModel();
+    expect(writes.length).toBe(1);
+    expect(writes[0].path).toBe('scenes/replace.scene3d.json');
+    expect(JSON.parse(writes[0].content).instances[0].model).toBe('models/low.glb');
+    expect(mget().saveState).toBe('saved');
+  });
+
+  it('transforms selected instances live during a gesture, records one history entry and updates bounds', async () => {
+    seedScene('scenes/gesture.scene3d.json');
+    expect(await openModel('scenes/gesture.scene3d.json')).toBe(true);
+    expect(await sceneAddModel('scenes/models/low.glb')).toBe(true);
+    expect(mget().model.primitives).toHaveLength(2);
+
+    beginModelGesture();
+    const baseDoc = mget().doc;
+    expect(sceneTransformSelection(trsMatrix([1, 0, 0]), { record: false, baseDoc })).toBe(true);
+    expect(sceneTransformSelection(trsMatrix([2, 0, 0]), { record: false, baseDoc })).toBe(true);
+    let s = mget();
+    expect(s.doc.instances[1].transform.p).toEqual([2, 0, 0]);
+    expect(s.model.bounds.max[0]).toBeCloseTo(2.5, 6);
+    expect(s.past.length).toBe(1);
+    endModelGesture(true);
+    s = mget();
+    expect(s.past.length).toBe(2);
+
+    modelUndo();
+    expect(mget().doc.instances[1].transform.p).toEqual([0, 0, 0]);
+    expect(mget().model.bounds.max[0]).toBeCloseTo(0.5, 6);
+    modelRedo();
+    expect(mget().doc.instances[1].transform.p).toEqual([2, 0, 0]);
+    expect(mget().model.bounds.max[0]).toBeCloseTo(2.5, 6);
+
+    // A direct transform also composes with rotation and scale.
+    expect(sceneTransformSelection(trsMatrix([0, 3, 0], [0, 0, 0, 1], [2, 2, 2]))).toBe(true);
+    s = mget();
+    expect(s.doc.instances[1].transform).toEqual({ p: [4, 3, 0], r: [0, 0, 0, 1], s: [2, 2, 2] });
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.model.bounds.max[1]).toBeCloseTo(5, 6);
+
+    // External reload of the scene text is undoable.
+    const savedBefore = JSON.stringify(s.doc);
+    const external = editScene({ instances: [s.doc.instances[0], { ...s.doc.instances[1], name: 'Changed outside' }] });
+    served.set('scenes/gesture.scene3d.json', { text: JSON.stringify(external) });
+    expect(await onModelFs('scenes/gesture.scene3d.json')).toBe(true);
+    s = mget();
+    expect(s.doc.instances[1].name).toBe('Changed outside');
+    expect(s.past.length).toBeGreaterThan(2);
+    modelUndo();
+    expect(JSON.stringify(mget().doc)).toBe(savedBefore);
+  });
+
+  it('edits selected scene instances through viewport shortcuts', async () => {
+    const key = (k, extra = {}) => ({ key: k, ...extra });
+    seedScene('scenes/keys.scene3d.json');
+    expect(await openModel('scenes/keys.scene3d.json')).toBe(true);
+    mset({ sel: [0], tool: 'select' });
+
+    expect(handleModelKey(key('w'))).toEqual({ kind: 'tool', tool: 'move' });
+    expect(mget().tool).toBe('move');
+
+    expect(handleModelKey(key('d'))).toEqual({ kind: 'duplicate' });
+    expect(mget().doc.instances).toHaveLength(2);
+    expect(mget().sel).toEqual([1]);
+
+    expect(handleModelKey(key('d', { metaKey: true }))).toEqual({ kind: 'duplicate' });
+    expect(mget().doc.instances).toHaveLength(3);
+
+    expect(handleModelKey(key('Delete'))).toEqual({ kind: 'delete' });
+    expect(mget().doc.instances).toHaveLength(2);
+    expect(mget().sel).toEqual([]);
+
+    expect(handleModelKey(key('Escape'))).toEqual({ kind: 'escape' });
+    expect(mget().tool).toBe('select');
   });
 });

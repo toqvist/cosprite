@@ -6,10 +6,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { loadMesh } from '../shared/mesh/model.js';
+import { trsMatrix, invertMat4, transformPoint } from '../shared/mesh/gltf.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import {
   SCENE3D_FORMAT, Scene3dError, createScene3d, parseScene3d, stringifyScene3d, normalizeRef, resolveSceneRef,
-  validateScene3d, describeScene3d,
+  validateScene3d, describeScene3d, sceneRefForPath, addSceneInstance, updateSceneInstance, replaceSceneInstanceModel,
+  duplicateSceneInstances, removeSceneInstances, addSceneCollider, updateSceneCollider, removeSceneCollider,
+  addSceneLod, updateSceneLod, removeSceneLod, transformSceneInstances,
 } from '../shared/scene3d/model.js';
 import { collisionReport, computeCollider, shapesIntersect, instanceBounds } from '../shared/scene3d/collision.js';
 import { lodReport, selectLod, sortLevels } from '../shared/scene3d/lod.js';
@@ -803,5 +806,237 @@ describe('scene CLI', () => {
     const px = [0, 1, 2, 3].map((k) => png.data[(32 * png.width + 32) * 4 + k]);
     expect(px[2]).toBeGreaterThan(px[0]); // blue dominates the [51,102,153] texture
     expect(px[3]).toBe(255);
+  });
+});
+
+describe('scene3d editing operations', () => {
+  const errCode = (fn) => {
+    try { fn(); return null; }
+    catch (e) { return e instanceof Scene3dError ? e.code : `unexpected:${e}`; }
+  };
+
+  it('adds, updates, duplicates and removes instances without mutating the input', () => {
+    const scene = parseScene3d(stringifyScene3d(baseScene()));
+    const snapshot = JSON.stringify(scene);
+    const added = addSceneInstance(scene, { model: 'models/cube.glb' });
+    expect(JSON.stringify(scene)).toBe(snapshot);
+    expect(added.instances.map((i) => i.id)).toEqual(['a', 'b', 'cube']);
+    expect(added.instances[2]).toEqual({
+      id: 'cube', model: 'models/cube.glb',
+      transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true,
+    });
+    const second = addSceneInstance(added, { model: 'models/cube.glb' });
+    expect(second.instances.map((i) => i.id)).toEqual(['a', 'b', 'cube', 'cube_2']);
+    expect(second.instances[3].id).toBe(addSceneInstance(added, { model: 'models/cube.glb' }).instances[3].id);
+    const explicit = addSceneInstance(scene, {
+      id: 'hero', name: 'Hero', model: 'models/low.glb', transform: { p: [1, 2, 3] }, visible: false,
+    });
+    expect(explicit.instances[2]).toEqual({
+      id: 'hero', name: 'Hero', model: 'models/low.glb',
+      transform: { p: [1, 2, 3], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: false,
+    });
+    expect(errCode(() => addSceneInstance(scene, { id: 'a', model: 'models/cube.glb' }))).toBe('duplicate-instance');
+    expect(errCode(() => addSceneInstance(scene, { model: '../escape.glb' }))).toBe('escaping-ref');
+    expect(errCode(() => addSceneInstance(scene, { model: '/abs/cube.glb' }))).toBe('absolute-ref');
+    expect(errCode(() => addSceneInstance(scene, { model: 'models/cube.png' }))).toBe('bad-model-format');
+    expect(errCode(() => addSceneInstance(scene, { model: 'models/cube.glb', transform: { p: [1, 2] } }))).toBe('bad-transform');
+    expect(errCode(() => addSceneInstance(scene, { model: 'models/cube.glb', transform: { r: [0, 0, 0, 0] } }))).toBe('bad-transform');
+
+    const rotated = updateSceneInstance(scene, 'a', {
+      name: 'Moved', visible: false, transform: { p: [1, 2, 3], r: [0, 0, Math.SQRT1_2, Math.SQRT1_2], s: [2, 2, 2] },
+    });
+    expect(rotated.instances[0]).toEqual({
+      id: 'a', name: 'Moved', model: 'models/cube.glb',
+      transform: { p: [1, 2, 3], r: [0, 0, Math.SQRT1_2, Math.SQRT1_2], s: [2, 2, 2] }, visible: false,
+    });
+    expect(scene.instances[0].name).toBe('Cube A');
+    expect(scene.instances[0].transform.p).toEqual([0, 0, 0]);
+    const partial = updateSceneInstance(rotated, 'a', { transform: { p: [4, 5, 6] } });
+    expect(partial.instances[0].transform).toEqual({
+      p: [4, 5, 6], r: [0, 0, Math.SQRT1_2, Math.SQRT1_2], s: [2, 2, 2],
+    });
+    const renamed = updateSceneInstance(partial, 'a', { name: null });
+    expect(renamed.instances[0].name).toBeUndefined();
+    expect(errCode(() => updateSceneInstance(scene, 'ghost', { visible: true }))).toBe('unknown-instance');
+    expect(errCode(() => updateSceneInstance(scene, 'a', { transform: { s: [1, 1, 1], r: [0, 0, 0, 0] } }))).toBe('bad-transform');
+    expect(updateSceneInstance(scene, 'a', { transform: { r: [0, 0, 0, 2] } }).instances[0].transform.r).toEqual([0, 0, 0, 1]);
+
+    const replaced = replaceSceneInstanceModel(scene, 'b', 'models/low.glb');
+    expect(replaced.instances[1].model).toBe('models/low.glb');
+    expect(errCode(() => replaceSceneInstanceModel(scene, 'b', 'models/cube.png'))).toBe('bad-model-format');
+
+    const withLods = addSceneLod(addSceneLod(scene, { instance: 'a', model: 'models/cube.glb', maxDistance: 10 }), { model: 'models/low.glb', maxDistance: 60 });
+    const dup = duplicateSceneInstances(withLods, ['a']);
+    expect(dup.instances.map((i) => i.id)).toEqual(['a', 'b', 'a_2']);
+    expect(dup.instances[2]).toEqual({
+      id: 'a_2', name: 'Cube A copy', model: 'models/cube.glb',
+      transform: { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] }, visible: true,
+    });
+    expect(dup.collision.map((c) => c.id)).toEqual(['a_box', 'b_box', 'a_2_box']);
+    expect(dup.collision[2]).toEqual({ id: 'a_2_box', instance: 'a_2', type: 'box' });
+    expect(dup.lods).toEqual([
+      { id: 'a_lod', instance: 'a', model: 'models/cube.glb', maxDistance: 10 },
+      { id: 'default_lod', model: 'models/low.glb', maxDistance: 60 },
+      { id: 'a_2_lod', instance: 'a_2', model: 'models/cube.glb', maxDistance: 10 },
+    ]);
+    expect(duplicateSceneInstances(withLods, ['a'])).toEqual(dup);
+    expect(withLods.instances.map((i) => i.id)).toEqual(['a', 'b']);
+
+    const removed = removeSceneInstances(dup, ['a_2', 'b']);
+    expect(removed.instances.map((i) => i.id)).toEqual(['a']);
+    expect(removed.collision.map((c) => c.id)).toEqual(['a_box']);
+    expect(removed.lods).toEqual([{ id: 'a_lod', instance: 'a', model: 'models/cube.glb', maxDistance: 10 }, { id: 'default_lod', model: 'models/low.glb', maxDistance: 60 }]);
+    expect(removeSceneInstances(dup, [])).toEqual(dup);
+  });
+
+  it('edits box, sphere and convex colliders and keeps invalid data visible to validation', () => {
+    const { file } = makeProject((s) => { s.collision = []; });
+    const parsed = parseScene3d(fs.readFileSync(file, 'utf8'));
+    let doc = addSceneCollider(parsed, { instance: 'a', type: 'box' });
+    expect(doc.collision[0]).toEqual({ id: 'a_box', instance: 'a', type: 'box' });
+    doc = updateSceneCollider(doc, 'a_box', { size: [2, 1, 1], center: [0, 0.5, 0] });
+    doc = addSceneCollider(doc, { instance: 'a', type: 'sphere' });
+    doc = updateSceneCollider(doc, 'a_sphere', { radius: 0.75, center: [0, 1, 0] });
+    doc = addSceneCollider(doc, { instance: 'b', type: 'convex' });
+    doc = updateSceneCollider(doc, 'b_convex', { points: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]] });
+    expect(doc.collision).toEqual([
+      { id: 'a_box', instance: 'a', type: 'box', size: [2, 1, 1], center: [0, 0.5, 0] },
+      { id: 'a_sphere', instance: 'a', type: 'sphere', radius: 0.75, center: [0, 1, 0] },
+      { id: 'b_convex', instance: 'b', type: 'convex', points: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    ]);
+    expect(validateScene3d(doc, sceneContext(file)).ok).toBe(true);
+
+    const cleared = updateSceneCollider(doc, 'a_box', { center: null });
+    expect(cleared.collision[0]).toEqual({ id: 'a_box', instance: 'a', type: 'box', size: [2, 1, 1] });
+    const switched = updateSceneCollider(cleared, 'a_box', { type: 'sphere', radius: 1 });
+    expect(switched.collision[0]).toEqual({ id: 'a_box', instance: 'a', type: 'sphere', radius: 1 });
+    const switchedBack = updateSceneCollider(switched, 'a_box', { type: 'box' });
+    expect(switchedBack.collision[0]).toEqual({ id: 'a_box', instance: 'a', type: 'box' });
+    const secondBox = addSceneCollider(doc, { instance: 'a', type: 'box' });
+    expect(secondBox.collision.at(-1)).toEqual({ id: 'a_box_2', instance: 'a', type: 'box' });
+
+    expect(codes(validateScene3d(updateSceneCollider(doc, 'a_box', { size: [0, 1, 1] }), sceneContext(file)))).toContain('bad-collider-size');
+    expect(errCode(() => updateSceneCollider(doc, 'a_box', { size: [1, 1] }))).toBe('bad-collider-size');
+    expect(codes(validateScene3d(updateSceneCollider(doc, 'a_sphere', { radius: -1 }), sceneContext(file)))).toContain('bad-collider-radius');
+    expect(codes(validateScene3d(updateSceneCollider(doc, 'b_convex', { points: [[0, 0, 0], [1, 0, 0]] }), sceneContext(file)))).toContain('bad-collider-points');
+
+    expect(errCode(() => addSceneCollider(doc, { instance: 'ghost', type: 'box' }))).toBe('collider-instance');
+    expect(errCode(() => addSceneCollider(doc, { instance: 'a', type: 'capsule' }))).toBe('bad-collider-type');
+    expect(errCode(() => addSceneCollider(doc, { id: 'a_box', instance: 'a', type: 'box' }))).toBe('duplicate-collider');
+    expect(errCode(() => updateSceneCollider(doc, 'nope', { radius: 1 }))).toBe('unknown-collider');
+    expect(errCode(() => removeSceneCollider(doc, 'nope'))).toBe('unknown-collider');
+    const removed = removeSceneCollider(doc, 'a_box');
+    expect(removed.collision.map((c) => c.id)).toEqual(['a_sphere', 'b_convex']);
+    expect(doc.collision).toHaveLength(3);
+  });
+
+  it('edits LOD level lists, model references and distances with validation', () => {
+    const { file } = makeProject();
+    const parsed = parseScene3d(fs.readFileSync(file, 'utf8'));
+    let doc = addSceneLod(parsed, { instance: 'a', model: 'models/cube.glb', maxDistance: 10 });
+    doc = addSceneLod(doc, { instance: 'a', model: 'models/low.glb' });
+    doc = addSceneLod(doc, { model: 'models/cube.glb', maxDistance: 50 });
+    expect(doc.lods).toEqual([
+      { id: 'a_lod', instance: 'a', model: 'models/cube.glb', maxDistance: 10 },
+      { id: 'a_lod_2', instance: 'a', model: 'models/low.glb' },
+      { id: 'default_lod', model: 'models/cube.glb', maxDistance: 50 },
+    ]);
+    doc = updateSceneLod(doc, 'a_lod', { model: 'models/low.glb', maxDistance: 25 });
+    expect(doc.lods[0]).toEqual({ id: 'a_lod', instance: 'a', model: 'models/low.glb', maxDistance: 25 });
+    doc = updateSceneLod(doc, 'a_lod_2', { maxDistance: 40, instance: 'b' });
+    expect(doc.lods[1]).toEqual({ id: 'a_lod_2', instance: 'b', model: 'models/low.glb', maxDistance: 40 });
+    doc = updateSceneLod(doc, 'a_lod_2', { instance: null, maxDistance: null });
+    expect(doc.lods[1]).toEqual({ id: 'a_lod_2', model: 'models/low.glb' });
+    expect(validateScene3d(doc, sceneContext(file)).ok).toBe(true);
+
+    const duplicateDistance = addSceneLod(doc, { instance: 'a', model: 'models/cube.glb', maxDistance: 25 });
+    expect(codes(validateScene3d(duplicateDistance, sceneContext(file)), 'warnings')).toContain('duplicate-lod-distance');
+    expect(codes(validateScene3d(updateSceneLod(doc, 'a_lod', { maxDistance: 0 }), sceneContext(file)))).toContain('bad-lod-distance');
+    expect(codes(validateScene3d(updateSceneLod(doc, 'a_lod', { maxDistance: -3 }), sceneContext(file)))).toContain('bad-lod-distance');
+    const group = doc.lods.filter((lod) => lod.instance === 'a');
+    expect(sortLevels(group).map((l) => l.id)).toEqual(['a_lod']);
+
+    expect(errCode(() => addSceneLod(doc, { instance: 'ghost', model: 'models/cube.glb' }))).toBe('lod-instance');
+    expect(errCode(() => addSceneLod(doc, { instance: 'a', model: '../escape.glb' }))).toBe('escaping-ref');
+    expect(errCode(() => addSceneLod(doc, { instance: 'a', model: 'models/cube.png' }))).toBe('bad-model-format');
+    expect(errCode(() => addSceneLod(doc, { id: 'a_lod', model: 'models/cube.glb' }))).toBe('duplicate-lod');
+    expect(errCode(() => updateSceneLod(doc, 'a_lod', { maxDistance: '10' }))).toBe('bad-lod-distance');
+    expect(errCode(() => updateSceneLod(doc, 'a_lod', { instance: 'ghost' }))).toBe('lod-instance');
+    expect(errCode(() => updateSceneLod(doc, 'nope', { maxDistance: 1 }))).toBe('unknown-lod');
+    expect(errCode(() => removeSceneLod(doc, 'nope'))).toBe('unknown-lod');
+    const removed = removeSceneLod(doc, 'a_lod_2');
+    expect(removed.lods.map((l) => l.id)).toEqual(['a_lod', 'default_lod']);
+    expect(doc.lods).toHaveLength(3);
+  });
+
+  it('applies world matrices and resolves scene-folder references', () => {
+    const scene = parseScene3d(stringifyScene3d(baseScene()));
+    const moved = transformSceneInstances(scene, ['a'], trsMatrix([2, 5, -1]));
+    expect(moved.instances[0].transform).toEqual({ p: [2, 5, -1], r: [0, 0, 0, 1], s: [1, 1, 1] });
+    expect(moved.instances[1].transform.p).toEqual([3, 0, 0]);
+    expect(scene.instances[0].transform.p).toEqual([0, 0, 0]);
+
+    const scaledSource = updateSceneInstance(scene, 'a', { transform: { p: [1, 2, 3] } });
+    const scaled = transformSceneInstances(scaledSource, ['a'], trsMatrix([0, 0, 0], [0, 0, 0, 1], [2, 3, 4]));
+    expect(scaled.instances[0].transform).toEqual({ p: [2, 6, 12], r: [0, 0, 0, 1], s: [2, 3, 4] });
+
+    const q = Math.SQRT1_2;
+    const rotatedMatrix = trsMatrix([2, 0, 0], [0, q, 0, q], [2, 2, 2]);
+    const combined = transformSceneInstances(scaledSource, ['a'], rotatedMatrix);
+    const back = transformSceneInstances(combined, ['a'], invertMat4(rotatedMatrix));
+    expect(back.instances[0].transform.p.map((v) => near(v, 5))).toEqual([1, 2, 3]);
+    expect(back.instances[0].transform.r.map((v) => near(v, 5))).toEqual([0, 0, 0, 1]);
+    expect(back.instances[0].transform.s.map((v) => near(v, 5))).toEqual([1, 1, 1]);
+    const turned = transformSceneInstances(scene, ['a'], trsMatrix([0, 0, 0], [0, q, 0, q]));
+    expect(near(Math.abs(turned.instances[0].transform.r[1]), 6)).toBe(near(q, 6));
+    expect(near(Math.abs(turned.instances[0].transform.r[3]), 6)).toBe(near(q, 6));
+    const rotatedPoint = transformPoint(rotatedMatrix, [1, 2, 3]);
+    expect(combined.instances[0].transform.p.map((v) => near(v))).toEqual(rotatedPoint.map((v) => near(v)));
+
+    expect(errCode(() => transformSceneInstances(scene, ['ghost'], trsMatrix([1, 0, 0])))).toBe('unknown-instance');
+    expect(errCode(() => transformSceneInstances(scene, ['a'], [1, 2, 3]))).toBe('bad-transform');
+    expect(transformSceneInstances(scene, [], trsMatrix([1, 0, 0]))).toEqual(scene);
+
+    expect(sceneRefForPath('scenes/demo.scene3d.json', 'scenes/models/cube.glb')).toEqual({ ok: true, path: 'models/cube.glb' });
+    expect(sceneRefForPath('models/demo.scene3d.json', 'models/cube.glb')).toEqual({ ok: true, path: 'cube.glb' });
+    expect(sceneRefForPath('scenes/demo.scene3d.json', 'scenes/models/low.glb')).toEqual({ ok: true, path: 'models/low.glb' });
+    expect(sceneRefForPath('scenes/demo.scene3d.json', 'other/cube.glb').code).toBe('escaping-ref');
+    expect(sceneRefForPath('scenes/demo.scene3d.json', '/abs/cube.glb').code).toBe('absolute-ref');
+    expect(sceneRefForPath('scenes/demo.scene3d.json', 'scenes').code).toBe('bad-ref');
+    expect(sceneRefForPath('/abs/demo.scene3d.json', 'models/cube.glb').code).toBe('bad-path');
+    expect(sceneRefForPath('../demo.scene3d.json', 'models/cube.glb').code).toBe('escaping-ref');
+
+    const { file } = makeProject((s) => { s.instances = s.instances.slice(0, 1); s.collision = []; });
+    const parsed = parseScene3d(fs.readFileSync(file, 'utf8'));
+    const added = addSceneInstance(parsed, { model: 'models/low.glb', transform: { p: [1, 0, 0], r: [0, q, 0, q] } });
+    const placed = transformSceneInstances(added, [added.instances[1].id], trsMatrix([2, 0, 0], [0, q, 0, q], [2, 2, 2]));
+    expect(validateScene3d(placed, sceneContext(file)).ok).toBe(true);
+  });
+
+  it('round-trips edited scenes canonically and keeps them valid', () => {
+    const { file } = makeProject();
+    const original = parseScene3d(fs.readFileSync(file, 'utf8'));
+    const originalText = JSON.stringify(original);
+    let edited = addSceneInstance(original, { model: 'models/low.glb', name: 'Low cube', transform: { p: [1, 2, 3], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2] } });
+    const id = edited.instances.at(-1).id;
+    edited = updateSceneInstance(edited, id, { transform: { s: [2, 2, 2] }, visible: true });
+    edited = addSceneCollider(edited, { instance: 'a', type: 'sphere' });
+    edited = updateSceneCollider(edited, 'a_sphere', { radius: 1.5, center: [0, 1, 0] });
+    edited = addSceneLod(edited, { instance: id, model: 'models/cube.glb', maxDistance: 20 });
+    expect(JSON.stringify(original)).toBe(originalText);
+    expect(validateScene3d(edited, sceneContext(file)).ok).toBe(true);
+
+    const text = stringifyScene3d(edited);
+    const parsed = parseScene3d(text);
+    expect(parsed).toEqual(JSON.parse(JSON.stringify(edited)));
+    expect(parsed.instances.at(-1)).toEqual({
+      id, name: 'Low cube', model: 'models/low.glb',
+      transform: { p: [1, 2, 3], r: [0, Math.SQRT1_2, 0, Math.SQRT1_2], s: [2, 2, 2] }, visible: true,
+    });
+    expect(parsed.collision.at(-1)).toEqual({ id: 'a_sphere', instance: 'a', type: 'sphere', radius: 1.5, center: [0, 1, 0] });
+    expect(parsed.lods.at(-1)).toEqual({ id: `${id}_lod`, instance: id, model: 'models/cube.glb', maxDistance: 20 });
+    expect(validateScene3d(parsed, sceneContext(file)).ok).toBe(true);
+    expect(stringifyScene3d(parsed)).toBe(text);
+    expect(JSON.stringify(edited)).toBe(JSON.stringify(JSON.parse(stringifyScene3d(edited))));
   });
 });

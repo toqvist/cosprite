@@ -12,10 +12,15 @@ import {
   rigAddJoint, rigUpdateJoint, rigRenameJoint, rigDeleteJoint, rigAssignRole, rigRemoveRole,
   rigAutoRig, rigBindMesh, rigUnbindMesh, rigAddIK, rigUpdateIK, rigDeleteIK, rigAddConstraint, rigUpdateConstraint, rigDeleteConstraint, clearRigError,
   type RigIKInput, type RigConstraintInput,
+  sceneAddModel, sceneReplaceModel, sceneUpdateInstance, sceneRemoveSelection, sceneDuplicateSelection,
+  sceneAddCollider, sceneUpdateCollider, sceneRemoveCollider, sceneAddLod, sceneUpdateLod, sceneSetLodModel, sceneRemoveLod,
 } from './mstore';
-import { GL, MM, MV, R3, R3A, R3M } from './lib';
+import { GL, MM, MV, R3, R3A, R3M, S3 } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
+import type { SceneState } from './scene';
+import { modelFormat } from './load';
 import { useStore, flatten } from '../store';
+import { openMenu } from '../components/Menu';
 import { I } from '../components/Icons';
 
 const r = (v: number, d = 3) => { const x = Number(Number(v).toFixed(d)); return Object.is(x, -0) ? 0 : x; };
@@ -517,41 +522,422 @@ function RigCheckCard({ model, rig }: { model: MeshModel; rig: any }) {
   );
 }
 
+interface SceneIssueLine {
+  level: 'error' | 'warn';
+  code: string;
+  path?: string;
+  message: string;
+}
+
+const COLLISION_SHAPES: ['box', 'sphere', 'convex'] = ['box', 'sphere', 'convex'];
+
+function IssueList({ issues }: { issues: SceneIssueLine[] }) {
+  if (!issues.length) return null;
+  return (
+    <div className="vreport">
+      {issues.map((e, i) => (
+        <div key={i} className={'w ' + (e.level === 'warn' ? 'warn' : 'error')}><b className="mono">{e.code}</b> {e.message}</div>
+      ))}
+    </div>
+  );
+}
+
+function OptionalNumberField({ value, step = 0.1, placeholder, onCommit }: { value?: number | null; step?: number; placeholder?: string; onCommit: (value: number | null) => void }) {
+  const display = value == null ? '' : fmt(value);
+  const [text, setText] = useState(display);
+  useEffect(() => { setText(display); }, [display]);
+  const commit = () => {
+    const trimmed = text.trim();
+    if (!trimmed) { if (value != null) onCommit(null); else setText(''); return; }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) { setText(display); return; }
+    if (value != null && Math.abs(num - value) < 1e-6) { setText(fmt(num)); return; }
+    onCommit(num);
+  };
+  return (
+    <div className="field">
+      <input type="number" step={step} value={text} placeholder={placeholder}
+        onChange={(e) => setText(e.target.value)} onBlur={commit}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          if (e.key === 'Escape') { setText(display); (e.target as HTMLInputElement).blur(); }
+        }} />
+    </div>
+  );
+}
+
+function OptionalVec3Row({ label, values, step = 0.1, placeholders = ['auto', 'auto', 'auto'], onCommit }: { label: string; values?: number[] | null; step?: number; placeholders?: string[]; onCommit: (value: number[] | null) => void }) {
+  const display = values ? values.map((v) => fmt(v)) : ['', '', ''];
+  const key = values ? values.map((v) => r(v, 4)).join(',') : 'auto';
+  const [text, setText] = useState<string[]>(display);
+  useEffect(() => { setText(values ? values.map(fmt) : ['', '', '']); }, [key]);
+  const commit = () => {
+    const trimmed = text.map((t) => t.trim());
+    if (trimmed.every((t) => t === '')) { if (values != null) onCommit(null); return; }
+    const nums = trimmed.map((t) => (t === '' ? 0 : Number(t)));
+    if (nums.some((v) => !Number.isFinite(v))) { setText(display); return; }
+    if (values && nums.every((v, i) => Math.abs(v - values[i]) < 1e-6)) { setText(display); return; }
+    onCommit(nums);
+  };
+  return (
+    <div className="row mrow">
+      <label>{label}</label>
+      {['X', 'Y', 'Z'].map((k, i) => (
+        <div className="field num-field" key={k}>
+          <span className="k">{k}</span>
+          <input type="number" step={step} placeholder={placeholders[i]} value={text[i] ?? ''}
+            onChange={(e) => { const v = e.target.value; setText((t) => t.map((x, j) => (j === i ? v : x))); }}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') { setText(display); (e.target as HTMLInputElement).blur(); }
+            }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PointRow({ index, values, onChange, onRemove }: { index: number; values: number[]; onChange: (value: number[]) => void; onRemove: () => void }) {
+  const display = values.map((v) => fmt(v));
+  const key = values.map((v) => r(v, 4)).join(',');
+  const [text, setText] = useState<string[]>(display);
+  useEffect(() => { setText(values.map(fmt)); }, [key]);
+  const commit = () => {
+    const nums = text.map((t) => Number(t));
+    if (nums.some((v) => !Number.isFinite(v))) { setText(display); return; }
+    if (nums.every((v, i) => Math.abs(v - values[i]) < 1e-6)) { setText(display); return; }
+    onChange(nums);
+  };
+  return (
+    <div className="row mrow">
+      <label>P{index + 1}</label>
+      {['X', 'Y', 'Z'].map((k, i) => (
+        <div className="field num-field" key={k}>
+          <span className="k">{k}</span>
+          <input type="number" step={0.1} value={text[i] ?? ''}
+            onChange={(e) => { const v = e.target.value; setText((t) => t.map((x, j) => (j === i ? v : x))); }}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') { setText(display); (e.target as HTMLInputElement).blur(); }
+            }} />
+        </div>
+      ))}
+      <button className="ib xs" title="Remove point" aria-label={`Remove point ${index + 1}`} onClick={onRemove}><I.close size={12} /></button>
+    </div>
+  );
+}
+
+function ModelRefSelect({ value, scenePath, assets, onSelect }: { value: string; scenePath: string | null; assets: string[]; onSelect: (assetPath: string) => void }) {
+  const map = useMemo(() => {
+    const out = new Map<string, string>();
+    if (!scenePath) return out;
+    for (const asset of assets) {
+      const resolved = S3.sceneRefForPath(scenePath, asset);
+      if (resolved.ok) out.set(resolved.path as string, asset);
+    }
+    return out;
+  }, [assets, scenePath]);
+  const refs = useMemo(() => [...map.keys()].sort(), [map]);
+  const hasCurrent = !!value && map.has(value);
+  return (
+    <div className="field">
+      <select value={value || ''} onChange={(e) => {
+        const next = e.target.value;
+        const asset = map.get(next);
+        if (asset) onSelect(asset);
+      }} aria-label="Model asset">
+        {value && !hasCurrent && <option value={value}>{value}</option>}
+        {refs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
+        {!value && !refs.length && <option value="" disabled>No models beside this scene</option>}
+      </select>
+    </div>
+  );
+}
+
+function defaultConvexPoints(scene: SceneState, inst: any): number[][] {
+  const ref = S3.normalizeRef(inst.model);
+  const model = ref.ok ? scene.models?.[ref.path] : null;
+  const b = model?.bounds;
+  if (b && Array.isArray(b.min) && Array.isArray(b.max) && [...b.min, ...b.max].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    const points: number[][] = [];
+    for (const x of [b.min[0], b.max[0]]) for (const y of [b.min[1], b.max[1]]) for (const z of [b.min[2], b.max[2]]) points.push([x, y, z]);
+    return points.map((p) => p.map((v) => Number(v.toFixed(3))));
+  }
+  return [[-0.5, 0, -0.5], [0.5, 0, -0.5], [0, 1, -0.5], [0, 0.5, 0.5]];
+}
+
+function SceneInstanceSection({ inst, index, assets, path, issuesFor }: { inst: any; index: number; assets: string[]; path: string | null; issuesFor: (prefix: string) => SceneIssueLine[] }) {
+  const visible = inst.visible !== false;
+  const own = issuesFor(`instances[${index}]`).filter((e) => !(e.path || '').startsWith(`instances[${index}].transform`));
+  return (
+    <div className="section">
+      <div className="section-t">Instance<span className="grow" /><span className="faint mono">{inst.id}</span></div>
+      <NameRow key={inst.id + ':' + (inst.name || '')} value={inst.name ?? inst.id} onCommit={(name) => sceneUpdateInstance(index, { name })} />
+      <div className="row">
+        <label>Model</label>
+        <ModelRefSelect value={String(inst.model ?? '')} scenePath={path} assets={assets} onSelect={(asset) => { void sceneReplaceModel(asset); }} />
+      </div>
+      <div className="row">
+        <label style={{ flex: 1, width: 'auto' }}>Visible</label>
+        <button type="button" className={'toggle ' + (visible ? 'on' : '')} aria-pressed={visible} aria-label="Visible" title="Show in the viewport" onClick={() => sceneUpdateInstance(index, { visible: !visible })} />
+      </div>
+      <IssueList issues={own} />
+    </div>
+  );
+}
+
+function SceneTransformSection({ inst, index, issues }: { inst: any; index: number; issues: SceneIssueLine[] }) {
+  const t = inst.transform && typeof inst.transform === 'object' ? inst.transform : { p: [0, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] };
+  const eulerDeg = (GL.quatToEuler(t.r) as number[]).map((v) => (v * 180) / Math.PI);
+  return (
+    <div className="section">
+      <div className="section-t">Transform<span className="grow" /><span className="faint mono">instance {index}</span></div>
+      <Vec3Row label="Position" values={t.p} onCommit={(v) => sceneUpdateInstance(index, { transform: { p: v } })} />
+      <Vec3Row label="Rotation" values={eulerDeg} step={5} onCommit={(deg) => sceneUpdateInstance(index, { transform: { r: GL.eulerToQuat(deg.map((d: number) => (d * Math.PI) / 180)) } })} />
+      <Vec3Row label="Scale" values={t.s} step={0.1} onCommit={(v) => sceneUpdateInstance(index, { transform: { s: v } })} />
+      <p className="faint vnote">Rotation is in degrees (X, Y, Z order; stored as a quaternion).</p>
+      <IssueList issues={issues} />
+    </div>
+  );
+}
+
+function SceneCollisionSection({ scene, inst, index, issuesFor }: { scene: SceneState; inst: any; index: number; issuesFor: (prefix: string) => SceneIssueLine[] }) {
+  const collision = (scene.doc.collision || []) as any[];
+  const colliders = collision.map((def, ci) => ({ def, ci })).filter(({ def }) => def && def.instance === inst.id);
+  return (
+    <div className="section">
+      <div className="section-t">Collision<span className="grow" /><span className="faint mono">{colliders.length}</span></div>
+      <div className="row">
+        <label>Add</label>
+        <div className="seg" role="group" aria-label="Add collision shape">
+          {COLLISION_SHAPES.map((shape) => (
+            <button key={shape} onClick={() => sceneAddCollider(shape, index)}>{shape[0].toUpperCase() + shape.slice(1)}</button>
+          ))}
+        </div>
+      </div>
+      {!colliders.length && <p className="faint vnote">No collision shapes for this instance.</p>}
+      {colliders.map(({ def, ci }) => (
+        <div key={def.id}>
+          <div className="section-t">
+            <span className="faint mono">{def.id}</span><span className="grow" />
+            <button className="ib xs" title="Remove collider" aria-label="Remove collider" onClick={() => sceneRemoveCollider(def.id)}><I.trash size={12} /></button>
+          </div>
+          <div className="row">
+            <label>Shape</label>
+            <div className="field">
+              <select value={def.type} onChange={(e) => sceneUpdateCollider(def.id, { type: e.target.value })} aria-label="Collision shape">
+                {COLLISION_SHAPES.map((shape) => <option key={shape} value={shape}>{shape[0].toUpperCase() + shape.slice(1)}</option>)}
+              </select>
+            </div>
+          </div>
+          {def.type === 'box' && (
+            <>
+              <OptionalVec3Row label="Size" values={def.size} onCommit={(v) => sceneUpdateCollider(def.id, { size: v })} />
+              <OptionalVec3Row label="Center" values={def.center} placeholders={['0', '0', '0']} onCommit={(v) => sceneUpdateCollider(def.id, { center: v })} />
+            </>
+          )}
+          {def.type === 'sphere' && (
+            <>
+              <div className="row">
+                <label>Radius</label>
+                <OptionalNumberField value={def.radius} placeholder="auto" step={0.1} onCommit={(v) => sceneUpdateCollider(def.id, { radius: v })} />
+              </div>
+              <OptionalVec3Row label="Center" values={def.center} placeholders={['0', '0', '0']} onCommit={(v) => sceneUpdateCollider(def.id, { center: v })} />
+            </>
+          )}
+          {def.type === 'convex' && (
+            <>
+              <OptionalVec3Row label="Center" values={def.center} placeholders={['0', '0', '0']} onCommit={(v) => sceneUpdateCollider(def.id, { center: v })} />
+              {!Array.isArray(def.points) ? (
+                <div className="row">
+                  <label>Points</label>
+                  <span className="faint">Auto from mesh</span>
+                  <span className="grow" />
+                  <button className="btn small" onClick={() => sceneUpdateCollider(def.id, { points: defaultConvexPoints(scene, inst) })}>Set points</button>
+                </div>
+              ) : (
+                <>
+                  {def.points.map((p: number[], pi: number) => (
+                    <PointRow key={pi} index={pi} values={p}
+                      onChange={(v) => sceneUpdateCollider(def.id, { points: def.points.map((q: number[], qi: number) => (qi === pi ? v : q)) })}
+                      onRemove={() => {
+                        const next = def.points.filter((_: any, qi: number) => qi !== pi);
+                        sceneUpdateCollider(def.id, { points: next.length ? next : null });
+                      }} />
+                  ))}
+                  <div className="row">
+                    <label>Points</label>
+                    <button className="btn small" onClick={() => sceneUpdateCollider(def.id, { points: [...def.points, [0, 0, 0]] })}>Add point</button>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+          <IssueList issues={issuesFor(`collision[${ci}]`)} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SceneLodRow({ lod, assets, path, issues }: { lod: any; assets: string[]; path: string | null; issues: SceneIssueLine[] }) {
+  return (
+    <div>
+      <div className="section-t">
+        <span className="faint mono">{lod.id}</span><span className="grow" />
+        <button className="ib xs" title="Remove LOD level" aria-label="Remove LOD level" onClick={() => sceneRemoveLod(lod.id)}><I.trash size={12} /></button>
+      </div>
+      <div className="row">
+        <label>Model</label>
+        <ModelRefSelect value={String(lod.model ?? '')} scenePath={path} assets={assets} onSelect={(asset) => { void sceneSetLodModel(lod.id, asset); }} />
+      </div>
+      <div className="row">
+        <label>Up to</label>
+        <OptionalNumberField value={lod.maxDistance} placeholder="no limit" step={1} onCommit={(v) => sceneUpdateLod(lod.id, { maxDistance: v })} />
+        <span className="faint">m</span>
+      </div>
+      <IssueList issues={issues} />
+    </div>
+  );
+}
+
+function SceneLodSection({ scene, inst, index, assets, path, issuesFor }: { scene: SceneState; inst: any; index: number; assets: string[]; path: string | null; issuesFor: (prefix: string) => SceneIssueLine[] }) {
+  const lods = ((scene.doc.lods || []) as any[]).map((lod, li) => ({ lod, li }));
+  const mine = lods.filter(({ lod }) => lod && lod.instance === inst.id);
+  const defaults = lods.filter(({ lod }) => lod && lod.instance == null);
+  return (
+    <div className="section">
+      <div className="section-t">LOD levels<span className="grow" /><span className="faint mono">{mine.length}</span></div>
+      <div className="row">
+        <label>Add</label>
+        <button className="btn small" onClick={() => sceneAddLod(index)} title="Add a LOD level starting from this instance's model">Add level</button>
+      </div>
+      {!mine.length && <p className="faint vnote">No LOD levels for this instance.</p>}
+      {mine.map(({ lod, li }) => (
+        <SceneLodRow key={lod.id} lod={lod} assets={assets} path={path} issues={issuesFor(`lods[${li}]`)} />
+      ))}
+      {defaults.length > 0 && (
+        <>
+          <div className="section-t">Default group</div>
+          {defaults.map(({ lod, li }) => (
+            <SceneLodRow key={lod.id} lod={lod} assets={assets} path={path} issues={issuesFor(`lods[${li}]`)} />
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
 function SceneInspector() {
   const scene = useM((s) => s.scene);
   const sel = useM((s) => s.sel);
+  const past = useM((s) => s.past.length), future = useM((s) => s.future.length);
+  const path = useM((s) => s.path);
+  const tree = useStore((s) => s.tree);
+  const assets = useMemo(() => flatten(tree).filter((n) => n.type === 'file' && modelFormat(n.path) !== null).map((n) => n.path), [tree]);
   if (!scene) return null;
   const summary = scene.summary;
+  const doc = scene.doc;
+  const instances = (doc.instances || []) as any[];
+  const validSel = sel.filter((i) => Number.isInteger(i) && i >= 0 && i < instances.length);
+  const oneIndex = validSel.length === 1 ? validSel[0] : -1;
+  const one = oneIndex >= 0 ? instances[oneIndex] : null;
+  const allIssues: SceneIssueLine[] = [
+    ...(summary.errors || []).map((e) => ({ ...e, level: 'error' as const })),
+    ...(summary.warnings || []).map((w) => ({ ...w, level: 'warn' as const })),
+  ];
+  const issuesFor = (prefix: string) => allIssues.filter((e) => e.path === prefix || (e.path || '').startsWith(prefix + '.'));
+  const addMenu = (e: React.MouseEvent) => {
+    const valid: { asset: string; ref: string }[] = [];
+    if (path) {
+      for (const asset of assets) {
+        const resolved = S3.sceneRefForPath(path, asset);
+        if (resolved.ok) valid.push({ asset, ref: resolved.path as string });
+      }
+    }
+    valid.sort((a, b) => a.ref.localeCompare(b.ref));
+    if (!valid.length) { openMenu(e, [{ label: 'No project models beside this scene', disabled: true }]); return; }
+    openMenu(e, valid.map(({ asset, ref }) => ({ label: ref, onClick: () => { void sceneAddModel(asset); } })));
+  };
   const b = summary.bounds;
   const c = summary.counts;
   return (
     <div className="side mside">
+      <div className="card layers-card">
+        <div className="card-h">Instances<span className="grow" />
+          <button className="ib xs" title="Add model" aria-label="Add model" onClick={addMenu}><I.plusCircle size={14} /></button>
+          <button className="ib xs" title="Duplicate selected instance (⌘D)" aria-label="Duplicate selected instance" disabled={!validSel.length} onClick={() => sceneDuplicateSelection()}><I.duplicate size={14} /></button>
+          <button className="ib xs" title="Delete selected instance (Delete)" aria-label="Delete selected instance" disabled={!validSel.length} onClick={() => sceneRemoveSelection()}><I.trash size={14} /></button>
+          <button className="ib xs" title="Undo (⌘Z)" disabled={!past} onClick={() => modelUndo()}><I.undo size={14} /></button>
+          <button className="ib xs" title="Redo (⇧⌘Z)" disabled={!future} onClick={() => modelRedo()}><I.redo size={14} /></button>
+        </div>
+        <div className="layer-list">
+          {instances.map((inst, i) => {
+            const visible = inst.visible !== false;
+            const info = summary.instances?.[i];
+            return (
+              <div key={String(inst.id ?? i) + ':' + i} className={'layer-row mrow ' + (validSel.includes(i) ? 'sel' : '')}
+                role="button" tabIndex={0} aria-pressed={validSel.includes(i)}
+                onClick={(e) => mset({ sel: e.shiftKey ? (validSel.includes(i) ? validSel.filter((x) => x !== i) : [...validSel, i]) : [i] })}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                  e.preventDefault();
+                  mset({ sel: e.shiftKey ? (validSel.includes(i) ? validSel.filter((x) => x !== i) : [...validSel, i]) : [i] });
+                }}
+                title={String(inst.model ?? '')}>
+                <span className="vicon">{visible ? <I.cube size={14} /> : <span className="dot" style={{ background: 'var(--faint)' }} />}</span>
+                <span className="lname" style={visible ? undefined : { opacity: 0.55 }}>{inst.name || inst.id}</span>
+                {!visible && <span className="vtag">hidden</span>}
+                {info?.lodId && <span className="vtag">{info.lodId}</span>}
+                <button className="ib xs" title={visible ? 'Hide instance' : 'Show instance'} aria-label={visible ? 'Hide instance' : 'Show instance'}
+                  onClick={(e) => { e.stopPropagation(); sceneUpdateInstance(i, { visible: !visible }); }}>{visible ? <I.eye size={12} /> : <I.eyeOff size={12} />}</button>
+              </div>
+            );
+          })}
+          {!instances.length && <div className="faint" style={{ padding: '8px 12px' }}>No instances. Add a model to start.</div>}
+        </div>
+      </div>
       <div className="card grow">
-        <div className="card-h">{summary.name || 'Scene'}<span className="grow" /><span className="faint mono">{summary.units}</span></div>
+        <div className="card-h">{one ? (one.name || one.id) : validSel.length > 1 ? `${validSel.length} selected` : (summary.name || 'Scene')}<span className="grow" /><span className="faint mono">{summary.units}</span></div>
         <div className="scroll">
+          {one && (
+            <>
+              <SceneInstanceSection inst={one} index={oneIndex} assets={assets} path={path} issuesFor={issuesFor} />
+              <SceneTransformSection inst={one} index={oneIndex} issues={issuesFor(`instances[${oneIndex}].transform`)} />
+              <SceneCollisionSection scene={scene} inst={one} index={oneIndex} issuesFor={issuesFor} />
+              <SceneLodSection scene={scene} inst={one} index={oneIndex} assets={assets} path={path} issuesFor={issuesFor} />
+            </>
+          )}
+          {!one && validSel.length > 1 && (
+            <div className="section">
+              <div className="section-t">Selection<span className="grow" /><span className="faint mono">{validSel.length}</span></div>
+              <p className="faint vnote">Use the move, rotate and scale tools in the toolbar to transform the selected instances together.</p>
+              <div className="row">
+                <label>Actions</label>
+                <button className="btn small" onClick={() => sceneDuplicateSelection()}>Duplicate</button>
+                <button className="btn small" onClick={() => sceneRemoveSelection()}>Delete</button>
+              </div>
+            </div>
+          )}
+          {!one && validSel.length === 0 && (
+            <div className="section">
+              <div className="section-t">Scene</div>
+              <p className="faint vnote">Select an instance to edit its transform, collision shapes and LOD levels. Model references are relative to the scene folder.</p>
+            </div>
+          )}
           <div className="section">
-            <div className="section-t">Scene</div>
+            <div className="section-t">Scene<span className="grow" /><span className="faint mono">{summary.units}</span></div>
             <div className="row"><label>Instances</label><span className="mono">{c.instances}</span><span className="faint">·</span><span className="faint">{c.visible} visible</span>{c.hidden > 0 && <><span className="faint">·</span><span className="faint">{c.hidden} hidden</span></>}</div>
             <div className="row"><label>Triangles</label><span className="mono">{c.triangles.toLocaleString()}</span></div>
             <div className="row"><label>Size</label><span className="mono">{b ? fmtVec(b.size) : '—'}</span></div>
             <div className="row"><label>Bounds</label><span className="mono">{b ? `(${fmtVec(b.min, 2)}) → (${fmtVec(b.max, 2)})` : '—'}</span></div>
             <div className="row"><label>Collision</label><span className="mono">{c.collision}</span></div>
             <div className="row"><label>LODs</label><span className="mono">{c.lods}</span>{c.lodGroups > 0 && <><span className="faint">·</span><span className="faint">{c.lodGroups} group{c.lodGroups === 1 ? '' : 's'}</span></>}</div>
-          </div>
-          <div className="section">
-            <div className="section-t">Instances<span className="grow" /><span className="faint">{c.visible} visible</span></div>
-            <div className="layer-list">
-              {summary.instances.map((inst, i) => (
-                <div key={inst.id + ':' + i} className={'layer-row mrow ' + (sel.includes(i) ? 'sel' : '')}
-                  onClick={() => mset({ sel: sel.includes(i) ? [] : [i] })} title={inst.model}>
-                  <span className="vicon">{inst.visible ? <I.cube size={14} /> : <span className="dot" style={{ background: 'var(--faint)' }} />}</span>
-                  <span className="lname">{inst.name || inst.id}</span>
-                  {!inst.visible && <span className="vtag">hidden</span>}
-                  {inst.lodId && <span className="vtag">{inst.lodId}</span>}
-                </div>
-              ))}
-              {!summary.instances.length && <div className="faint" style={{ padding: '8px 12px' }}>No instances</div>}
-            </div>
           </div>
           <div className="section">
             <div className="section-t">Checks<span className="grow" />
@@ -570,7 +956,6 @@ function SceneInspector() {
     </div>
   );
 }
-
 function RigParamsCard({ rig }: { rig: any }) {
   const params = useM((s) => s.params);
   const rows = rigParamRows(rig, params);

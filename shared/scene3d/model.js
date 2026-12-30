@@ -3,6 +3,7 @@
 // explicit project root) and are rejected when absolute or escaping that folder.
 import { parseRig3d, validateRig3d } from '../rig3d/model.js';
 import { parseAnim3d, findClip } from '../rig3d/clips.js';
+import { mulMat4, trsMatrix, decomposeTRS } from '../mesh/gltf.js';
 
 export const SCENE3D_FORMAT = 'cosprite/scene3d@1';
 export const COLLISION_TYPES = ['box', 'sphere', 'convex'];
@@ -143,7 +144,7 @@ function orderedLod(lod) {
 
 /** Canonical JSON text with a stable key order. */
 export function stringifyScene3d(doc) {
-  const parsed = parseScene3d(doc);
+  const parsed = parseScene3d(typeof doc === 'string' ? doc : JSON.parse(JSON.stringify(doc)));
   const out = {
     format: SCENE3D_FORMAT,
     units: parsed.units,
@@ -335,6 +336,351 @@ export function validateScene3d(input, options = {}) {
     counts: { instances: scene.instances.length, collision: scene.collision.length, lods: scene.lods.length },
     instances: instanceRefs,
   };
+}
+
+// ------------------------------------------------------------------------------------
+// Pure edit operations: each returns a new, parsed scene document and never mutates its input.
+
+const MODEL_EXT_RE = /\.(glb|gltf|obj|fbx)$/i;
+
+function cloneScene3d(input) {
+  if (typeof input === 'string') return parseScene3d(input);
+  return parseScene3d(JSON.parse(JSON.stringify(input ?? {})));
+}
+
+function requireModelRef(ref, label) {
+  const normalized = normalizeRef(ref);
+  if (!normalized.ok) throw new Scene3dError(normalized.code, `${label} ${normalized.message}`);
+  if (!MODEL_EXT_RE.test(normalized.path)) {
+    throw new Scene3dError('bad-model-format', `${label} must be .glb, .gltf, .obj or .fbx: ${ref}`);
+  }
+  return normalized.path;
+}
+
+function slugId(text, fallback) {
+  const base = String(text || '').replace(/\\/g, '/').split('/').pop().replace(/\.[^.]+$/, '');
+  const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return slug || fallback;
+}
+
+function uniqueId(base, used) {
+  const clean = String(base || '').trim() || 'item';
+  if (!used.has(clean)) return clean;
+  let n = 2;
+  while (used.has(`${clean}_${n}`)) n++;
+  return `${clean}_${n}`;
+}
+
+function requireVec(v, n, code, label) {
+  if (!isVec(v, n)) throw new Scene3dError(code, `${label} must be ${n} numbers`);
+  return [...v];
+}
+
+function requireQuat(v) {
+  if (!isQuat(v)) throw new Scene3dError('bad-transform', 'transform.r must be a non-zero quaternion [x,y,z,w]');
+  const len = Math.hypot(v[0], v[1], v[2], v[3]);
+  return Math.abs(len - 1) < 1e-9 ? [...v] : v.map((x) => x / len);
+}
+
+function normalizedTransform(base, patch) {
+  const cur = base && typeof base === 'object' ? base : identityTransform();
+  const out = {
+    p: Array.isArray(cur.p) ? [...cur.p] : [0, 0, 0],
+    r: Array.isArray(cur.r) ? [...cur.r] : [0, 0, 0, 1],
+    s: Array.isArray(cur.s) ? [...cur.s] : [1, 1, 1],
+  };
+  if (patch == null) return out;
+  if (typeof patch !== 'object' || Array.isArray(patch)) throw new Scene3dError('bad-transform', 'transform must be {p,r,s}');
+  if (patch.p !== undefined) out.p = requireVec(patch.p, 3, 'bad-transform', 'transform.p');
+  if (patch.r !== undefined) out.r = requireQuat(patch.r);
+  if (patch.s !== undefined) out.s = requireVec(patch.s, 3, 'bad-transform', 'transform.s');
+  return out;
+}
+
+/**
+ * Relative scene reference for a project file (e.g. `models/cube.glb` from
+ * `models/demo.scene3d.json`). Returns `{ ok: true, path }` or a `normalizeRef` error;
+ * files outside the scene folder are reported as escaping references.
+ */
+export function sceneRefForPath(scenePath, filePath) {
+  const scene = String(scenePath ?? '').replace(/\\/g, '/');
+  if (!scene || scene.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(scene) || scene.includes('\0')) {
+    return { ok: false, code: 'bad-path', message: `invalid scene path: ${scenePath}` };
+  }
+  const sceneParts = scene.split('/').filter((seg) => seg && seg !== '.');
+  if (sceneParts.some((seg) => seg === '..')) return { ok: false, code: 'escaping-ref', message: `scene path escapes the project: ${scenePath}` };
+  const raw = String(filePath ?? '').replace(/\\/g, '/');
+  if (!raw || raw.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) || raw.includes('\0')) {
+    return { ok: false, code: 'absolute-ref', message: `reference must be relative: ${filePath}` };
+  }
+  const targetParts = raw.split('/').filter((seg) => seg && seg !== '.');
+  if (!targetParts.length) return { ok: false, code: 'bad-ref', message: 'reference is empty after normalising' };
+  if (targetParts.some((seg) => seg === '..')) return { ok: false, code: 'bad-ref', message: `reference must be a project path: ${filePath}` };
+  const dir = sceneParts.slice(0, -1);
+  let common = 0;
+  while (common < dir.length && common < targetParts.length && dir[common] === targetParts[common]) common++;
+  if (common === targetParts.length) return { ok: false, code: 'bad-ref', message: `reference points at the scene folder: ${filePath}` };
+  const rel = [...Array(dir.length - common).fill('..'), ...targetParts.slice(common)].join('/');
+  return normalizeRef(rel);
+}
+
+/** Add a model instance with a deterministic id and identity transform defaults. */
+export function addSceneInstance(sceneInput, opts = {}) {
+  const scene = cloneScene3d(sceneInput);
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Scene3dError('bad-instance', 'instance options must be an object');
+  const model = requireModelRef(opts.model, 'instance model');
+  const used = new Set(scene.instances.filter((inst) => inst && typeof inst.id === 'string').map((inst) => inst.id));
+  let id;
+  if (opts.id != null) {
+    if (typeof opts.id !== 'string' || !opts.id.trim()) throw new Scene3dError('bad-instance-id', 'instance id must be a non-empty string');
+    id = opts.id.trim();
+    if (used.has(id)) throw new Scene3dError('duplicate-instance', `duplicate instance id "${id}"`);
+  } else {
+    id = uniqueId(slugId(opts.name || model, 'instance'), used);
+  }
+  if (opts.name != null && typeof opts.name !== 'string') throw new Scene3dError('bad-instance-name', `instance "${id}" name must be a string`);
+  if (opts.visible != null && typeof opts.visible !== 'boolean') throw new Scene3dError('bad-visible', `instance "${id}" visible must be a boolean`);
+  const inst = { id };
+  if (opts.name != null) inst.name = opts.name;
+  inst.model = model;
+  inst.transform = normalizedTransform(identityTransform(), opts.transform);
+  inst.visible = opts.visible !== false;
+  scene.instances.push(inst);
+  return scene;
+}
+
+/** Edit an instance's name, model, visibility or transform; partial transforms keep other axes. */
+export function updateSceneInstance(sceneInput, instanceId, patch = {}) {
+  const scene = cloneScene3d(sceneInput);
+  const inst = scene.instances.find((x) => x && x.id === instanceId);
+  if (!inst) throw new Scene3dError('unknown-instance', `instance "${instanceId}" does not exist`);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Scene3dError('bad-instance', 'instance patch must be an object');
+  if ('name' in patch) {
+    if (patch.name == null || patch.name === '') delete inst.name;
+    else if (typeof patch.name !== 'string') throw new Scene3dError('bad-instance-name', `instance "${instanceId}" name must be a string`);
+    else inst.name = patch.name;
+  }
+  if ('model' in patch) inst.model = requireModelRef(patch.model, `instance "${instanceId}" model`);
+  if ('visible' in patch) {
+    if (typeof patch.visible !== 'boolean') throw new Scene3dError('bad-visible', `instance "${instanceId}" visible must be a boolean`);
+    inst.visible = patch.visible;
+  }
+  if ('transform' in patch) inst.transform = normalizedTransform(inst.transform, patch.transform);
+  return scene;
+}
+
+/** Replace one instance's model reference, keeping the path rules of scene3d documents. */
+export function replaceSceneInstanceModel(sceneInput, instanceId, model) {
+  return updateSceneInstance(sceneInput, instanceId, { model });
+}
+
+/** Duplicate instances (with their colliders and LOD levels) under deterministic new ids. */
+export function duplicateSceneInstances(sceneInput, ids) {
+  const scene = cloneScene3d(sceneInput);
+  const wanted = new Set((Array.isArray(ids) ? ids : [ids]).filter((id) => typeof id === 'string'));
+  if (!wanted.size) return scene;
+  const usedInstances = new Set(scene.instances.map((inst) => inst.id));
+  const usedColliders = new Set(scene.collision.map((def) => def.id));
+  const usedLods = new Set(scene.lods.map((lod) => lod.id));
+  const newInstances = [], newColliders = [], newLods = [];
+  for (const inst of scene.instances) {
+    if (!wanted.has(inst.id)) continue;
+    const oldId = inst.id;
+    const id = uniqueId(oldId, usedInstances);
+    usedInstances.add(id);
+    const copy = { id };
+    if (inst.name != null) copy.name = `${inst.name} copy`;
+    copy.model = inst.model;
+    copy.transform = { p: [...inst.transform.p], r: [...inst.transform.r], s: [...inst.transform.s] };
+    copy.visible = inst.visible !== false;
+    newInstances.push(copy);
+    for (const def of scene.collision) {
+      if (def.instance !== oldId) continue;
+      const cloned = { id: uniqueId(`${id}_${def.type}`, usedColliders), instance: id, type: def.type };
+      usedColliders.add(cloned.id);
+      if (def.size != null) cloned.size = [...def.size];
+      if (def.center != null) cloned.center = [...def.center];
+      if (def.radius != null) cloned.radius = def.radius;
+      if (def.points != null) cloned.points = def.points.map((p) => [...p]);
+      newColliders.push(cloned);
+    }
+    for (const lod of scene.lods) {
+      if (lod.instance !== oldId) continue;
+      const cloned = { id: uniqueId(`${id}_lod`, usedLods), instance: id, model: lod.model };
+      usedLods.add(cloned.id);
+      if (lod.maxDistance != null) cloned.maxDistance = lod.maxDistance;
+      newLods.push(cloned);
+    }
+  }
+  scene.instances.push(...newInstances);
+  scene.collision.push(...newColliders);
+  scene.lods.push(...newLods);
+  return scene;
+}
+
+/** Remove instances and every collider or LOD level bound to them. */
+export function removeSceneInstances(sceneInput, ids) {
+  const scene = cloneScene3d(sceneInput);
+  const removed = new Set((Array.isArray(ids) ? ids : [ids]).filter((id) => typeof id === 'string'));
+  if (!removed.size) return scene;
+  scene.instances = scene.instances.filter((inst) => !removed.has(inst.id));
+  scene.collision = scene.collision.filter((def) => !removed.has(def.instance));
+  scene.lods = scene.lods.filter((lod) => lod.instance == null || !removed.has(lod.instance));
+  return scene;
+}
+
+function applyColliderPatch(def, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Scene3dError('bad-collider', 'collider patch must be an object');
+  if ('type' in patch) {
+    if (!COLLISION_TYPES.includes(patch.type)) throw new Scene3dError('bad-collider-type', `collider "${def.id}" type must be ${COLLISION_TYPES.join(', ')}`);
+    def.type = patch.type;
+  }
+  if ('size' in patch) {
+    if (patch.size == null) delete def.size;
+    else def.size = requireVec(patch.size, 3, 'bad-collider-size', `collider "${def.id}" size`);
+  }
+  if ('center' in patch) {
+    if (patch.center == null) delete def.center;
+    else def.center = requireVec(patch.center, 3, 'bad-collider-center', `collider "${def.id}" center`);
+  }
+  if ('radius' in patch) {
+    if (patch.radius == null) delete def.radius;
+    else if (isNum(patch.radius)) def.radius = patch.radius;
+    else throw new Scene3dError('bad-collider-radius', `collider "${def.id}" radius must be a number`);
+  }
+  if ('points' in patch) {
+    if (patch.points == null) delete def.points;
+    else if (!Array.isArray(patch.points) || patch.points.some((p) => !isVec(p, 3))) {
+      throw new Scene3dError('bad-collider-points', `collider "${def.id}" points must be [x,y,z] numbers`);
+    } else def.points = patch.points.map((p) => [...p]);
+  }
+  if (def.type !== 'box') delete def.size;
+  if (def.type !== 'sphere') delete def.radius;
+  if (def.type !== 'convex') delete def.points;
+  return def;
+}
+
+/** Add a box, sphere or convex collider bound to an instance. */
+export function addSceneCollider(sceneInput, opts = {}) {
+  const scene = cloneScene3d(sceneInput);
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Scene3dError('bad-collider', 'collider options must be an object');
+  if (typeof opts.instance !== 'string' || !scene.instances.some((inst) => inst && inst.id === opts.instance)) {
+    throw new Scene3dError('collider-instance', `collider references unknown instance "${opts.instance}"`);
+  }
+  if (!COLLISION_TYPES.includes(opts.type)) throw new Scene3dError('bad-collider-type', `collider type must be ${COLLISION_TYPES.join(', ')}`);
+  const used = new Set(scene.collision.map((def) => def.id));
+  let id;
+  if (opts.id != null) {
+    if (typeof opts.id !== 'string' || !opts.id.trim()) throw new Scene3dError('bad-collider-id', 'collider id must be a non-empty string');
+    id = opts.id.trim();
+    if (used.has(id)) throw new Scene3dError('duplicate-collider', `duplicate collider id "${id}"`);
+  } else {
+    id = uniqueId(`${opts.instance}_${opts.type}`, used);
+  }
+  const def = { id, instance: opts.instance, type: opts.type };
+  applyColliderPatch(def, opts);
+  scene.collision.push(def);
+  return scene;
+}
+
+/** Edit a collider's shape type or numeric shape fields; null clears an optional field. */
+export function updateSceneCollider(sceneInput, colliderId, patch = {}) {
+  const scene = cloneScene3d(sceneInput);
+  const def = scene.collision.find((c) => c && c.id === colliderId);
+  if (!def) throw new Scene3dError('unknown-collider', `collider "${colliderId}" does not exist`);
+  applyColliderPatch(def, patch);
+  return scene;
+}
+
+export function removeSceneCollider(sceneInput, colliderId) {
+  const scene = cloneScene3d(sceneInput);
+  const index = scene.collision.findIndex((c) => c && c.id === colliderId);
+  if (index < 0) throw new Scene3dError('unknown-collider', `collider "${colliderId}" does not exist`);
+  scene.collision.splice(index, 1);
+  return scene;
+}
+
+/** Add a LOD level for an instance (or the default group when no instance is given). */
+export function addSceneLod(sceneInput, opts = {}) {
+  const scene = cloneScene3d(sceneInput);
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) throw new Scene3dError('bad-lod', 'lod options must be an object');
+  const model = requireModelRef(opts.model, 'lod model');
+  let instance = null;
+  if (opts.instance != null) {
+    if (typeof opts.instance !== 'string' || !scene.instances.some((inst) => inst && inst.id === opts.instance)) {
+      throw new Scene3dError('lod-instance', `lod references unknown instance "${opts.instance}"`);
+    }
+    instance = opts.instance;
+  }
+  const used = new Set(scene.lods.map((lod) => lod.id));
+  let id;
+  if (opts.id != null) {
+    if (typeof opts.id !== 'string' || !opts.id.trim()) throw new Scene3dError('bad-lod-id', 'lod id must be a non-empty string');
+    id = opts.id.trim();
+    if (used.has(id)) throw new Scene3dError('duplicate-lod', `duplicate lod id "${id}"`);
+  } else {
+    id = uniqueId(`${instance || 'default'}_lod`, used);
+  }
+  const lod = { id };
+  if (instance != null) lod.instance = instance;
+  lod.model = model;
+  if (opts.maxDistance != null) {
+    if (!isNum(opts.maxDistance)) throw new Scene3dError('bad-lod-distance', `lod "${id}" maxDistance must be a number`);
+    lod.maxDistance = opts.maxDistance;
+  }
+  scene.lods.push(lod);
+  return scene;
+}
+
+/** Edit a LOD level's model, instance group or maxDistance; null clears maxDistance. */
+export function updateSceneLod(sceneInput, lodId, patch = {}) {
+  const scene = cloneScene3d(sceneInput);
+  const lod = scene.lods.find((l) => l && l.id === lodId);
+  if (!lod) throw new Scene3dError('unknown-lod', `lod "${lodId}" does not exist`);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Scene3dError('bad-lod', 'lod patch must be an object');
+  if ('model' in patch) lod.model = requireModelRef(patch.model, `lod "${lodId}" model`);
+  if ('maxDistance' in patch) {
+    if (patch.maxDistance == null) delete lod.maxDistance;
+    else if (!isNum(patch.maxDistance)) throw new Scene3dError('bad-lod-distance', `lod "${lodId}" maxDistance must be a number`);
+    else lod.maxDistance = patch.maxDistance;
+  }
+  if ('instance' in patch) {
+    if (patch.instance == null) delete lod.instance;
+    else if (typeof patch.instance !== 'string' || !scene.instances.some((inst) => inst && inst.id === patch.instance)) {
+      throw new Scene3dError('lod-instance', `lod "${lodId}" references unknown instance "${patch.instance}"`);
+    } else lod.instance = patch.instance;
+  }
+  return scene;
+}
+
+export function removeSceneLod(sceneInput, lodId) {
+  const scene = cloneScene3d(sceneInput);
+  const index = scene.lods.findIndex((l) => l && l.id === lodId);
+  if (index < 0) throw new Scene3dError('unknown-lod', `lod "${lodId}" does not exist`);
+  scene.lods.splice(index, 1);
+  return scene;
+}
+
+/** Apply a world-space 4x4 matrix to instances (composing with each instance transform). */
+export function transformSceneInstances(sceneInput, ids, matrix) {
+  const scene = cloneScene3d(sceneInput);
+  const chosen = new Set((Array.isArray(ids) ? ids : [ids]).filter((id) => typeof id === 'string'));
+  if (!chosen.size) return scene;
+  for (const id of chosen) {
+    if (!scene.instances.some((inst) => inst && inst.id === id)) throw new Scene3dError('unknown-instance', `instance "${id}" does not exist`);
+  }
+  const m = Array.from(matrix || []).map(Number);
+  if (m.length !== 16 || m.some((v) => !Number.isFinite(v))) {
+    throw new Scene3dError('bad-transform', 'world matrix must be 16 finite numbers');
+  }
+  const M = Float64Array.from(m);
+  for (const inst of scene.instances) {
+    if (!chosen.has(inst.id)) continue;
+    const t = inst.transform || identityTransform();
+    const next = decomposeTRS(mulMat4(M, trsMatrix(t.p, t.r, t.s)));
+    inst.transform = { p: next.translation, r: next.rotation, s: next.scale };
+  }
+  return scene;
 }
 
 /** Compact description for `scene.mjs info`. */

@@ -3,7 +3,7 @@
 // an on-canvas transform gizmo for the move, rotate and scale tools.
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection, setSceneViewDistance,
+  useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection, sceneTransformSelection, setSceneViewDistance,
   modelSelectMeshFaces, modelSelectMeshVertices, selectJoint,
 } from './mstore';
 import { GL, MM } from './lib';
@@ -11,6 +11,23 @@ import { createTextureCache } from './load';
 import type { TextureCache } from './load';
 import { I } from '../components/Icons';
 import { handleModelKey, hasOpenDialog, isTypingTarget, modelShortcutPreventDefault } from './keys';
+
+/** World-space origins of the selected glTF nodes or scene instances, for the gizmo pivot. */
+function selectedPoints(st: { doc: any; sel: number[]; format: string | null }): [number, number, number][] {
+  if (st.format === 'scene3d') {
+    const instances = st.doc?.instances || [];
+    return st.sel
+      .filter((i) => Number.isInteger(i) && i >= 0 && i < instances.length)
+      .map((i) => {
+        const p = instances[i]?.transform?.p;
+        return Array.isArray(p) && p.length >= 3 ? [Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0] : [0, 0, 0];
+      });
+  }
+  const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
+  return st.sel
+    .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
+    .map((i) => [worlds[i][12], worlds[i][13], worlds[i][14]] as [number, number, number]);
+}
 
 export default function ModelCanvas() {
   const path = useM((s) => s.path);
@@ -58,7 +75,6 @@ export default function ModelCanvas() {
         key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey,
         typing: isTypingTarget(e.target),
         dialogOpen: hasOpenDialog(),
-        readOnly: mget().format === 'scene3d',
       });
       if (action && modelShortcutPreventDefault(action)) e.preventDefault();
     };
@@ -142,7 +158,7 @@ export default function ModelCanvas() {
   // TransformControls. Each drag edits the live model without history and commits one step.
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !doc || format === 'scene3d') return;
+    if (!viewer || !doc) return;
     let cancelled = false;
     let THREE: any = null;
     let controls: any = null;
@@ -172,10 +188,7 @@ export default function ModelCanvas() {
       const onDown = () => {
         const st = mget();
         if (!st.doc || st.editMode === 'mesh' || !st.sel.length || !proxy) return;
-        const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
-        const pts = st.sel
-          .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
-          .map((i) => [worlds[i][12], worlds[i][13], worlds[i][14]] as [number, number, number]);
+        const pts = selectedPoints(st);
         if (!pts.length) return;
         const pivot: [number, number, number] = [
           pts.reduce((a, p) => a + p[0], 0) / pts.length,
@@ -203,7 +216,10 @@ export default function ModelCanvas() {
         } else {
           return;
         }
-        const changed = modelTransformSelection(m.elements, { record: false, baseDoc: g.baseDoc });
+        const st = mget();
+        const changed = st.format === 'scene3d'
+          ? sceneTransformSelection(m.elements, { record: false, baseDoc: g.baseDoc })
+          : modelTransformSelection(m.elements, { record: false, baseDoc: g.baseDoc });
         if (changed) g.changed = true;
       };
       controls.addEventListener('mouseDown', onDown);
@@ -242,12 +258,8 @@ export default function ModelCanvas() {
     if (gestureRef.current) return;
     const st = mget();
     const mode = st.tool === 'select' ? null : st.tool === 'move' ? 'translate' : st.tool;
-    const indices = (st.sel || []).filter((i) => st.doc?.nodes?.[i]);
-    if (!st.doc || st.editMode === 'mesh' || !mode || !indices.length) { controls.detach(); return; }
-    const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
-    const pts = indices
-      .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
-      .map((i) => [worlds[i][12], worlds[i][13], worlds[i][14]] as [number, number, number]);
+    if (!st.doc || st.editMode === 'mesh' || !mode) { controls.detach(); return; }
+    const pts = selectedPoints(st);
     if (!pts.length) { controls.detach(); return; }
     const pivot = [0, 1, 2].map((c) => pts.reduce((a, p) => a + p[c], 0) / pts.length);
     proxy.position.set(pivot[0], pivot[1], pivot[2]);
@@ -349,17 +361,6 @@ export default function ModelCanvas() {
     );
   }
   const sceneErrors = scene?.summary.errors || [];
-  if (scene && !model?.primitives?.length && sceneErrors.length) {
-    return (
-      <div className="empty model-error">
-        <div>
-          <I.closeCircle size={36} />
-          <h2>Can’t assemble this scene</h2>
-          <p className="muted">{sceneErrors.map((e) => e.message).join('\n')}</p>
-        </div>
-      </div>
-    );
-  }
   return (
     <>
       <div className="model-stage" ref={host}>

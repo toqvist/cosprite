@@ -455,6 +455,54 @@ describe('rig3d analysis', () => {
     const drift = analyzeRig3d(model, rig, doc, { clip: 'drift' });
     expect(drift.warnings.some((w) => w.code === 'root-drift')).toBe(true);
   });
+
+  it('flags left and right limbs moving in exact sync as twinning', () => {
+    const model = modelOf();
+    const rig = barRig();
+    rig.skeleton.roles = { ...rig.skeleton.roles, arm_l: 'base', arm_r: 'tip' };
+    const synced = anim3d([{
+      id: 'sync', length: 8, loop: false,
+      tracks: [
+        { target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 8, v: 60, interp: 'linear' }] },
+        { target: 'joint:tip.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 8, v: 60, interp: 'linear' }] },
+      ],
+    }]);
+    const rep = analyzeRig3d(model, rig, synced, { clip: 'sync' });
+    expect(rep.clips.sync.twinning.arm.correlation).toBeCloseTo(1, 2);
+    const warn = rep.warnings.find((w) => w.code === 'twinning');
+    expect(warn).toBeTruthy();
+    expect(warn.clip).toBe('sync');
+    expect(warn.message).toMatch(/arms move in exact sync/);
+
+    const offset = anim3d([{
+      id: 'offset', length: 8, loop: false,
+      tracks: [
+        { target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 8, v: 60, interp: 'linear' }] },
+        { target: 'joint:tip.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 4, v: 50, interp: 'linear' }, { f: 8, v: 10, interp: 'linear' }] },
+      ],
+    }]);
+    const varied = analyzeRig3d(model, rig, offset, { clip: 'offset' });
+    expect(varied.warnings.some((w) => w.code === 'twinning')).toBe(false);
+  });
+
+  it('warns when an IK solver cannot reach its target', () => {
+    const model = modelOf();
+    const rig = barRig();
+    rig.ik = [{ id: 'reach', joints: ['base', 'tip'], target: [10, 0, 0], bend: [0, 0, 1] }];
+    const doc = anim3d([{ id: 'still', length: 4, loop: false, tracks: [] }]);
+    const rep = analyzeRig3d(model, rig, doc, { clip: 'still' });
+    const warn = rep.warnings.find((w) => w.code === 'ik-reach');
+    expect(warn).toBeTruthy();
+    expect(warn.clip).toBe('still');
+    expect(warn.count).toBe(5);
+    expect(warn.message).toMatch(/IK "reach" cannot reach its target on 5 frame\(s\)/);
+    expect(rep.clips.still.warnings.some((w) => w.code === 'ik-reach')).toBe(true);
+
+    const reachableRig = barRig();
+    reachableRig.ik = [{ id: 'reach', joints: ['base', 'tip'], target: [1, 0, 0], bend: [0, 0, 1] }];
+    const ok = analyzeRig3d(model, reachableRig, doc, { clip: 'still' });
+    expect(ok.warnings.some((w) => w.code === 'ik-reach')).toBe(false);
+  });
 });
 
 describe('rig3d ops', () => {
@@ -857,6 +905,56 @@ describe('bin/rig3d.mjs CLI', () => {
     expect(r.status).toBe(0);
     // The 90° bent bar is visibly different from the rest pose.
     expect(fs.readFileSync(outA).equals(fs.readFileSync(rest))).toBe(false);
+  });
+
+  it('renders deterministic non-empty onion and trails PNGs, including contact sheets', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const nonEmpty = (png) => png.data.some((v, i) => i % 4 === 3 && v > 0);
+
+    const onionA = path.join(dir, 'onionA.png');
+    const onionB = path.join(dir, 'onionB.png');
+    const onionArgs = ['render', glb, onionA, '--clip', 'spin', '--frame', '9', '--onion', '--before', '2', '--after', '1', '--every', '1', '--size', '32'];
+    expect(runCli(onionArgs).status).toBe(0);
+    expect(runCli([...onionArgs.slice(0, 2), onionB, ...onionArgs.slice(3)]).status).toBe(0);
+    expect(fs.readFileSync(onionA).equals(fs.readFileSync(onionB))).toBe(true);
+    const opng = PNG.sync.read(fs.readFileSync(onionA));
+    expect(opng.width).toBe(32);
+    expect(opng.height).toBe(32);
+    expect(nonEmpty(opng)).toBe(true);
+    const plainOnion = path.join(dir, 'plain-onion.png');
+    expect(runCli(['render', glb, plainOnion, '--clip', 'spin', '--frame', '9', '--size', '32', '--views', 'front']).status).toBe(0);
+    expect(fs.readFileSync(onionA).equals(fs.readFileSync(plainOnion))).toBe(false);
+
+    const trailsA = path.join(dir, 'trailsA.png');
+    const trailsB = path.join(dir, 'trailsB.png');
+    const trailArgs = ['render', glb, trailsA, '--clip', 'spin', '--trails', '--from', '0', '--to', '24', '--every', '2', '--joints', 'tip', '--size', '48'];
+    expect(runCli(trailArgs).status).toBe(0);
+    expect(runCli([...trailArgs.slice(0, 2), trailsB, ...trailArgs.slice(3)]).status).toBe(0);
+    expect(fs.readFileSync(trailsA).equals(fs.readFileSync(trailsB))).toBe(true);
+    const tpng = PNG.sync.read(fs.readFileSync(trailsA));
+    expect(tpng.width).toBe(48);
+    expect(tpng.height).toBe(48);
+    expect(nonEmpty(tpng)).toBe(true);
+    const plainTrails = path.join(dir, 'plain-trails.png');
+    expect(runCli(['render', glb, plainTrails, '--clip', 'spin', '--frame', '0', '--size', '48', '--views', 'front']).status).toBe(0);
+    expect(fs.readFileSync(trailsA).equals(fs.readFileSync(plainTrails))).toBe(false);
+
+    const onionSheet = path.join(dir, 'onion-sheet.png');
+    const os = runCli(['render', glb, onionSheet, '--clip', 'spin', '--onion', '--sheets', '--from', '0', '--to', '12', '--every', '6', '--before', '1', '--after', '0', '--ghost-every', '2', '--columns', '2', '--size', '24']);
+    expect(os.status).toBe(0);
+    const ospng = PNG.sync.read(fs.readFileSync(onionSheet));
+    expect(ospng.width).toBe(48);
+    expect(ospng.height).toBe(48);
+    expect(nonEmpty(ospng)).toBe(true);
+
+    const trailsSheet = path.join(dir, 'trails-sheet.png');
+    const ts = runCli(['render', glb, trailsSheet, '--clip', 'spin', '--trails', '--sheets', '--from', '0', '--to', '12', '--every', '6', '--joints', 'tip', '--size', '24', '--columns', '3']);
+    expect(ts.status).toBe(0);
+    const tspng = PNG.sync.read(fs.readFileSync(trailsSheet));
+    expect(tspng.width).toBe(72);
+    expect(tspng.height).toBe(24);
+    expect(nonEmpty(tspng)).toBe(true);
   });
 
   it('renders textures by default and flat with --no-texture', () => {

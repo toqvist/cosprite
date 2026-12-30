@@ -8,6 +8,32 @@ import { quatAngleDeg, quatMul, quatConj, dist3, sub3, len3, clean } from './mat
 const R = (v, d = 3) => clean(v, d);
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
+function corr(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (n < 3) return 0;
+  let ma = 0, mb = 0;
+  for (let i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+  ma /= n; mb /= n;
+  let sab = 0, saa = 0, sbb = 0;
+  for (let i = 0; i < n; i++) {
+    const x = a[i] - ma, y = b[i] - mb;
+    sab += x * y; saa += x * x; sbb += y * y;
+  }
+  return saa < 1e-6 || sbb < 1e-6 ? 0 : sab / Math.sqrt(saa * sbb);
+}
+
+/** Rotation vector (axis * angle, degrees) from quaternion a to q relative to a. */
+function rotationDeltaVec(a, q) {
+  let d = quatMul(q, quatConj(a));
+  if (d[3] < 0) d = [-d[0], -d[1], -d[2], -d[3]];
+  const w = Math.max(-1, Math.min(1, d[3]));
+  const angle = 2 * Math.acos(w) * 180 / Math.PI;
+  const s = Math.sqrt(Math.max(0, 1 - w * w));
+  if (s < 1e-9 || angle < 1e-9) return [0, 0, 0];
+  const k = angle / s;
+  return [d[0] * k, d[1] * k, d[2] * k];
+}
+
 /** Skeleton + skin weight checks that need no clip. */
 export function checkRig3d(model, rig) {
   const validation = validateRig3d(rig, { model });
@@ -104,7 +130,7 @@ export function analyzeClip3d(model, rig, anim, clipRef, opts = {}) {
   }
   for (const [id, count] of Object.entries(ikMiss)) {
     const s = ikStats[id];
-    warn('ik-reach', `IK "${id}" cannot reach its target on ${count} frame(s): the chain is fully stretched or limited`, { joint: id, count, reach: R(s.reach, 4) });
+    warn('ik-reach', `IK "${id}" cannot reach its target on ${count} frame(s): the limb is fully stretched (pops at the knee/elbow)`, { joint: id, count, reach: R(s.reach, 4) });
   }
 
   // pops: one-frame angular spikes in local joint rotation
@@ -193,6 +219,45 @@ export function analyzeClip3d(model, rig, anim, clipRef, opts = {}) {
     }
   }
 
+  // twinning: left and right limbs moving in lockstep (or exact mirror) instead of naturally offset
+  const twinning = {};
+  for (const [a, b] of [['arm_l', 'arm_r'], ['leg_l', 'leg_r']]) {
+    const chainA = roleChain(rig, a), chainB = roleChain(rig, b);
+    const A = chainA[0], B = chainB[0];
+    if (!A || !B || !ctx.byId.has(A) || !ctx.byId.has(B)) continue;
+    const va = [], vb = [];
+    for (let f = 0; f <= n; f++) {
+      va.push(rotationDeltaVec(poses[0].joints[A].r, poses[f].joints[A].r));
+      vb.push(rotationDeltaVec(poses[0].joints[B].r, poses[f].joints[B].r));
+    }
+    // Correlate the rotation axis with the largest swing on either side.
+    let axis = 0, best = -1;
+    for (let c = 0; c < 3; c++) {
+      let ext = 0;
+      for (let f = 0; f <= n; f++) ext = Math.max(ext, Math.abs(va[f][c]), Math.abs(vb[f][c]));
+      if (ext > best) { best = ext; axis = c; }
+    }
+    const da = va.map((v) => v[axis]);
+    const db = vb.map((v) => v[axis]);
+    const r = corr(da, db);
+    const mirror = corr(da, db.map((x) => -x));
+    twinning[a.split('_')[0]] = { correlation: R(r, 2), mirrored: R(mirror, 2) };
+    // limbs that only follow the body (IK legs whose feet are not keyed) bend together by nature: not twinning
+    const keyed = (limb) => {
+      const bonesOf = new Set(limb || []);
+      for (const ik of rig.ik || []) {
+        const solverJoints = ik.joints || ik.bones || [];
+        if (solverJoints.some((x) => bonesOf.has(x)) && typeof ik.target === 'string') bonesOf.add(ik.target);
+      }
+      return (clip.tracks || []).some((tr) => [...bonesOf].some((x) => String(tr.target || '').startsWith(`joint:${x}.`)));
+    };
+    const moving = keyed(chainA) && keyed(chainB)
+      && Math.max(...da.map(Math.abs)) > 3 && Math.max(...db.map(Math.abs)) > 3;
+    if (moving && (r > 0.95 || mirror > 0.95)) {
+      warn('twinning', `${a.split('_')[0]}s move in exact sync (r=${R(Math.max(r, mirror), 2)}): offset one side by a few frames or change its amplitude so the pose reads as natural`);
+    }
+  }
+
   // loop seam
   let loopSeam = null;
   if (clip.loop) {
@@ -210,7 +275,7 @@ export function analyzeClip3d(model, rig, anim, clipRef, opts = {}) {
   }
   return {
     clip: clip.id, frames: n, fps, length: clip.length, loop: !!clip.loop,
-    loopSeam, rootMotion, contacts, bones, ik, pops: totalPops, warnings,
+    loopSeam, rootMotion, contacts, twinning, bones, ik, pops: totalPops, warnings,
   };
 }
 

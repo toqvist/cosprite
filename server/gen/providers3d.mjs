@@ -76,7 +76,7 @@ function providerDef(id, cfg = readConfig()) {
     env: entry.env ? [entry.env] : [],
     baseUrl: String(entry.baseUrl || '').replace(/\/+$/, ''),
     model: entry.model || '',
-    blurb: 'Generic 3D provider. Each generation spends that provider\'s credits.',
+    blurb: 'Generic 3D provider. Each generation is billed at this provider\'s own prices; cosprite does not know or estimate the cost.',
     mapping: entry.mapping || null,
     createTask: httpCreateTask,
     pollTask: httpPollTask,

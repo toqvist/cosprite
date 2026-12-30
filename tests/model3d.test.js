@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,9 +37,10 @@ import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
 import { boneOverlaySegments, createBoneOverlayObject, createMeshSelectionObject, nearestVertexInFace, jointWorldPositions, jointScreenPositions, pickJointAt } from '../src/lib/model3d.ts';
 import { formatAnalyzeReport, runRigAnalysis, buildJointTree, jointRoleMap } from '../src/model3d/ModelInspector.tsx';
+import { GenerateModelDialog } from '../src/model3d/GenerateModel.tsx';
 import {
   buildModelRequest, isModelRefImage, normalizeFaceLimit, modelReferenceAssets,
-  defaultModelProviderId, defaultModelForProvider, modelProviderReady,
+  defaultModelProviderId, defaultModelForProvider, modelCostWarning, modelProviderReady,
   initialModelGenJob, canSubmitModelGen, reduceModelGenJob, applyModelGenEvent,
   modelGenWarnings, modelGenErrors,
 } from '../src/model3d/generate.ts';
@@ -1574,6 +1577,32 @@ describe('3D model generation helpers', () => {
     expect(defaultModelProviderId({ ...info, defaults: { model: null } })).toBe('other');
     expect(defaultModelProviderId({ ...info, providers: [info.providers[0]], defaults: { model: null } })).toBe('tripo');
     expect(defaultModelProviderId(null)).toBe('');
+  });
+
+  it('warns that a 3D run is billed at the selected provider and model’s own prices, with no built-in estimate', () => {
+    const acme = { id: 'acme', name: 'Acme 3D', blurb: '', env: [], configured: true, source: 'settings', hint: '…1234', model: 'acme-4', baseUrl: 'https://api.acme.test' };
+    const withModel = modelCostWarning(acme, 'acme-5');
+    expect(withModel).toContain('Acme 3D (acme-5)');
+    expect(withModel).toMatch(/billed to your provider account/);
+    expect(withModel).toMatch(/own prices/);
+    expect(withModel).toMatch(/does not know or estimate the cost/);
+    expect(withModel).toMatch(/pricing before running/);
+    expect(withModel).toMatch(/cannot be undone/);
+    expect(withModel).not.toMatch(/Tripo|H3\.5|30–40/);
+
+    expect(modelCostWarning(acme, '')).toContain('Acme 3D (acme-4)');
+    const none = modelCostWarning(null, '');
+    expect(none).toContain('your connected provider');
+    expect(none).toMatch(/does not know or estimate the cost/);
+    expect(none).not.toContain('Acme 3D');
+  });
+
+  it('renders the unknown-pricing cost warning in the Generate 3D model dialog', () => {
+    const html = renderToStaticMarkup(React.createElement(GenerateModelDialog, { close: () => {} }));
+    expect(html).toContain('Each run with your connected provider is billed to your provider account');
+    expect(html).toMatch(/does not know or estimate the cost/);
+    expect(html).toMatch(/Check the provider’s pricing before running/);
+    expect(html).not.toMatch(/Tripo|H3\.5|30–40/);
   });
 
   it('tracks job phases from socket events and ignores a second submit while busy', () => {

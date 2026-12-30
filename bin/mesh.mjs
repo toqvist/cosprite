@@ -29,7 +29,7 @@ const help = `mesh <command>
             [--pivot origin|feet|center]      out defaults to in for glTF, or <stem>.glb for OBJ/FBX;
                                               output format follows the output extension
 
-3D generation (BYOK; each call spends the user's provider credits)
+3D generation (BYOK; each call is billed at the provider's own prices; cosprite does not estimate cost)
   providers                                              list connected 3D model providers, keys and default model
   providers set <id> [--key K] [--model M]               save a key and/or model (never echoed)
   providers add <id> --name NAME --base-url URL --model MODEL

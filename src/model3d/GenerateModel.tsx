@@ -8,7 +8,7 @@ import { refreshTree, openGeneratedModel, toggleBottom, toast, useStore } from '
 import { modelProvidersDialog } from '../components/Generate';
 import {
   buildModelRequest, canSubmitModelGen, defaultModelForProvider, defaultModelProviderId, initialModelGenJob,
-  isModelRefImage, modelGenErrors, modelGenWarnings, modelProviderById, modelProviderReady,
+  isModelRefImage, modelCostWarning, modelGenErrors, modelGenWarnings, modelProviderById, modelProviderReady,
   modelReferenceAssets, normalizeFaceLimit, runModelGeneration, type ModelGenJobState,
 } from './generate';
 
@@ -110,15 +110,13 @@ export function GenerateModelDialog({ initialRef = '', close }: { initialRef?: s
   const errors = modelGenErrors(job.result);
   const result = job.phase === 'done' ? job.result : null;
   const canSubmit = !busy && requestCheck.ok && configured && !!info && !loadError;
+  const costWarning = modelCostWarning(provider, model);
 
   return (
     <form className="gen-dialog" onSubmit={submit}>
       <h2><I.cube size={16} /> Generate 3D model</h2>
       <p>Turn a prompt or a project image into a GLB in the project’s models folder, with a provenance sidecar beside it.</p>
-      <p className="warn">
-        Each run spends {provider ? `${provider.name} credits` : 'your provider’s credits'}.
-        The provider bills you directly; a submitted run cannot be undone.
-      </p>
+      <p className="warn">{costWarning}</p>
 
       {!info && !loadError && <p className="faint">Loading 3D providers…</p>}
       {loadError && <p className="warn" role="alert">Could not load 3D providers: {loadError}</p>}

@@ -14,6 +14,7 @@ import {
   poseJointProps, sampledChannels, selectJoint, setModelToast,
   modelAddPrimitive, modelDuplicateSelection, modelDeleteSelection, modelSetTool, modelTransformSelection,
   beginModelGesture, endModelGesture, setSceneViewDistance,
+  evaluateModelPose, rigParamRows, rigParamChannels, setRigParam, resetRigParams,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
 import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
@@ -70,7 +71,7 @@ beforeEach(() => {
     sel: [], selJoint: null, tool: 'select', view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
-    posed: null, clipId: null, frame: 0, playing: false,
+    posed: null, clipId: null, frame: 0, playing: false, params: {},
     scene: null,
   });
 });
@@ -847,6 +848,147 @@ describe('3D scene builder', () => {
 
     const wire = await buildTHREEScene(model, { wireframe: true });
     expect(wire.object.children[0].material.wireframe).toBe(true);
+  });
+});
+
+describe('3D rig parameter sliders', () => {
+  // Bend drives base.rx (-45..45°), Tip drives tip.rx (0..30°); both default to the rest pose.
+  const paramRig = () => barRig({
+    extra: {
+      params: [
+        { id: 'bend', name: 'Bend', min: -1, max: 1, step: 0.1, default: 0,
+          drive: [{ target: 'joint:base.rx', map: [[-1, -45], [0, 0], [1, 45]] }] },
+        { id: 'tip', name: 'Tip', min: 0, max: 1, step: 0.05, default: 0,
+          drive: [{ target: 'joint:tip.rx', map: [[0, 0], [1, 30]] }] },
+      ],
+    },
+  });
+  const rounded = (values) => values.map((v) => Number(v.toFixed(4)));
+
+  it('builds slider rows and evaluator channels from rig parameters with clamped overrides', () => {
+    const rig = paramRig();
+    expect(rigParamRows(rig)).toEqual([
+      { id: 'bend', name: 'Bend', min: -1, max: 1, step: 0.1, default: 0, value: 0 },
+      { id: 'tip', name: 'Tip', min: 0, max: 1, step: 0.05, default: 0, value: 0 },
+    ]);
+    expect(rigParamRows(rig, { bend: 5, tip: -2, ghost: 1 })).toEqual([
+      { id: 'bend', name: 'Bend', min: -1, max: 1, step: 0.1, default: 0, value: 1 },
+      { id: 'tip', name: 'Tip', min: 0, max: 1, step: 0.05, default: 0, value: 0 },
+    ]);
+    expect(rigParamRows(rig, { bend: NaN })[0].value).toBe(0);
+    // Missing ranges, steps and names fall back to usable defaults; duplicate ids keep the first.
+    expect(rigParamRows({
+      params: [
+        { id: 'plain', default: 0.25 },
+        { id: 'first', min: 2, max: 6, default: 4, step: -1 },
+        { id: 'first', min: 0, max: 1 },
+        null,
+      ],
+    })).toEqual([
+      { id: 'plain', name: 'plain', min: -1, max: 1, step: 0.01, default: 0.25, value: 0.25 },
+      { id: 'first', name: 'first', min: 2, max: 6, step: 0.01, default: 4, value: 4 },
+    ]);
+    expect(rigParamChannels(rig)).toEqual({});
+    expect(rigParamChannels(rig, { bend: 2, tip: -0.5, ghost: 1 })).toEqual({ 'param:bend': 1, 'param:tip': 0 });
+    expect(rigParamChannels({ params: [{ id: 'x', min: -2, max: -1 }] }, { x: 5 })).toEqual({ 'param:x': -1 });
+    expect(rigParamChannels(rig, { bend: NaN })).toEqual({});
+  });
+
+  it('previews sliders live on bind and clip poses, resets, and stays out of saves and undo', async () => {
+    const rig = paramRig();
+    const anim = anim3d([{ id: 'wave', length: 10, loop: false, tracks: [
+      { target: 'param:bend', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] },
+    ] }]);
+    served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('models/body.rig3d.json', { text: JSON.stringify(rig, null, 2) });
+    served.set('models/body.anim3d.json', { text: JSON.stringify(anim, null, 2) });
+    expect(await openModel('models/body.glb')).toBe(true);
+    let s = mget();
+    expect(s.params).toEqual({});
+    expect(evaluateModelPose(s, { mesh: false }).params).toEqual({ bend: 0, tip: 0 });
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 2, 0]);
+
+    // Scrubbing samples the clip's parameter; a slider override wins over that channel and clamps.
+    setFrame(5);
+    s = mget();
+    expect(evaluateModelPose(s, { mesh: false }).params.bend).toBeCloseTo(0.5, 6);
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 1.8478, 0.7654]);
+    setRigParam('bend', -9);
+    s = mget();
+    expect(s.params).toEqual({ bend: -1 });
+    expect(evaluateModelPose(s, { mesh: false }).params).toEqual({ bend: -1, tip: 0 });
+    expect(rounded(s.posed.bounds.min)).toEqual([-0.25, 0, -1.4142]);
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 1.4142, 0]);
+    expect(s.past.length).toBe(0);
+    expect(s.saveState).toBe('saved');
+
+    // A second parameter poses the tip joint while the clip stays on frame 5; unknown ids and NaN are ignored.
+    const beforeTip = Array.from(s.posed.primitives[0].positions);
+    setRigParam('tip', 1);
+    s = mget();
+    expect(s.params).toEqual({ bend: -1, tip: 1 });
+    expect(Array.from(s.posed.primitives[0].positions)).not.toEqual(beforeTip);
+    setRigParam('ghost', 1);
+    setRigParam('tip', NaN);
+    expect(mget().params).toEqual({ bend: -1, tip: 1 });
+
+    // Reset pose drops the overrides; with a clip active its own parameter value shows again.
+    resetRigParams();
+    s = mget();
+    expect(s.params).toEqual({});
+    expect(evaluateModelPose(s, { mesh: false }).params.bend).toBeCloseTo(0.5, 6);
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 1.8478, 0.7654]);
+
+    // On the bind pose, dragging changes the pose live and Reset pose restores the defaults.
+    setClipId(null);
+    await saveModel();
+    s = mget();
+    expect(s.params).toEqual({});
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 2, 0]);
+    setRigParam('bend', 1);
+    s = mget();
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 1.4142, 1.4142]);
+    resetRigParams();
+    expect(rounded(mget().posed.bounds.max)).toEqual([0.25, 2, 0]);
+
+    // Slider values never schedule a save or reach the sidecar; undo history stays untouched.
+    setRigParam('bend', 1);
+    expect(mget().saveState).toBe('saved');
+    expect(mget().past.length).toBe(0);
+    await saveModel();
+    expect(writes.length).toBe(0);
+
+    // An undoable rig edit records only the rig change and keeps the transient slider value.
+    poseJointProps('base', { rx: 10 });
+    s = mget();
+    expect(s.past.length).toBe(1);
+    expect(s.params).toEqual({ bend: 1 });
+    await saveModel();
+    expect(writes.map((w) => w.path)).toEqual(['models/body.rig3d.json']);
+    const saved = JSON.parse(writes[0].content);
+    expect(saved.params).toEqual(rig.params);
+    expect(saved.skeleton.joints[0].bind.r.map((v) => Number(v.toFixed(4)))).not.toEqual([0, 0, 0, 1]);
+
+    // Undo and redo leave slider values alone and still evaluate them on the restored rig.
+    modelUndo();
+    s = mget();
+    expect(s.params).toEqual({ bend: 1 });
+    expect(s.past.length).toBe(0);
+    expect(s.future.length).toBe(1);
+    expect(evaluateModelPose(s, { mesh: false }).params).toEqual({ bend: 1, tip: 0 });
+    expect(rounded(s.posed.bounds.max)).toEqual([0.25, 1.4142, 1.4142]);
+    modelRedo();
+    s = mget();
+    expect(s.params).toEqual({ bend: 1 });
+    expect(s.past.length).toBe(1);
+    expect(s.future.length).toBe(0);
+
+    // Opening another file clears transient slider values.
+    setRigParam('tip', 1);
+    expect(Object.keys(mget().params).sort()).toEqual(['bend', 'tip']);
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    expect(mget().params).toEqual({});
   });
 });
 

@@ -726,6 +726,37 @@ describe('rig3d parameters, shapes, switches and roles', () => {
     expect(mid.model.primitives[0].positions[6]).toBeCloseTo(-0.125, 6);
   });
 
+  it('evaluates slider parameter overrides over sampled clip channels deterministically', () => {
+    const res = applyOps(rigState(), [
+      { op: 'addParam', id: 'bend', min: -1, max: 1, default: 0, drive: [{ target: 'joint:base.rx', map: [[-1, -45], [0, 0], [1, 45]] }] },
+      { op: 'addParam', id: 'curl', min: 0, max: 1, step: 0.05, default: 0.5, drive: [{ target: 'joint:tip.rx', map: [[0, 0], [1, 30]] }] },
+    ]);
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    const clip = anim3d([{ id: 'wave', length: 10, loop: false, tracks: [
+      { target: 'param:bend', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] },
+    ] }]);
+    const ctx = prepareRig3d(model, res.state.rig);
+    const at5 = sampleClip(findClip(clip, 'wave'), 5, { fps: 24 });
+    const fromClip = evaluatePose(ctx, at5);
+    expect(fromClip.params).toEqual({ bend: 0.5, curl: 0.5 });
+    // bend=0.5 maps base.rx to 22.5° about X: the tip node moves from (0, 1, 0) to (0, cos22.5°, sin22.5°).
+    expect(fromClip.joints.tip.worldPos[1]).toBeCloseTo(Math.cos(Math.PI / 8), 6);
+    expect(fromClip.joints.tip.worldPos[2]).toBeCloseTo(Math.sin(Math.PI / 8), 6);
+
+    // Slider overrides layer over the sampled clip channels: explicit values win and clamp to the range.
+    const overridden = evaluatePose(ctx, { ...at5, 'param:bend': -3, 'param:curl': 2 });
+    expect(overridden.params).toEqual({ bend: -1, curl: 1 });
+    expect(overridden.joints.tip.worldPos[1]).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(overridden.joints.tip.worldPos[2]).toBeCloseTo(-Math.SQRT1_2, 6);
+    expect(quatAngleDeg(overridden.joints.base.r, [0, 0, 0, 1])).toBeCloseTo(45, 6);
+    expect(quatAngleDeg(overridden.joints.tip.r, [0, 0, 0, 1])).toBeCloseTo(30, 6);
+
+    // Repeat evaluation gives the same vertices and rotations, matching deterministic renders.
+    const again = evaluatePose(ctx, { ...at5, 'param:bend': -3, 'param:curl': 2 });
+    expect(Array.from(again.model.primitives[0].positions)).toEqual(Array.from(overridden.model.primitives[0].positions));
+    expect(again.joints.tip.r).toEqual(overridden.joints.tip.r);
+  });
+
   it('simulates spring follow-through that lags, settles and is deterministic', () => {
     const res = applyOps(rigState(), [
       { op: 'addSpring', id: 'flop', joints: ['tip'], stiffness: 120, damping: 8, inertia: 0 },

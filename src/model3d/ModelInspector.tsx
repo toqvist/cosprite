@@ -9,8 +9,11 @@ import {
   modelSetMeshTarget, modelSetMeshSelMode, modelClearMeshSelection, modelMoveSelectedVertices,
   modelDeleteSelectedFaces, modelDuplicateSelectedFaces, modelMirrorSelectedFaces,
   modelOffsetSelectedUVs, modelScaleSelectedUVs, modelRotateSelectedUVs,
+  rigAddJoint, rigUpdateJoint, rigRenameJoint, rigDeleteJoint, rigAssignRole, rigRemoveRole,
+  rigAutoRig, rigBindMesh, rigUnbindMesh, rigAddIK, rigUpdateIK, rigDeleteIK, rigAddConstraint, rigUpdateConstraint, rigDeleteConstraint, clearRigError,
+  type RigIKInput, type RigConstraintInput,
 } from './mstore';
-import { GL, MM, MV, R3A, R3M } from './lib';
+import { GL, MM, MV, R3, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { useStore, flatten } from '../store';
 import { I } from '../components/Icons';
@@ -112,11 +115,12 @@ function GltfModelInspector() {
         </div>
       </div>
       {rig && <RigParamsCard rig={rig} />}
-      {rig && <JointsCard rig={rig} doc={doc} selJoint={selJoint} />}
+      {doc && model && <RigAuthoringCard rig={rig} model={model} selJoint={selJoint} />}
       {rig && model && <RigCheckCard model={model} rig={rig} />}
       <div className="card grow">
         <div className="card-h">{one ? one.name : sel.length > 1 ? `${sel.length} selected` : selJoint ? 'Joint' : 'Model'}</div>
         <div className="scroll">
+          {selJoint && rig && doc && <JointEditSection key={'edit-' + selJoint} jointId={selJoint} rig={rig} />}
           {selJoint && rig && doc && <JointPoseSection key={selJoint} jointId={selJoint} rig={rig} doc={doc} />}
           {editMode === 'mesh' && model && doc && <MeshSection model={model} />}
           {one && doc && <TransformSection key={one.index} node={one} doc={doc} />}
@@ -351,7 +355,7 @@ function MaterialsSection({ node, model }: { node: ModelNode; model: MeshModel }
   );
 }
 
-function NameRow({ value, onCommit }: { value: string; onCommit: (name: string) => void }) {
+function NameRow({ value, onCommit, placeholder }: { value: string; onCommit: (name: string) => void; placeholder?: string }) {
   const [text, setText] = useState(value);
   useEffect(() => { setText(value); }, [value]);
   const commit = () => {
@@ -363,7 +367,7 @@ function NameRow({ value, onCommit }: { value: string; onCommit: (name: string) 
     <div className="row">
       <label>Name</label>
       <div className="field">
-        <input value={text} onChange={(e) => setText(e.target.value)} onBlur={commit}
+        <input value={text} placeholder={placeholder} onChange={(e) => setText(e.target.value)} onBlur={commit}
           onKeyDown={(e) => {
             e.stopPropagation();
             if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
@@ -594,45 +598,466 @@ function RigParamsCard({ rig }: { rig: any }) {
   );
 }
 
-function jointDepths(rig: any): Record<string, number> {
-  const joints = rig?.skeleton?.joints || [];
-  const byId: Record<string, any> = {};
-  for (const j of joints) byId[j.id] = j;
-  const depthOf = (id: string): number => {
-    let d = 0, cur = byId[id];
-    while (cur?.parent && byId[cur.parent] && d < joints.length) { cur = byId[cur.parent]; d++; }
-    return d;
+export interface JointTreeRow { id: string; joint: any; depth: number }
+
+/** Flatten the joint hierarchy into pre-order rows with depth for the inspector tree. */
+export function buildJointTree(rig: any): JointTreeRow[] {
+  const joints = Array.isArray(rig?.skeleton?.joints) ? rig.skeleton.joints as any[] : [];
+  const ids = new Set(joints.map((j) => j?.id).filter((id) => typeof id === 'string'));
+  const byParent = new Map<string | null, any[]>();
+  for (const j of joints) {
+    if (!j || typeof j.id !== 'string') continue;
+    const parent = typeof j.parent === 'string' && ids.has(j.parent) && j.parent !== j.id ? j.parent : null;
+    const list = byParent.get(parent) || [];
+    list.push(j);
+    byParent.set(parent, list);
+  }
+  const rows: JointTreeRow[] = [];
+  const seen = new Set<string>();
+  const visit = (joint: any, depth: number) => {
+    if (!joint || seen.has(joint.id)) return;
+    seen.add(joint.id);
+    rows.push({ id: joint.id, joint, depth });
+    for (const child of byParent.get(joint.id) || []) visit(child, depth + 1);
   };
-  const out: Record<string, number> = {};
-  for (const j of joints) out[j.id] = depthOf(j.id);
+  for (const root of byParent.get(null) || []) visit(root, 0);
+  for (const joint of joints) if (joint && !seen.has(joint.id)) visit(joint, 0);
+  return rows;
+}
+
+/** Roles assigned to each joint id (array-valued limb roles expand to every joint). */
+export function jointRoleMap(rig: any): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const roles = rig?.skeleton?.roles || {};
+  for (const [role, value] of Object.entries(roles)) {
+    if (role === 'ground' || role === 'facing') continue;
+    const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : [];
+    for (const id of list) {
+      if (!id) continue;
+      (out[id] ||= []).push(role);
+    }
+  }
   return out;
 }
 
-function JointsCard({ rig, doc, selJoint }: { rig: any; doc: any; selJoint: string | null }) {
-  const joints = (rig.skeleton?.joints || []) as any[];
-  const depths = useMemo(() => jointDepths(rig), [rig]);
-  const roles = (rig.skeleton?.roles || {}) as Record<string, string>;
-  const roleOf: Record<string, string> = {};
-  for (const [role, id] of Object.entries(roles)) {
-    if (!roleOf[id]) roleOf[id] = role;
-    else if (role !== 'root') roleOf[id] += '/' + role;
-  }
+const COMMON_ROLES = ['root', 'hips', 'spine', 'neck', 'head', 'arm_l', 'arm_r', 'leg_l', 'leg_r'];
+const JOINT_CHANNELS: string[] = Array.isArray(R3.JOINT_CHANNELS) ? R3.JOINT_CHANNELS : ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
+const CONSTRAINT_TYPES = ['aim', 'limit', 'copy', 'transform'];
+const RIG_TABS: { id: 'joints' | 'skin' | 'ik' | 'constraints'; label: string }[] = [
+  { id: 'joints', label: 'Joints' },
+  { id: 'skin', label: 'Skin' },
+  { id: 'ik', label: 'IK' },
+  { id: 'constraints', label: 'Constraints' },
+];
+
+const formatRigValue = (v: any): string => (Array.isArray(v) ? v.map((x) => String(x)).join(', ') : v == null ? '' : String(v));
+
+function uniqueRigId(prefix: string, ids: string[]): string {
+  const taken = new Set(ids);
+  let n = 1;
+  while (taken.has(`${prefix}${n}`)) n++;
+  return `${prefix}${n}`;
+}
+
+interface IKDraft {
+  index: number | null;
+  id: string;
+  joints: string;
+  target: string;
+  tip: string;
+  bend: string;
+  mix: string;
+}
+
+interface ConstraintDraft {
+  index: number | null;
+  type: string;
+  joint: string;
+  channel: string;
+  min: string;
+  max: string;
+  target: string;
+  source: string;
+  from: string;
+  to: string;
+  factor: string;
+  offset: string;
+  rotation: boolean;
+  position: boolean;
+  mix: string;
+}
+
+function RigErrorBanner({ error }: { error: string | null }) {
+  if (!error) return null;
   return (
-    <div className="card joint-card">
-      <div className="card-h">Joints<span className="grow" /><span className="faint mono">{joints.length}</span></div>
-      <div className="layer-list">
-        {joints.map((j) => (
-          <button type="button" key={j.id} className={'layer-row mrow jrow ' + (selJoint === j.id ? 'sel' : '')}
-            style={{ paddingLeft: 10 + depths[j.id] * 14 }}
-            onClick={() => selectJoint(selJoint === j.id ? null : j.id)}
-            aria-pressed={selJoint === j.id}
-            title={`joint ${j.id} · node ${j.node}`}>
-            <span className="vicon"><span className="dot" style={{ background: selJoint === j.id ? 'var(--accent)' : 'var(--faint)' }} /></span>
-            <span className="lname">{j.name || j.id}</span>
-            {roleOf[j.id] && <span className="vtag">{roleOf[j.id]}</span>}
-          </button>
+    <div className="vreport" role="alert" style={{ padding: '0 12px 8px' }}>
+      <div className="w error" style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+        <span style={{ flex: 1 }}>{error}</span>
+        <button className="ib xs" title="Dismiss" aria-label="Dismiss rig error" onClick={() => clearRigError()}><I.close size={12} /></button>
+      </div>
+    </div>
+  );
+}
+
+function RigAuthoringCard({ rig, model, selJoint }: { rig: any; model: MeshModel; selJoint: string | null }) {
+  const rigError = useM((s) => s.rigError);
+  const sel = useM((s) => s.sel);
+  const joints = (rig?.skeleton?.joints || []) as any[];
+  const rows = useMemo(() => buildJointTree(rig), [rig]);
+  const roleMap = useMemo(() => jointRoleMap(rig), [rig]);
+  const validation = useMemo(() => {
+    if (!rig) return null;
+    try { return R3.validateRig3d(rig, { model }); }
+    catch (e) { return { ok: false, errors: [{ code: 'bad-rig', message: String((e as Error)?.message || e) }], warnings: [] as any[] }; }
+  }, [rig, model]);
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [newJoint, setNewJoint] = useState({ id: '', name: '', parent: '', role: '' });
+  const [meshPick, setMeshPick] = useState('');
+  const [ikDraft, setIkDraft] = useState<IKDraft | null>(null);
+  const [constraintDraft, setConstraintDraft] = useState<ConstraintDraft | null>(null);
+  const [tab, setTab] = useState<'joints' | 'skin' | 'ik' | 'constraints'>('joints');
+
+  const meshNodes = useMemo(() => (model?.nodes || []).filter((n: any) => n.mesh != null), [model]);
+  const chosenMesh = meshPick !== '' && meshNodes.some((n: any) => String(n.index) === meshPick)
+    ? Number(meshPick)
+    : meshNodes.find((n: any) => sel.includes(n.index))?.index ?? meshNodes[0]?.index ?? null;
+  const chosenNode: any = meshNodes.find((n: any) => n.index === chosenMesh) ?? null;
+  const bound = chosenNode?.skin != null;
+  const iks = (rig?.ik || []) as any[];
+  const constraints = (rig?.constraints || []) as any[];
+
+  const openAddJoint = () => {
+    setNewJoint((j) => ({ ...j, parent: selJoint || '' }));
+    setAddOpen(true);
+  };
+  const submitJoint = () => {
+    const id = rigAddJoint({ id: newJoint.id, name: newJoint.name, parent: newJoint.parent || null, role: newJoint.role || null });
+    if (!id) return;
+    setAddOpen(false);
+    setNewJoint({ id: '', name: '', parent: '', role: '' });
+    mset({ showBones: true });
+  };
+  const runAutoRig = () => {
+    if (rigAutoRig({ selectJoint: null })) mset({ showBones: true });
+  };
+  const bindMesh = (joint?: string | null) => {
+    if (chosenMesh == null) return;
+    if (rigBindMesh(chosenMesh, joint ? { joint } : {})) mset({ showBones: true });
+  };
+  const unbindMesh = () => {
+    if (chosenMesh != null) rigUnbindMesh(chosenMesh);
+  };
+
+  const startNewIK = () => setIkDraft({
+    index: null, id: uniqueRigId('ik_', iks.map((x) => String(x.id || ''))), joints: '',
+    target: selJoint || '', tip: '', bend: '', mix: '',
+  });
+  const editIK = (index: number) => {
+    const ik = iks[index];
+    if (!ik) return;
+    setIkDraft({
+      index, id: String(ik.id || ''), joints: (ik.joints || ik.bones || []).join(', '),
+      target: formatRigValue(ik.target), tip: ik.tip || '',
+      bend: formatRigValue(ik.bend ?? ik.pole ?? ''), mix: ik.mix != null ? String(ik.mix) : '',
+    });
+  };
+  const submitIK = () => {
+    if (!ikDraft) return;
+    const input: RigIKInput = {
+      id: ikDraft.id, joints: ikDraft.joints, target: ikDraft.target,
+      tip: ikDraft.tip || null, bend: ikDraft.bend || null, mix: ikDraft.mix === '' ? null : ikDraft.mix,
+    };
+    const editing = ikDraft.index != null ? iks[ikDraft.index]?.id : null;
+    const ok = editing != null ? rigUpdateIK(String(editing), input) != null : rigAddIK(input) != null;
+    if (ok) setIkDraft(null);
+  };
+
+  const newConstraintDraft = (): ConstraintDraft => {
+    const joint = selJoint || joints[0]?.id || '';
+    return {
+      index: null, type: 'limit', joint, channel: 'rx', min: '-45', max: '45',
+      target: selJoint || '', source: joint, from: 'rx', to: 'rx', factor: '1', offset: '',
+      rotation: true, position: false, mix: '',
+    };
+  };
+  const editConstraint = (index: number) => {
+    const c = constraints[index];
+    if (!c) return;
+    setConstraintDraft({
+      index, type: c.type, joint: c.joint ?? c.bone ?? '', channel: c.channel ?? 'rx',
+      min: c.min != null ? String(c.min) : '', max: c.max != null ? String(c.max) : '',
+      target: formatRigValue(c.target), source: c.source ?? c.target ?? '',
+      from: c.from ?? 'rx', to: c.to ?? 'rx',
+      factor: c.factor != null ? String(c.factor) : '1', offset: c.offset != null ? formatRigValue(c.offset) : '',
+      rotation: c.rotation !== false, position: !!c.position, mix: c.mix != null ? String(c.mix) : '',
+    });
+  };
+  const submitConstraint = () => {
+    if (!constraintDraft) return;
+    const d = constraintDraft;
+    const input: RigConstraintInput = { type: d.type, joint: d.joint };
+    if (d.mix !== '') input.mix = d.mix;
+    if (d.type === 'limit') { input.channel = d.channel; input.min = d.min; input.max = d.max; }
+    else if (d.type === 'aim') { input.target = d.target; if (d.offset !== '') input.offset = d.offset; }
+    else if (d.type === 'copy') { input.target = d.target; input.rotation = d.rotation; input.position = d.position; if (d.offset !== '') input.offset = d.offset; }
+    else if (d.type === 'transform') {
+      input.source = d.source; input.from = d.from; input.to = d.to;
+      if (d.factor !== '') input.factor = d.factor;
+      if (d.offset !== '') input.offset = d.offset;
+    }
+    const ok = d.index != null ? rigUpdateConstraint(d.index, input) : rigAddConstraint(input);
+    if (ok) setConstraintDraft(null);
+  };
+
+  const constraintSummary = (c: any): string => {
+    const joint = c.joint ?? c.bone ?? '';
+    let text = c.type;
+    if (c.type === 'limit') text = `${joint}.${c.channel} ${c.min}..${c.max}`;
+    else if (c.type === 'aim') text = `${joint} aims at ${formatRigValue(c.target)}`;
+    else if (c.type === 'copy') text = `${joint} copies ${c.target}${c.rotation !== false ? ' rot' : ''}${c.position ? ' pos' : ''}`;
+    else if (c.type === 'transform') text = `${joint} ← ${c.source ?? c.target}.${c.from ?? 'rx'} → .${c.to ?? 'rx'}`;
+    if (c.mix != null) text += ` · mix ${c.mix}`;
+    return text;
+  };
+
+  const submitOnEnter = (fn: () => void) => (e: React.KeyboardEvent) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); fn(); }
+    if (e.key === 'Escape') { e.preventDefault(); setAddOpen(false); setIkDraft(null); setConstraintDraft(null); }
+  };
+
+  return (
+    <div className="card rig-card">
+      <div className="card-h">Rig<span className="grow" /><span className="faint mono">{joints.length} joint{joints.length === 1 ? '' : 's'}</span></div>
+      <div className="seg flat rig-tabs" role="tablist" aria-label="Rig sections">
+        {RIG_TABS.map((t) => (
+          <button key={t.id} type="button" role="tab" id={`rig-tab-${t.id}`} aria-controls={`rig-panel-${t.id}`}
+            aria-selected={tab === t.id} className={tab === t.id ? 'on' : ''} onClick={() => setTab(t.id)}>{t.label}</button>
         ))}
-        {!joints.length && <div className="faint" style={{ padding: '8px 12px' }}>No joints</div>}
+      </div>
+      <RigErrorBanner error={rigError} />
+      <div className="scroll" role="tabpanel" id={`rig-panel-${tab}`} aria-labelledby={`rig-tab-${tab}`}>
+        {validation && validation.errors.length > 0 && (
+          <div className="section">
+            <div className="vreport" role="alert">
+              {validation.errors.map((e: any, i: number) => <div key={i} className="w error"><b className="mono">{e.code}</b> {e.message}</div>)}
+            </div>
+          </div>
+        )}
+        {tab === 'joints' && (
+          <div className="section">
+            <div className="row">
+              <button className="btn small" disabled={joints.length > 0} onClick={runAutoRig} title={joints.length ? 'Auto-rig needs an empty rig; delete its joints first' : 'Create a biped skeleton from the mesh bounds and bind the mesh'}>Auto-rig biped</button>
+              <button className="btn small" onClick={openAddJoint} title="Create a joint with a parent and optional role">+ Joint</button>
+            </div>
+            {addOpen && (
+              <div onKeyDown={submitOnEnter(submitJoint)}>
+                <div className="row"><label>ID</label><div className="field"><input value={newJoint.id} placeholder="joint id" autoFocus onChange={(e) => setNewJoint({ ...newJoint, id: e.target.value })} /></div></div>
+                <div className="row"><label>Name</label><div className="field"><input value={newJoint.name} placeholder="optional" onChange={(e) => setNewJoint({ ...newJoint, name: e.target.value })} /></div></div>
+                <div className="row"><label>Parent</label><div className="field"><select value={newJoint.parent} onChange={(e) => setNewJoint({ ...newJoint, parent: e.target.value })}>
+                  <option value="">None</option>
+                  {joints.map((j: any) => <option key={j.id} value={j.id}>{j.name || j.id}</option>)}
+                </select></div></div>
+                <div className="row"><label>Role</label><div className="field"><input list="rig-role-add-options" value={newJoint.role} placeholder="optional" onChange={(e) => setNewJoint({ ...newJoint, role: e.target.value })} /></div></div>
+                <datalist id="rig-role-add-options">{COMMON_ROLES.map((r) => <option key={r} value={r} />)}</datalist>
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button className="btn small ghost" onClick={() => setAddOpen(false)}>Cancel</button>
+                  <button className="btn small primary" disabled={!newJoint.id.trim()} onClick={submitJoint}>Add joint</button>
+                </div>
+              </div>
+            )}
+            <div className="layer-list" role="tree" aria-label="Joint hierarchy">
+              {rows.map((row) => (
+                <button type="button" key={row.id} className={'layer-row mrow jrow ' + (selJoint === row.id ? 'sel' : '')}
+                  style={{ paddingLeft: 10 + row.depth * 14 }}
+                  role="treeitem" aria-level={row.depth + 1} aria-selected={selJoint === row.id}
+                  onClick={() => selectJoint(selJoint === row.id ? null : row.id)}
+                  aria-pressed={selJoint === row.id}
+                  title={`joint ${row.id} · node ${row.joint.node}`}>
+                  <span className="vicon"><span className="dot" style={{ background: selJoint === row.id ? 'var(--sel-text)' : 'var(--faint)' }} />{row.depth > 0 && <span className="faint" aria-hidden>↳</span>}</span>
+                  <span className="lname">{row.joint.name || row.id}</span>
+                  {row.joint.control && <span className="vtag">control</span>}
+                  {(roleMap[row.id] || []).map((role) => <span key={role} className="vtag">{role}</span>)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {tab === 'skin' && (
+          <div className="section">
+            {meshNodes.length ? (
+              <>
+                <div className="row">
+                  <label>Mesh</label>
+                  <div className="field"><select value={chosenMesh == null ? '' : String(chosenMesh)} onChange={(e) => setMeshPick(e.target.value)}>
+                    {meshNodes.map((n: any) => <option key={n.index} value={String(n.index)}>{n.name || `node ${n.index}`}</option>)}
+                  </select></div>
+                </div>
+                <div className="row">
+                  <label>Status</label>
+                  <span className="faint">{bound ? 'Bound' : 'Not bound'}</span>
+                </div>
+                <div className="row">
+                  <button className="btn small" disabled={chosenMesh == null || !joints.length} onClick={() => bindMesh()} title={joints.length ? 'Bind this mesh node to every skeleton joint with automatic weights' : 'Add joints before binding'}>{bound ? 'Rebind mesh' : 'Bind mesh'}</button>
+                  {selJoint && <button className="btn small" disabled={chosenMesh == null} onClick={() => bindMesh(selJoint)} title={`Bind this mesh rigidly to joint ${selJoint}`}>Bind to joint</button>}
+                  {bound && <button className="btn small ghost" disabled={chosenMesh == null} onClick={unbindMesh} title="Remove the skin binding from this mesh node">Unbind</button>}
+                </div>
+              </>
+            ) : <p className="faint vnote">This model has no mesh nodes.</p>}
+          </div>
+        )}
+        {tab === 'ik' && (
+          <div className="section">
+            {iks.map((ik, i) => (
+              <div key={ik.id || i} className="row">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ik.id}</div>
+                  <div className="faint" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{(ik.joints || ik.bones || []).join(' → ')} → {formatRigValue(ik.target)}</div>
+                </div>
+                <button className="ib xs" title="Edit IK chain" aria-label={`Edit IK ${ik.id}`} onClick={() => editIK(i)}><I.pencil size={12} /></button>
+                <button className="ib xs" title="Delete IK chain" aria-label={`Delete IK ${ik.id}`} onClick={() => rigDeleteIK(String(ik.id))}><I.trash size={12} /></button>
+              </div>
+            ))}
+            {ikDraft && (
+              <div onKeyDown={submitOnEnter(submitIK)}>
+                <div className="row"><label>ID</label><div className="field"><input value={ikDraft.id} disabled={ikDraft.index != null} onChange={(e) => setIkDraft({ ...ikDraft, id: e.target.value })} /></div></div>
+                <div className="row"><label>Joints</label><div className="field"><input value={ikDraft.joints} placeholder="root to tip" onChange={(e) => setIkDraft({ ...ikDraft, joints: e.target.value })} /></div></div>
+                <div className="row"><label>Target</label><div className="field"><input value={ikDraft.target} placeholder="joint or x, y, z" onChange={(e) => setIkDraft({ ...ikDraft, target: e.target.value })} /></div></div>
+                <div className="row"><label>Tip</label><div className="field"><input value={ikDraft.tip} placeholder="optional joint" onChange={(e) => setIkDraft({ ...ikDraft, tip: e.target.value })} /></div></div>
+                <div className="row"><label>Bend</label><div className="field"><input value={ikDraft.bend} placeholder="direction or joint" onChange={(e) => setIkDraft({ ...ikDraft, bend: e.target.value })} /></div></div>
+                <div className="row"><label>Mix</label><div className="field"><input type="number" step={0.1} min={0} max={1} value={ikDraft.mix} placeholder="1" onChange={(e) => setIkDraft({ ...ikDraft, mix: e.target.value })} /></div></div>
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button className="btn small ghost" onClick={() => setIkDraft(null)}>Cancel</button>
+                  <button className="btn small primary" onClick={submitIK}>{ikDraft.index != null ? 'Update IK' : 'Add IK'}</button>
+                </div>
+              </div>
+            )}
+            <div className="row" style={{ marginTop: iks.length ? 8 : 0 }}>
+              <button className="btn small" disabled={!joints.length} onClick={startNewIK} title={joints.length ? 'Add an IK chain' : 'Add joints before adding IK'}>+ IK chain</button>
+            </div>
+          </div>
+        )}
+        {tab === 'constraints' && (
+          <div className="section">
+            {constraints.map((c, i) => (
+              <div key={i} className="row">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.type}</div>
+                  <div className="faint" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{constraintSummary(c)}</div>
+                </div>
+                <button className="ib xs" title="Edit constraint" aria-label={`Edit ${c.type} constraint`} onClick={() => editConstraint(i)}><I.pencil size={12} /></button>
+                <button className="ib xs" title="Delete constraint" aria-label={`Delete ${c.type} constraint`} onClick={() => rigDeleteConstraint(i)}><I.trash size={12} /></button>
+              </div>
+            ))}
+            {constraintDraft && (
+              <div onKeyDown={submitOnEnter(submitConstraint)}>
+                <div className="row"><label>Type</label><div className="field"><select value={constraintDraft.type} onChange={(e) => setConstraintDraft({ ...constraintDraft, type: e.target.value })}>
+                  {CONSTRAINT_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                </select></div></div>
+                <div className="row"><label>Joint</label><div className="field"><select value={constraintDraft.joint} onChange={(e) => setConstraintDraft({ ...constraintDraft, joint: e.target.value })}>
+                  {joints.map((j: any) => <option key={j.id} value={j.id}>{j.name || j.id}</option>)}
+                </select></div></div>
+                {constraintDraft.type === 'limit' && (
+                  <>
+                    <div className="row"><label>Channel</label><div className="field"><select value={constraintDraft.channel} onChange={(e) => setConstraintDraft({ ...constraintDraft, channel: e.target.value })}>
+                      {JOINT_CHANNELS.map((ch) => <option key={ch} value={ch}>{ch}</option>)}
+                    </select></div></div>
+                    <div className="row"><label>Min</label><div className="field"><input type="number" value={constraintDraft.min} onChange={(e) => setConstraintDraft({ ...constraintDraft, min: e.target.value })} /></div></div>
+                    <div className="row"><label>Max</label><div className="field"><input type="number" value={constraintDraft.max} onChange={(e) => setConstraintDraft({ ...constraintDraft, max: e.target.value })} /></div></div>
+                  </>
+                )}
+                {constraintDraft.type === 'aim' && (
+                  <>
+                    <div className="row"><label>Target</label><div className="field"><input value={constraintDraft.target} placeholder="joint or x, y, z" onChange={(e) => setConstraintDraft({ ...constraintDraft, target: e.target.value })} /></div></div>
+                    <div className="row"><label>Offset</label><div className="field"><input value={constraintDraft.offset} placeholder="optional degrees" onChange={(e) => setConstraintDraft({ ...constraintDraft, offset: e.target.value })} /></div></div>
+                  </>
+                )}
+                {constraintDraft.type === 'copy' && (
+                  <>
+                    <div className="row"><label>Target</label><div className="field"><input value={constraintDraft.target} placeholder="joint id" onChange={(e) => setConstraintDraft({ ...constraintDraft, target: e.target.value })} /></div></div>
+                    <div className="row">
+                      <label>Copy</label>
+                      <button type="button" className={'toggle ' + (constraintDraft.rotation ? 'on' : '')} aria-pressed={constraintDraft.rotation} aria-label="Copy rotation" title="Copy rotation" onClick={() => setConstraintDraft({ ...constraintDraft, rotation: !constraintDraft.rotation })} />
+                      <span className="faint">Rotation</span>
+                      <button type="button" className={'toggle ' + (constraintDraft.position ? 'on' : '')} aria-pressed={constraintDraft.position} aria-label="Copy position" title="Copy position" onClick={() => setConstraintDraft({ ...constraintDraft, position: !constraintDraft.position })} />
+                      <span className="faint">Position</span>
+                    </div>
+                    <div className="row"><label>Offset</label><div className="field"><input value={constraintDraft.offset} placeholder="optional degrees" onChange={(e) => setConstraintDraft({ ...constraintDraft, offset: e.target.value })} /></div></div>
+                  </>
+                )}
+                {constraintDraft.type === 'transform' && (
+                  <>
+                    <div className="row"><label>Source</label><div className="field"><select value={constraintDraft.source} onChange={(e) => setConstraintDraft({ ...constraintDraft, source: e.target.value })}>
+                      {joints.map((j: any) => <option key={j.id} value={j.id}>{j.name || j.id}</option>)}
+                    </select></div></div>
+                    <div className="row"><label>From</label><div className="field"><select value={constraintDraft.from} onChange={(e) => setConstraintDraft({ ...constraintDraft, from: e.target.value })}>
+                      {JOINT_CHANNELS.map((ch) => <option key={ch} value={ch}>{ch}</option>)}
+                    </select></div></div>
+                    <div className="row"><label>To</label><div className="field"><select value={constraintDraft.to} onChange={(e) => setConstraintDraft({ ...constraintDraft, to: e.target.value })}>
+                      {JOINT_CHANNELS.map((ch) => <option key={ch} value={ch}>{ch}</option>)}
+                    </select></div></div>
+                    <div className="row"><label>Factor</label><div className="field"><input type="number" step={0.1} value={constraintDraft.factor} onChange={(e) => setConstraintDraft({ ...constraintDraft, factor: e.target.value })} /></div></div>
+                    <div className="row"><label>Offset</label><div className="field"><input type="number" step={0.1} value={constraintDraft.offset} onChange={(e) => setConstraintDraft({ ...constraintDraft, offset: e.target.value })} /></div></div>
+                  </>
+                )}
+                <div className="row"><label>Mix</label><div className="field"><input type="number" step={0.1} min={0} max={1} value={constraintDraft.mix} placeholder="1" onChange={(e) => setConstraintDraft({ ...constraintDraft, mix: e.target.value })} /></div></div>
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button className="btn small ghost" onClick={() => setConstraintDraft(null)}>Cancel</button>
+                  <button className="btn small primary" onClick={submitConstraint}>{constraintDraft.index != null ? 'Update constraint' : 'Add constraint'}</button>
+                </div>
+              </div>
+            )}
+            <div className="row" style={{ marginTop: constraints.length ? 8 : 0 }}>
+              <button className="btn small" disabled={!joints.length} onClick={() => setConstraintDraft(newConstraintDraft())} title={joints.length ? 'Add a constraint' : 'Add joints before adding constraints'}>+ Constraint</button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function JointEditSection({ jointId, rig }: { jointId: string; rig: any }) {
+  const joints = (rig?.skeleton?.joints || []) as any[];
+  const joint = joints.find((j: any) => j.id === jointId);
+  const [role, setRole] = useState('');
+  if (!joint) return null;
+  const roles = jointRoleMap(rig)[jointId] || [];
+  const assign = () => {
+    const name = role.trim();
+    if (!name) return;
+    if (rigAssignRole(name, jointId)) setRole('');
+  };
+  return (
+    <div className="section">
+      <div className="section-t">Joint<span className="grow" /><span className="faint mono">{jointId}</span></div>
+      <NameRow value={joint.name || ''} placeholder="Display name" onCommit={(name) => rigRenameJoint(jointId, name)} />
+      <div className="row">
+        <label>Parent</label>
+        <div className="field"><select value={joint.parent || ''} onChange={(e) => rigUpdateJoint(jointId, { parent: e.target.value || null })}>
+          <option value="">None</option>
+          {joints.filter((j: any) => j.id !== jointId).map((j: any) => <option key={j.id} value={j.id}>{j.name || j.id}</option>)}
+        </select></div>
+      </div>
+      <div className="row" style={{ flexWrap: 'wrap' }}>
+        <label>Roles</label>
+        {!roles.length && <span className="faint">None</span>}
+        {roles.map((r) => (
+          <span key={r} className="vtag" style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginLeft: 0 }}>{r}
+            <button className="ib xs" style={{ width: 14, height: 14 }} title={`Remove role ${r}`} aria-label={`Remove role ${r}`} onClick={() => rigRemoveRole(r, jointId)}><I.close size={10} /></button>
+          </span>
+        ))}
+      </div>
+      <div className="row">
+        <label>Role</label>
+        <div className="field"><input list="rig-role-edit-options" value={role} placeholder="add a role" onChange={(e) => setRole(e.target.value)}
+          onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); assign(); } if (e.key === 'Escape') setRole(''); }} /></div>
+        <button className="btn small" disabled={!role.trim()} onClick={assign}>Assign</button>
+      </div>
+      <datalist id="rig-role-edit-options">{COMMON_ROLES.map((r) => <option key={r} value={r} />)}</datalist>
+      <div className="row" style={{ marginTop: 8 }}>
+        <button className="btn small danger" onClick={() => rigDeleteJoint(jointId)} title="Delete this joint when no child joint, IK, constraint, skin or clip uses it">Delete joint</button>
       </div>
     </div>
   );

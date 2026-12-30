@@ -122,24 +122,35 @@ export interface BoneOverlay {
   points: number[];
 }
 
-/** Build the skeleton overlay from a rig and its evaluated pose (world positions per joint). */
-export function boneOverlaySegments(rig: any, pose: any): BoneOverlay {
+export interface JointScreenPoint { id: string; x: number; y: number; z: number }
+
+/** World position of every joint with a finite evaluated position. */
+export function jointWorldPositions(rig: any, pose: any): Map<string, number[]> {
   const joints = Array.isArray(rig?.skeleton?.joints) ? rig.skeleton.joints : [];
-  const worldOf = (id: string): number[] | null => {
-    const p = pose?.joints?.[id]?.worldPos;
-    if (!Array.isArray(p) || p.length < 3) return null;
-    const out = [Number(p[0]), Number(p[1]), Number(p[2])];
-    return out.every(Number.isFinite) ? out : null;
-  };
-  const points: number[] = [];
-  const segments: number[] = [];
   const positioned = new Map<string, number[]>();
   for (const joint of joints) {
     const id = joint?.id;
     if (typeof id !== 'string') continue;
-    const p = worldOf(id);
+    const p = pose?.joints?.[id]?.worldPos;
+    if (!Array.isArray(p) || p.length < 3) continue;
+    const out = [Number(p[0]), Number(p[1]), Number(p[2])];
+    if (!out.every(Number.isFinite)) continue;
+    positioned.set(id, out);
+  }
+  return positioned;
+}
+
+/** Build the skeleton overlay from a rig and its evaluated pose (world positions per joint). */
+export function boneOverlaySegments(rig: any, pose: any): BoneOverlay {
+  const joints = Array.isArray(rig?.skeleton?.joints) ? rig.skeleton.joints : [];
+  const points: number[] = [];
+  const segments: number[] = [];
+  const positioned = jointWorldPositions(rig, pose);
+  for (const joint of joints) {
+    const id = joint?.id;
+    if (typeof id !== 'string') continue;
+    const p = positioned.get(id);
     if (!p) continue;
-    positioned.set(id, p);
     points.push(p[0], p[1], p[2]);
   }
   for (const joint of joints) {
@@ -155,8 +166,32 @@ export function boneOverlaySegments(rig: any, pose: any): BoneOverlay {
   return { segments, points };
 }
 
+/** Project evaluated joint positions into canvas pixels for joint picking and call out. */
+export function jointScreenPositions(rig: any, pose: any, camera: any, width: number, height: number): JointScreenPoint[] {
+  if (!camera || !(width > 0) || !(height > 0)) return [];
+  camera.updateMatrixWorld?.();
+  const v = new THREE.Vector3();
+  const out: JointScreenPoint[] = [];
+  for (const [id, p] of jointWorldPositions(rig, pose)) {
+    v.set(p[0], p[1], p[2]).project(camera);
+    if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) continue;
+    if (v.z < -1 || v.z > 1) continue;
+    out.push({ id, x: (v.x * 0.5 + 0.5) * width, y: (-v.y * 0.5 + 0.5) * height, z: v.z });
+  }
+  return out;
+}
+
+/** Nearest visible joint within `radius` pixels of a pointer position. */
+export function pickJointAt(rig: any, pose: any, camera: any, width: number, height: number, x: number, y: number, radius = 12): string | null {
+  const hits = jointScreenPositions(rig, pose, camera, width, height)
+    .map((p) => ({ id: p.id, z: p.z, d: Math.hypot(p.x - x, p.y - y) }))
+    .filter((p) => p.d <= radius)
+    .sort((a, b) => a.d - b.d || a.z - b.z);
+  return hits.length ? hits[0].id : null;
+}
+
 /** Three.js objects for the skeleton overlay, drawn above textures and wireframe. */
-export function createBoneOverlayObject(rig: any, pose: any): THREE.Group | null {
+export function createBoneOverlayObject(rig: any, pose: any, opts: { selectedJoint?: string | null } = {}): THREE.Group | null {
   const overlay = boneOverlaySegments(rig, pose);
   if (!overlay.segments.length && !overlay.points.length) return null;
   const group = new THREE.Group();
@@ -184,6 +219,17 @@ export function createBoneOverlayObject(rig: any, pose: any): THREE.Group | null
     addPoints(0x0b1220, 9, 901);
     addPoints(0xffd60a, 5, 902);
   }
+  const selected = typeof opts.selectedJoint === 'string' ? jointWorldPositions(rig, pose).get(opts.selectedJoint) : null;
+  if (selected) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(selected, 3));
+    const mat = new THREE.PointsMaterial({ color: 0x0c8ce9, size: 10, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true });
+    const mark = new THREE.Points(geo, mat);
+    mark.name = 'selected-joint';
+    mark.renderOrder = 903;
+    mark.frustumCulled = false;
+    group.add(mark);
+  }
   return group;
 }
 
@@ -198,6 +244,7 @@ export interface Viewer {
   gridVisible: boolean;
   axesVisible: boolean;
   onPick?: (hit: PickHit | null, shift: boolean) => void;
+  onJointPick?: (jointId: string | null, shift: boolean) => void;
   /** Called when the camera's distance to the orbit target changes (for camera-driven LOD selection). */
   onCameraChange?: (distance: number) => void;
   setContent(object: THREE.Object3D | null, opts?: { bounds?: { min: number[]; max: number[] } | null; frame?: boolean }): void;
@@ -205,7 +252,7 @@ export interface Viewer {
   setWireframe(on: boolean): void;
   setGrid(on: boolean): void;
   setAxes(on: boolean): void;
-  setBones(rig: any, pose: any): void;
+  setBones(rig: any, pose: any, opts?: { selectedJoint?: string | null }): void;
   setSelectionBox(bounds: { min: number[]; max: number[] } | null): void;
   setMeshSelection(highlight: MeshSelectionHighlight | null): void;
   frame(): void;
@@ -265,6 +312,8 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
   let selection: THREE.Box3Helper | null = null;
   let meshSelection: THREE.Group | null = null;
   let bones: THREE.Group | null = null;
+  let boneRig: any = null;
+  let bonePose: any = null;
   let content: THREE.Object3D | null = null;
   let raf = 0;
 
@@ -303,16 +352,20 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       viewer.axesVisible = !!on;
       if (axes) axes.visible = viewer.axesVisible;
     },
-    setBones(rig, pose) {
+    setBones(rig, pose, opts = {}) {
       if (bones) {
         scene.remove(bones);
         disposeObject(bones);
         bones = null;
       }
+      boneRig = null;
+      bonePose = null;
       if (!rig || !pose) return;
-      const group = createBoneOverlayObject(rig, pose);
+      const group = createBoneOverlayObject(rig, pose, opts);
       if (!group) return;
       bones = group;
+      boneRig = rig;
+      bonePose = pose;
       scene.add(group);
     },
     setSelectionBox(b) {
@@ -361,6 +414,8 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
       if (meshSelection) { scene.remove(meshSelection); disposeObject(meshSelection); meshSelection = null; }
       if (bones) { scene.remove(bones); disposeObject(bones); bones = null; }
+      boneRig = null;
+      bonePose = null;
       controls.dispose();
       renderer.dispose();
       renderer.domElement.remove();
@@ -398,10 +453,15 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
     if (!down) return;
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
     down = null;
-    if (moved > 4 || !viewer.onPick) return;
-    if (!content) { viewer.onPick(null, e.shiftKey); return; }
+    if (moved > 4) return;
     const rect = renderer.domElement.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    if (boneRig && bonePose && viewer.onJointPick) {
+      const jointId = pickJointAt(boneRig, bonePose, camera, rect.width, rect.height, e.clientX - rect.left, e.clientY - rect.top, 12);
+      if (jointId) { viewer.onJointPick(jointId, e.shiftKey); return; }
+    }
+    if (!viewer.onPick) return;
+    if (!content) { viewer.onPick(null, e.shiftKey); return; }
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     raycaster.setFromCamera(ndc, camera);
     const hits = raycaster.intersectObjects(content.children, true);

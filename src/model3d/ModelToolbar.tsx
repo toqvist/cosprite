@@ -4,7 +4,7 @@
 import React, { useState } from 'react';
 import {
   useM, mget, mset, mtoast, modelAddPrimitive, modelDeleteSelection, modelDuplicateSelection, modelSetTool,
-  modelSetEditMode, modelSetMeshSelMode, modelDeleteSelectedFaces, modelDuplicateSelectedFaces,
+  modelSetEditMode, modelSetMeshSelMode, modelDeleteSelectedFaces, modelDuplicateSelectedFaces, rigAutoRig,
   type ModelTool, type ModelView, type PrimitiveKind,
 } from './mstore';
 import { I } from '../components/Icons';
@@ -116,7 +116,15 @@ export function ModelToolbar() {
       <button className={'tbar-btn tbar-txt ' + (axes ? 'on' : '')} onClick={() => mset({ axes: !axes })} title="Show the X/Y/Z axes at the origin (A)" aria-pressed={axes}>Axes</button>
       <button className={'tbar-btn tbar-txt ' + (wireframe ? 'on' : '')} onClick={() => mset({ wireframe: !wireframe })} title="Wireframe (Z)" aria-pressed={wireframe}><I.cube size={15} />Wire</button>
       <button className={'tbar-btn tbar-txt ' + (textures ? 'on' : '')} onClick={() => mset({ textures: !textures })} disabled={!hasTextures} title={hasTextures ? 'Show base colour textures (T). Turn off to shade with flat material colours.' : 'This model has no textures'} aria-pressed={textures}>Textures</button>
-      <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show bones' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
+      <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show the skeleton overlay; click joints in the viewport to select them' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
+      {!isScene && (
+        <button className="tbar-btn tbar-txt" disabled={!model || hasRig}
+          onClick={() => { if (rigAutoRig()) mset({ showBones: true }); }}
+          title={hasRig ? 'Auto-rig needs an empty rig; delete its joints first' : 'Create a biped skeleton from the mesh bounds and bind the mesh'}
+          aria-label="Auto-rig biped skeleton">
+          <Svg size={16}><circle cx="6" cy="17" r="2.2" /><circle cx="12" cy="12" r="2.2" /><circle cx="18" cy="7" r="2.2" /><path d="M7.6 15.4 10.4 13.6M13.6 10.4 16.4 8.6" /></Svg>Auto-rig
+        </button>
+      )}
       <span className="tbar-sep" />
       <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view (F)" aria-label="Fit to view"><I.fit size={16} /></button>
       <button className="tbar-btn tbar-txt" onClick={() => generateModelDialog()} title="Generate a 3D model from a prompt or project image"><I.sparkle size={15} />Generate</button>

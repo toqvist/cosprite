@@ -3,7 +3,7 @@
 // timers never mix; the app's view decides which one is visible.
 import { create } from 'zustand';
 import { api, bytesToBase64, isScene3dPath } from '../lib/api';
-import { MM, R3, R3C, R3E, R3M, S3 } from './lib';
+import { MM, R3, R3Api, R3C, R3E, R3M, S3 } from './lib';
 import type { MeshModel } from './lib';
 import { loadModelFile, modelFormat, editableFormat, resolveRelPath, readTextureImage } from './load';
 import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState } from './scene';
@@ -853,11 +853,489 @@ export function rigCommit(rig: any, record = true) {
   if (!s.doc || !rig) return;
   const next = {
     rig, rigError: null,
+    rigPath: s.rigPath || (s.path ? sidecarPaths(s.path).rig : null),
     past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
     future: record ? [] : s.future,
   };
   mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
   scheduleSave();
+}
+
+// ---------------------------------------------------------------------------------------
+// Rig authoring: joints, skinning, auto-rig, IK and constraints.
+//
+// Every mutation runs through shared/rig3d/api.js on a deep copy (or validates with
+// shared/rig3d/model.js before committing), records one undo snapshot and leaves rigError
+// inline instead of throwing. Failing operations never touch the open model.
+
+export interface RigJointInput {
+  id: string;
+  name?: string;
+  parent?: string | null;
+  role?: string | null;
+  bind?: any;
+  length?: number;
+  control?: boolean;
+}
+
+export interface RigIKInput {
+  id: string;
+  joints: string[] | string;
+  target: string | number[];
+  tip?: string | null;
+  bend?: string | number[] | null;
+  mix?: number | string | null;
+}
+
+export interface RigConstraintInput {
+  type: 'aim' | 'limit' | 'copy' | 'transform' | string;
+  joint?: string;
+  channel?: string;
+  min?: number | string;
+  max?: number | string;
+  target?: string | number[];
+  source?: string;
+  from?: string;
+  to?: string;
+  factor?: number | string;
+  offset?: number | string | number[];
+  rotation?: boolean;
+  position?: boolean;
+  mix?: number | string;
+}
+
+const LIMB_ROLES = new Set(['arm_l', 'arm_r', 'leg_l', 'leg_r']);
+const hasValue = (v: any) => v !== undefined && v !== null && v !== '';
+const asNumber = (v: any) => (typeof v === 'string' ? Number(v) : v);
+
+function rigGltfName(s: Pick<ModelState, 'path' | 'savePath'>): string | null {
+  const target = s.savePath || s.path;
+  return target ? target.split('/').pop() || target : null;
+}
+
+function roleValueFor(rig: any, role: string, jointId: string): string | string[] {
+  const cur = rig?.skeleton?.roles?.[role];
+  if (Array.isArray(cur)) return [...cur.filter((x) => x !== jointId), jointId];
+  if (LIMB_ROLES.has(role)) {
+    const list = typeof cur === 'string' && cur ? [cur, jointId] : [jointId];
+    return list.filter((x, i) => list.indexOf(x) === i);
+  }
+  return jointId;
+}
+
+function splitJointList(value: string[] | string): string[] {
+  if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
+  return String(value ?? '').split(/[\s,]+/).map((v) => v.trim()).filter(Boolean);
+}
+
+function parseNumberList(text: string, count?: number): number[] | null {
+  const cleaned = text.trim().replace(/^\[|\]$/g, '');
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[\s,]+/).filter(Boolean);
+  if (count != null && parts.length !== count) return null;
+  const nums = parts.map(Number);
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return nums;
+}
+
+function vecOrText(value: string | number[]): string | number[] {
+  if (Array.isArray(value)) return value;
+  const text = String(value ?? '').trim();
+  const vec = parseNumberList(text, 3);
+  return vec || text;
+}
+
+function offsetValue(value: number | string | number[]): number | number[] | string {
+  if (typeof value === 'number' || Array.isArray(value)) return value;
+  const text = String(value).trim();
+  const nums = parseNumberList(text);
+  if (nums && (nums.length === 3 || nums.length === 4)) return nums;
+  if (nums && nums.length === 1) return nums[0];
+  return text;
+}
+
+function rigStateBase(s: ModelState, rigOverride?: any) {
+  const buffers = s.buffers || (s.bin ? [s.bin] : null);
+  return {
+    doc: s.doc, bin: s.bin, buffers,
+    rig: rigOverride !== undefined ? rigOverride : s.rig,
+    anim: s.anim, gltfName: rigGltfName(s),
+  };
+}
+
+function commitAppliedRig(s: ModelState, state: any, opts: { selectJoint?: string | null } = {}): boolean {
+  try {
+    const buffers = state.buffers ?? (s.buffers || (s.bin ? [s.bin] : null));
+    const bin = state.bin != null ? state.bin : s.bin;
+    const rig = state.rig ?? s.rig;
+    const anim = state.anim ?? s.anim;
+    const model = loadDoc(state.doc, buffers, s.images);
+    const hasSelect = Object.prototype.hasOwnProperty.call(opts, 'selectJoint');
+    let selJoint = s.selJoint;
+    if (hasSelect) selJoint = opts.selectJoint ?? null;
+    else if (selJoint && !(rig?.skeleton?.joints || []).some((j: any) => j.id === selJoint)) selJoint = null;
+    const next = {
+      doc: state.doc, model, bin, buffers, rig, anim,
+      rigPath: rig ? (s.rigPath || (s.path ? sidecarPaths(s.path).rig : null)) : s.rigPath,
+      rigError: null,
+      past: [...s.past, snapshotOf(s)].slice(-100), future: [],
+      sel: hasSelect && opts.selectJoint ? [] : pruneSel(s.sel, state.doc), selJoint,
+    };
+    mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+    scheduleSave();
+    return true;
+  } catch (e) {
+    mset({ rigError: String((e as Error)?.message || e) });
+    return false;
+  }
+}
+
+function commitRigState(rig: any, opts: { doc?: ModelDoc; model?: MeshModel; selectJoint?: string | null } = {}): boolean {
+  const s = mget();
+  if (!s.doc || !rig) { mset({ rigError: 'No rig is open' }); return false; }
+  const doc = opts.doc ?? s.doc;
+  let model = opts.model ?? s.model;
+  if (opts.doc && opts.doc !== s.doc) {
+    try { model = loadDoc(doc, s.buffers, s.images); }
+    catch (e) { mset({ rigError: 'Rig edit produced an invalid model: ' + (e as Error).message }); return false; }
+  }
+  const validation = R3.validateRig3d(rig, { model });
+  if (!validation.ok) {
+    mset({ rigError: validation.errors[0]?.message || 'Invalid rig' });
+    return false;
+  }
+  const hasSelect = Object.prototype.hasOwnProperty.call(opts, 'selectJoint');
+  let selJoint = s.selJoint;
+  if (hasSelect) selJoint = opts.selectJoint ?? null;
+  else if (selJoint && !(rig.skeleton?.joints || []).some((j: any) => j.id === selJoint)) selJoint = null;
+  const next = {
+    doc, model, rig, rigError: null,
+    rigPath: s.rigPath || (s.path ? sidecarPaths(s.path).rig : null),
+    past: [...s.past, snapshotOf(s)].slice(-100), future: [],
+    sel: hasSelect && opts.selectJoint ? [] : pruneSel(s.sel, doc), selJoint,
+  };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+  scheduleSave();
+  return true;
+}
+
+/** Apply shared rig3d ops atomically, commit one undo step and report failures inline. */
+export function rigApplyOps(ops: any[], opts: { selectJoint?: string | null } = {}): boolean {
+  const s = mget();
+  if (!s.doc) { mset({ rigError: 'Open a model before editing the rig' }); return false; }
+  if (s.format === 'scene3d') { mset({ rigError: '3D scenes are read-only' }); return false; }
+  let result: any;
+  try { result = R3Api.applyOps(rigStateBase(s), Array.isArray(ops) ? ops : [ops]); }
+  catch (e) { mset({ rigError: String((e as Error)?.message || e) }); return false; }
+  return commitAppliedRig(s, result.state, opts);
+}
+
+export function clearRigError() { mset({ rigError: null }); }
+
+/** Biped landmarks scaled from the model's bounding box for a one-click auto-rig. */
+export function autoRigLandmarks(bounds: any): any | null {
+  const min = bounds?.min, max = bounds?.max;
+  if (!Array.isArray(min) || !Array.isArray(max) || min.length < 3 || max.length < 3) return null;
+  const cx = (min[0] + max[0]) / 2, cz = (min[2] + max[2]) / 2;
+  const h = Math.max(1e-4, max[1] - min[1]);
+  const w = Math.max(1e-4, max[0] - min[0]);
+  const d = Math.max(1e-4, max[2] - min[2]);
+  const x = (f: number) => cx + w * f;
+  const y = (f: number) => min[1] + h * f;
+  const z = (f: number) => cz + d * f;
+  return {
+    hips: [cx, y(0.5), cz], chest: [cx, y(0.72), cz], neck: [cx, y(0.86), cz], head: [cx, y(0.96), cz],
+    shoulder_l: [x(0.18), y(0.74), cz], elbow_l: [x(0.34), y(0.58), cz], wrist_l: [x(0.44), y(0.42), cz],
+    shoulder_r: [x(-0.18), y(0.74), cz], elbow_r: [x(-0.34), y(0.58), cz], wrist_r: [x(-0.44), y(0.42), cz],
+    hip_l: [x(0.11), y(0.48), cz], knee_l: [x(0.12), y(0.26), z(0.08)], ankle_l: [x(0.12), y(0.01), cz], toe_l: [x(0.12), y(0.01), z(0.28)],
+    hip_r: [x(-0.11), y(0.48), cz], knee_r: [x(-0.12), y(0.26), z(0.08)], ankle_r: [x(-0.12), y(0.01), cz], toe_r: [x(-0.12), y(0.01), z(0.28)],
+  };
+}
+
+export function rigAddJoint(input: RigJointInput): string | null {
+  const id = String(input?.id ?? '').trim();
+  if (!id) { mset({ rigError: 'Joint id is required' }); return null; }
+  const s = mget();
+  if (!s.doc) { mset({ rigError: 'Open a model before adding joints' }); return null; }
+  if (s.format === 'scene3d') { mset({ rigError: '3D scenes are read-only' }); return null; }
+  const op: any = { op: 'addJoint', id, parent: input.parent ? input.parent : null };
+  if (input.name != null && String(input.name).trim()) op.name = String(input.name).trim();
+  if (input.bind != null) op.bind = input.bind;
+  if (input.length != null) op.length = input.length;
+  if (input.control) op.control = true;
+  const ops: any[] = [op];
+  const role = input.role != null ? String(input.role).trim() : '';
+  if (role) {
+    if (role === 'ground' || role === 'facing') { mset({ rigError: `role "${role}" cannot be assigned to a joint` }); return null; }
+    ops.push({ op: 'setRoles', roles: { [role]: roleValueFor(s.rig, role, id) } });
+  }
+  return rigApplyOps(ops, { selectJoint: id }) ? id : null;
+}
+
+export function rigUpdateJoint(id: string, patch: { name?: string; parent?: string | null; bind?: any; length?: number; control?: boolean }): boolean {
+  if (patch.name !== undefined && !String(patch.name).trim()) { mset({ rigError: 'Joint name cannot be empty' }); return false; }
+  if (!id) { mset({ rigError: 'Joint id is required' }); return false; }
+  const op: any = { op: 'bindJoint', id };
+  if (patch.name !== undefined) op.name = String(patch.name).trim();
+  if (patch.parent !== undefined) op.parent = patch.parent || null;
+  if (patch.bind !== undefined) op.bind = patch.bind;
+  if (patch.length !== undefined) op.length = patch.length;
+  if (patch.control !== undefined) op.control = patch.control;
+  return rigApplyOps([op]);
+}
+
+export function rigRenameJoint(id: string, name: string): boolean {
+  return rigUpdateJoint(id, { name });
+}
+
+export function rigAssignRole(role: string, jointId: string): boolean {
+  const name = String(role ?? '').trim();
+  if (!name || name === 'ground' || name === 'facing') { mset({ rigError: `bad role "${role}"` }); return false; }
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: 'No rig is open' }); return false; }
+  if (!(s.rig.skeleton?.joints || []).some((j: any) => j.id === jointId)) { mset({ rigError: `unknown joint "${jointId}"` }); return false; }
+  return rigApplyOps([{ op: 'setRoles', roles: { [name]: roleValueFor(s.rig, name, jointId) } }]);
+}
+
+export function rigRemoveRole(role: string, jointId?: string | null): boolean {
+  const name = String(role ?? '').trim();
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: 'No rig is open' }); return false; }
+  const roles = s.rig.skeleton?.roles || {};
+  if (!(name in roles)) { mset({ rigError: `unknown role "${role}"` }); return false; }
+  const nextRig = JSON.parse(JSON.stringify(s.rig));
+  const nextRoles = nextRig.skeleton.roles || (nextRig.skeleton.roles = {});
+  const value = nextRoles[name];
+  const before = JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const rest = typeof jointId === 'string' ? value.filter((x: any) => x !== jointId) : [];
+    if (rest.length) nextRoles[name] = rest; else delete nextRoles[name];
+  } else if (typeof jointId !== 'string' || value === jointId) {
+    delete nextRoles[name];
+  }
+  if (JSON.stringify(nextRoles[name]) === before) { mset({ rigError: `role "${role}" is not assigned to "${jointId}"` }); return false; }
+  return commitRigState(nextRig);
+}
+
+export function rigDeleteJoint(id: string): boolean {
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: `unknown joint "${id}"` }); return false; }
+  if (s.format === 'scene3d') { mset({ rigError: '3D scenes are read-only' }); return false; }
+  const baseDoc = s.doc;
+  const rig = s.rig;
+  const joint = (rig.skeleton?.joints || []).find((j: any) => j.id === id);
+  if (!joint) { mset({ rigError: `unknown joint "${id}"` }); return false; }
+  if ((rig.skeleton?.joints || []).some((j: any) => j.parent === id)) { mset({ rigError: `joint "${id}" has child joints; delete them first` }); return false; }
+  const ikRef = (rig.ik || []).find((ik: any) => ik && ((ik.joints || ik.bones || []).includes(id) || ik.target === id || ik.tip === id || ik.bend === id || ik.pole === id));
+  if (ikRef) { mset({ rigError: `joint "${id}" is used by IK "${ikRef.id}"` }); return false; }
+  const cRef = (rig.constraints || []).find((c: any) => c && ((c.joint ?? c.bone) === id || c.target === id || c.source === id));
+  if (cRef) { mset({ rigError: `joint "${id}" is used by a ${cRef.type} constraint` }); return false; }
+  const ctrlRef = (rig.controls || []).find((c: any) => c && (c.joint === id || (Array.isArray(c.joints) && c.joints.includes(id))));
+  if (ctrlRef) { mset({ rigError: `joint "${id}" is used by control "${ctrlRef.id}"` }); return false; }
+  const springRef = (rig.springs || []).find((sp: any) => sp && Array.isArray(sp.joints ?? sp.bones) && (sp.joints ?? sp.bones).includes(id));
+  if (springRef) { mset({ rigError: `joint "${id}" is used by spring "${springRef.id}"` }); return false; }
+  const driveRef = (rig.params || []).find((p: any) => (p.drive || []).some((d: any) => typeof d.target === 'string' && d.target.startsWith(`joint:${id}.`)));
+  if (driveRef) { mset({ rigError: `joint "${id}" is driven by parameter "${driveRef.id}"` }); return false; }
+  const clipRef = (s.anim?.clips || []).find((c: any) => (c.tracks || []).some((t: any) => typeof t.target === 'string' && t.target.startsWith(`joint:${id}.`)));
+  if (clipRef) { mset({ rigError: `joint "${id}" is animated in clip "${clipRef.id}"` }); return false; }
+  const nodeIndex = joint.node;
+  const skinRef = (baseDoc.skins || []).find((sk: any, si: number) => Array.isArray(sk.joints) && Number.isInteger(nodeIndex) && sk.joints.includes(nodeIndex)
+    && (baseDoc.nodes || []).some((n: any) => n.skin === si));
+  if (skinRef) { mset({ rigError: `joint "${id}" is used by a mesh skin; unbind the mesh in the Skin tab first` }); return false; }
+  const shapeRef = (rig.shapes || []).find((sh: any) => sh && Number.isInteger(nodeIndex) && sh.node === nodeIndex);
+  if (shapeRef) { mset({ rigError: `joint "${id}" is used by shape "${shapeRef.name}"` }); return false; }
+  const swRef = (rig.switches || []).find((sw: any) => sw && Number.isInteger(nodeIndex) && (sw.node === nodeIndex || Object.values(sw.variants || {}).includes(nodeIndex)));
+  if (swRef) { mset({ rigError: `joint "${id}" is used by switch "${swRef.id}"` }); return false; }
+
+  const nextRig = JSON.parse(JSON.stringify(rig));
+  nextRig.skeleton.joints = nextRig.skeleton.joints.filter((j: any) => j.id !== id);
+  const roles = nextRig.skeleton.roles || (nextRig.skeleton.roles = {});
+  for (const [role, value] of Object.entries(roles)) {
+    if (typeof value === 'string' && value === id) delete roles[role];
+    else if (Array.isArray(value) && value.includes(id)) {
+      const rest = value.filter((x: any) => x !== id);
+      if (rest.length) roles[role] = rest; else delete roles[role];
+    }
+  }
+  let nextDoc: ModelDoc | undefined;
+  const node = Number.isInteger(nodeIndex) ? baseDoc.nodes?.[nodeIndex] : null;
+  if (node) {
+    const usedByOtherJoint = nextRig.skeleton.joints.some((j: any) => j.node === nodeIndex);
+    const usedBySkin = (baseDoc.skins || []).some((sk: any, si: number) => Array.isArray(sk.joints) && sk.joints.includes(nodeIndex)
+      && (baseDoc.nodes || []).some((n: any) => n.skin === si));
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    if (!usedByOtherJoint && !usedBySkin && node.mesh == null && node.skin == null && !hasChildren) {
+      const doc = JSON.parse(JSON.stringify(baseDoc));
+      const remap = (i: number) => (i === nodeIndex ? null : i > nodeIndex ? i - 1 : i);
+      for (const n of doc.nodes || []) {
+        if (Array.isArray(n.children)) n.children = n.children.map(remap).filter((x: any) => x != null);
+      }
+      for (const scene of doc.scenes || []) {
+        if (Array.isArray(scene.nodes)) scene.nodes = scene.nodes.map(remap).filter((x: any) => x != null);
+      }
+      for (const sk of doc.skins || []) {
+        if (Array.isArray(sk.joints)) sk.joints = sk.joints.map(remap).filter((x: any) => x != null);
+        if (Number.isInteger(sk.skeleton)) sk.skeleton = remap(sk.skeleton);
+      }
+      for (const anim of doc.animations || []) {
+        for (const ch of anim.channels || []) if (ch.target && Number.isInteger(ch.target.node)) ch.target.node = remap(ch.target.node);
+      }
+      doc.nodes.splice(nodeIndex, 1);
+      for (const j of nextRig.skeleton.joints) if (Number.isInteger(j.node)) j.node = remap(j.node) ?? j.node;
+      for (const sh of nextRig.shapes || []) if (sh && Number.isInteger(sh.node) && sh.node > nodeIndex) sh.node -= 1;
+      for (const sw of nextRig.switches || []) {
+        if (sw && Number.isInteger(sw.node) && sw.node > nodeIndex) sw.node -= 1;
+        if (sw && sw.variants) {
+          for (const [key, value] of Object.entries(sw.variants)) if (Number.isInteger(value) && (value as number) > nodeIndex) sw.variants[key] = (value as number) - 1;
+        }
+      }
+      nextDoc = doc;
+    }
+  }
+  return commitRigState(nextRig, { ...(nextDoc ? { doc: nextDoc } : {}), selectJoint: null });
+}
+
+export function rigAutoRig(opts: { landmarks?: any; node?: number | string; bind?: boolean; ik?: boolean; bend?: number[]; selectJoint?: string | null } = {}): boolean {
+  const s = mget();
+  if (!s.doc) { mset({ rigError: 'Open a model before running auto-rig' }); return false; }
+  if (s.format === 'scene3d') { mset({ rigError: '3D scenes are read-only' }); return false; }
+  const landmarks = opts.landmarks ?? autoRigLandmarks(s.model?.bounds);
+  if (!landmarks) { mset({ rigError: 'Auto-rig needs a model with bounds or explicit landmarks' }); return false; }
+  const op: any = { op: 'autoRig', landmarks };
+  if (opts.node != null) op.node = opts.node;
+  if (opts.bind === false) op.bind = false;
+  if (opts.ik === false) op.ik = false;
+  if (opts.bend != null) op.bend = opts.bend;
+  const applyOpts = Object.prototype.hasOwnProperty.call(opts, 'selectJoint') ? { selectJoint: opts.selectJoint } : {};
+  return rigApplyOps([op], applyOpts);
+}
+
+export function rigBindMesh(nodeRef: number | string, opts: { joint?: string | null; joints?: string[] } = {}): boolean {
+  if (nodeRef == null || nodeRef === '') { mset({ rigError: 'Choose a mesh node to bind' }); return false; }
+  const op: any = { op: 'bind', node: nodeRef };
+  if (opts.joint != null && opts.joint !== '') op.joint = opts.joint;
+  else if (opts.joints != null) op.joints = opts.joints;
+  return rigApplyOps([op]);
+}
+
+/** Remove a mesh node's skin binding and drop skins no node uses any more. */
+export function rigUnbindMesh(nodeRef: number | string): boolean {
+  const s = mget();
+  if (!s.doc || !s.model) { mset({ rigError: 'Open a model before unbinding' }); return false; }
+  if (typeof nodeRef !== 'number' || !Number.isInteger(nodeRef) || nodeRef < 0 || nodeRef >= (s.doc.nodes || []).length) {
+    mset({ rigError: `node ${nodeRef} does not exist` });
+    return false;
+  }
+  if (s.format === 'scene3d') { mset({ rigError: '3D scenes are read-only' }); return false; }
+  if (s.doc.nodes[nodeRef].skin == null) { mset({ rigError: 'this mesh is not bound' }); return false; }
+  const doc = JSON.parse(JSON.stringify(s.doc));
+  delete doc.nodes[nodeRef].skin;
+  const oldSkins = doc.skins || [];
+  const used = new Set<number>();
+  for (const n of doc.nodes || []) if (Number.isInteger(n.skin) && oldSkins[n.skin]) used.add(n.skin);
+  const remap = new Map<number, number>();
+  const kept: any[] = [];
+  oldSkins.forEach((sk: any, i: number) => { if (used.has(i)) { remap.set(i, kept.length); kept.push(sk); } });
+  for (const n of doc.nodes || []) if (Number.isInteger(n.skin) && remap.has(n.skin)) n.skin = remap.get(n.skin);
+  if (kept.length) doc.skins = kept; else delete doc.skins;
+  if (!s.rig) {
+    const ok = modelCommit(doc);
+    if (ok) mset({ rigError: null });
+    return ok;
+  }
+  return commitRigState(s.rig, { doc });
+}
+
+function ikOp(input: RigIKInput, idOverride?: string): any {
+  const id = String(idOverride ?? input?.id ?? '').trim();
+  const op: any = { op: 'addIK', id, joints: splitJointList(input?.joints) };
+  if (input?.target !== undefined) op.target = vecOrText(input.target);
+  if (hasValue(input?.tip)) op.tip = String(input.tip).trim();
+  if (hasValue(input?.bend)) op.bend = vecOrText(input.bend as string | number[]);
+  if (hasValue(input?.mix)) op.mix = asNumber(input.mix);
+  return op;
+}
+
+export function rigAddIK(input: RigIKInput): string | null {
+  const id = String(input?.id ?? '').trim();
+  if (!id) { mset({ rigError: 'IK id is required' }); return null; }
+  return rigApplyOps([ikOp(input)]) ? id : null;
+}
+
+export function rigUpdateIK(id: string, input: RigIKInput): string | null {
+  if (!id) { mset({ rigError: 'IK id is required' }); return null; }
+  return rigApplyOps([ikOp(input, id)]) ? id : null;
+}
+
+export function rigDeleteIK(id: string): boolean {
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: `unknown IK "${id}"` }); return false; }
+  if (!(s.rig.ik || []).some((x: any) => x && x.id === id)) { mset({ rigError: `unknown IK "${id}"` }); return false; }
+  const nextRig = JSON.parse(JSON.stringify(s.rig));
+  nextRig.ik = (nextRig.ik || []).filter((x: any) => x && x.id !== id);
+  return commitRigState(nextRig);
+}
+
+function constraintOp(input: RigConstraintInput): any {
+  const type = input?.type;
+  const op: any = { op: 'addConstraint', type, joint: input?.joint };
+  if (hasValue(input?.mix)) op.mix = asNumber(input.mix);
+  if (type === 'limit') {
+    op.channel = input?.channel;
+    if (hasValue(input?.min)) op.min = asNumber(input.min);
+    if (hasValue(input?.max)) op.max = asNumber(input.max);
+  } else if (type === 'aim') {
+    if (input?.target !== undefined) op.target = vecOrText(input.target as string | number[]);
+    if (hasValue(input?.offset)) op.offset = offsetValue(input!.offset!);
+  } else if (type === 'copy') {
+    if (input?.target !== undefined) op.target = typeof input.target === 'string' ? input.target.trim() : input.target;
+    if (input?.rotation !== undefined) op.rotation = input.rotation;
+    if (input?.position !== undefined) op.position = input.position;
+    if (hasValue(input?.offset)) op.offset = offsetValue(input!.offset!);
+  } else if (type === 'transform') {
+    op.source = input?.source ?? input?.target;
+    op.from = input?.from ?? 'rx';
+    op.to = input?.to ?? 'rx';
+    if (hasValue(input?.factor)) op.factor = asNumber(input.factor);
+    if (hasValue(input?.offset)) op.offset = asNumber(input.offset);
+  }
+  return op;
+}
+
+export function rigAddConstraint(input: RigConstraintInput): boolean {
+  return rigApplyOps([constraintOp(input)]);
+}
+
+export function rigUpdateConstraint(index: number, input: RigConstraintInput): boolean {
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: 'No rig is open' }); return false; }
+  const cs = s.rig.constraints || [];
+  if (!Number.isInteger(index) || index < 0 || index >= cs.length) { mset({ rigError: `constraint ${index} does not exist` }); return false; }
+  const baseRig = JSON.parse(JSON.stringify(s.rig));
+  baseRig.constraints = cs.filter((_: any, i: number) => i !== index);
+  const baseLength = baseRig.constraints.length;
+  let result: any;
+  try { result = R3Api.applyOps(rigStateBase(s, baseRig), [constraintOp(input)]); }
+  catch (e) { mset({ rigError: String((e as Error)?.message || e) }); return false; }
+  const state = result.state;
+  const list = state.rig?.constraints || [];
+  if (list.length === baseLength + 1) {
+    const added = list[list.length - 1];
+    const rest = list.slice(0, -1);
+    rest.splice(Math.min(index, rest.length), 0, added);
+    state.rig.constraints = rest;
+  }
+  return commitAppliedRig(s, state);
+}
+
+export function rigDeleteConstraint(index: number): boolean {
+  const s = mget();
+  if (!s.doc || !s.rig) { mset({ rigError: 'No rig is open' }); return false; }
+  const cs = s.rig.constraints || [];
+  if (!Number.isInteger(index) || index < 0 || index >= cs.length) { mset({ rigError: `constraint ${index} does not exist` }); return false; }
+  const nextRig = JSON.parse(JSON.stringify(s.rig));
+  nextRig.constraints.splice(index, 1);
+  return commitRigState(nextRig);
 }
 
 /** Replace the anim3d sidecar state with an edited copy, keeping history for undo. */
@@ -1018,11 +1496,11 @@ export async function onModelFs(path: string) {
 export function modelSelection(indices: number[]) {
   const s = mget();
   if (!s.doc) return;
-  mset({ sel: pruneSel(indices, s.doc) });
+  mset({ sel: pruneSel(indices, s.doc), selJoint: null });
 }
 
 export function selectJoint(id: string | null) {
-  mset({ selJoint: id });
+  mset(id ? { selJoint: id, sel: [] } : { selJoint: null });
 }
 
 // ---------------------------------------------------------------------------------------

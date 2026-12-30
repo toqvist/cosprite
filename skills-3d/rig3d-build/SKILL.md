@@ -1,6 +1,6 @@
 ---
 name: rig3d-build
-description: Use when giving a cosprite 3D glTF model a skeleton and skin (rigging) in its rig3d.json sidecar: auto-rig a biped from landmarks or place joints by hand, bind and weight mesh nodes, add two-bone IK and joint limits, and verify the rig before animating.
+description: Use when giving a cosprite 3D glTF model a skeleton and skin (rigging) in its rig3d.json sidecar: auto-rig a biped from landmarks or place joints by hand, bind and weight mesh nodes, add IK chains and aim/limit/copy/transform constraints, and verify the rig before animating.
 ---
 
 # Rig a 3D glTF model
@@ -71,13 +71,28 @@ bind transform relative to the parent:
 Weight the limbs to their own chain, not the whole skeleton, or vertices will smear. `analyze`
 reports `unweighted-vertex` and `weight-sum` problems; fix them with another `bind`.
 
-## 3. IK and limits
+## 3. IK and constraints
 
-- Two-bone IK: `{ "op": "addIK", "id": "leg_l", "joints": ["thigh_l", "shin_l"], "target": "foot_ctrl_l", "tip": "foot_l", "bend": [0, 0, 1] }`.
-  `target` may be a joint id or a fixed `[x, y, z]`; `bend` picks the knee/elbow pole direction;
-  `mix` (0..1) blends with FK.
-- Joint limits: `{ "op": "addConstraint", "type": "limit", "joint": "elbow_l", "channel": "rx", "min": 0, "max": 140 }`.
-  Channels are `rx|ry|rz` (degrees offset from bind), `tx|ty|tz`, `sx|sy|sz`.
+- IK works on any parent-to-child chain of two or more joints, listed root to tip:
+  `{ "op": "addIK", "id": "tail", "joints": ["tail1", "tail2", "tail3"], "target": "tail_tip", "tip": "tail_end", "bend": [0, 0, 1] }`.
+  Two-bone chains use the analytic solver; longer chains solve iteratively with the bend hint
+  steering the bend plane and hard `limit` constraints respected during the solve. `target` may be
+  a joint id or a fixed `[x, y, z]`; `bend` (or `pole`) is a non-zero world direction `[x, y, z]`
+  or a pole joint id; `tip` overrides the chain's end point; `mix` (0..1) blends with FK.
+- Constraints run after IK in list order, each applied before the next:
+  - `limit`: `{ "op": "addConstraint", "type": "limit", "joint": "elbow_l", "channel": "rx", "min": 0, "max": 140 }`.
+    Channels are `rx|ry|rz` (degrees offset from bind), `tx|ty|tz`, `sx|sy|sz`.
+  - `aim`: point the joint's local +Y axis at a target: `{ "type": "aim", "joint": "head", "target": "look_ctrl", "offset": 0, "mix": 1 }`.
+    `target` is a joint id or `[x, y, z]`; `offset` is world-space degrees about Z, `[x, y, z]`
+    Euler degrees, or a quaternion `[x, y, z, w]`.
+  - `copy`: copy another joint's world rotation and/or position:
+    `{ "type": "copy", "joint": "hand_r", "target": "hand_ctrl", "rotation": true, "position": false, "offset": 0, "mix": 1 }`.
+    `offset` for rotation accepts the same forms as `aim`.
+  - `transform`: drive one local channel from another joint's local channel offset:
+    `{ "type": "transform", "joint": "finger", "source": "hand", "from": "rx", "to": "rx", "factor": 1, "offset": 0, "mix": 1 }`.
+    The source delta is measured from bind (rotation in degrees, translation in units, scale as a
+    multiplier minus 1); destination rotation and translation add it, scale multiplies by
+    `1 + delta`.
 
 ## 4. Check the rig
 

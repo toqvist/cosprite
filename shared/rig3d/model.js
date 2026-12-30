@@ -5,6 +5,7 @@
 // IK, constraints and controls. Format: cosprite/rig3d@1.
 export const RIG3D_FORMAT = 'cosprite/rig3d@1';
 export const JOINT_CHANNELS = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
+export const CONSTRAINT_TYPES = ['aim', 'limit', 'copy', 'transform'];
 export const ROLE_NAMES = ['root', 'hips', 'spine', 'head', 'arm_l', 'arm_r', 'leg_l', 'leg_r'];
 
 export class Rig3dError extends Error {
@@ -18,6 +19,8 @@ export class Rig3dError extends Error {
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isVec = (v, n) => Array.isArray(v) && v.length === n && v.every(isNum);
 const isQuat = (v) => isVec(v, 4) && Math.hypot(v[0], v[1], v[2], v[3]) > 1e-12;
+const isOffset = (v) => isNum(v) || isVec(v, 3) || isQuat(v);
+const isBend = (v) => (typeof v === 'string' && v.trim().length > 0) || (isVec(v, 3) && Math.hypot(v[0], v[1], v[2]) > 1e-12);
 
 export function createRig3d(opts = {}) {
   const rig = {
@@ -187,24 +190,63 @@ export function validateRig3d(rigInput, { model = null } = {}) {
     if (!ik || typeof ik !== 'object') { err('bad-ik', path, 'IK solver must be an object'); return; }
     if (typeof ik.id !== 'string' || !ik.id) err('bad-ik', path, 'IK needs an id');
     const bones = ik.joints || ik.bones;
-    if (!Array.isArray(bones) || bones.length !== 2) err('bad-ik', path, `IK "${ik.id}" needs exactly two joints`);
-    else for (const b of bones) if (!ids.has(b)) err('ik-joint', path, `IK "${ik.id}" uses unknown joint "${b}"`);
+    if (!Array.isArray(bones) || bones.length < 2) err('bad-ik', path, `IK "${ik.id}" needs at least two joints`);
+    else {
+      for (const b of bones) if (!ids.has(b)) err('ik-joint', path, `IK "${ik.id}" uses unknown joint "${b}"`);
+      for (let k = 1; k < bones.length; k++) {
+        const prev = ids.get(bones[k - 1]);
+        const cur = ids.get(bones[k]);
+        if (prev && cur && cur.parent !== prev.id) {
+          err('ik-chain', path, `IK "${ik.id}" chain must be ordered root to tip: "${cur.id}" is not a child of "${prev.id}"`);
+        }
+      }
+    }
     if (typeof ik.target === 'string') {
       if (!ids.has(ik.target)) err('ik-target', path, `IK "${ik.id}" targets unknown joint "${ik.target}"`);
     } else if (!isVec(ik.target, 3)) err('ik-target', path, `IK "${ik.id}" target must be a joint id or [x,y,z]`);
-    if (ik.tip != null && !ids.has(ik.tip)) err('ik-tip', path, `IK "${ik.id}" tip uses unknown joint "${ik.tip}"`);
-    if (ik.bend != null && !isVec(ik.bend, 3)) err('bad-ik', path, `IK "${ik.id}" bend must be [x,y,z]`);
+    if (ik.tip != null && (typeof ik.tip !== 'string' || !ids.has(ik.tip))) err('ik-tip', path, `IK "${ik.id}" tip uses unknown joint "${ik.tip}"`);
+    for (const key of ['bend', 'pole']) {
+      const value = ik[key];
+      if (value == null) continue;
+      if (typeof value === 'string') {
+        if (!ids.has(value)) err('bad-ik', path, `IK "${ik.id}" ${key} references unknown joint "${value}"`);
+      } else if (!isBend(value)) err('bad-ik', path, `IK "${ik.id}" ${key} must be a non-zero [x,y,z] direction or a joint id`);
+    }
     if (ik.mix != null && (!isNum(ik.mix) || ik.mix < 0 || ik.mix > 1)) err('bad-ik', path, `IK "${ik.id}" mix must be between 0 and 1`);
   });
 
   (rig.constraints || []).forEach((c, i) => {
     const path = `constraints[${i}]`;
     if (!c || typeof c !== 'object') { err('bad-constraint', path, 'constraint must be an object'); return; }
-    if (!['limit'].includes(c.type)) { err('bad-constraint', path, `unknown constraint type "${c.type}" (use limit)`); return; }
+    if (!CONSTRAINT_TYPES.includes(c.type)) { err('bad-constraint', path, `unknown constraint type "${c.type}" (use aim, limit, copy or transform)`); return; }
     const target = c.joint ?? c.bone;
     if (!ids.has(target)) err('constraint-joint', path, `constraint references unknown joint "${target}"`);
-    if (!JOINT_CHANNELS.includes(c.channel)) err('constraint-channel', path, `constraint channel must be one of ${JOINT_CHANNELS.join(', ')}`);
-    if (!isNum(c.min) || !isNum(c.max) || c.min > c.max) err('constraint-range', path, 'constraint needs finite min <= max');
+    if (c.mix != null && (!isNum(c.mix) || c.mix < 0 || c.mix > 1)) err('constraint-mix', path, 'constraint mix must be between 0 and 1');
+    if (c.type === 'limit') {
+      if (!JOINT_CHANNELS.includes(c.channel)) err('constraint-channel', path, `constraint channel must be one of ${JOINT_CHANNELS.join(', ')}`);
+      if (!isNum(c.min) || !isNum(c.max) || c.min > c.max) err('constraint-range', path, 'constraint needs finite min <= max');
+    } else if (c.type === 'aim') {
+      if (typeof c.target === 'string') {
+        if (!ids.has(c.target)) err('constraint-target', path, `aim constraint targets unknown joint "${c.target}"`);
+      } else if (!isVec(c.target, 3)) err('constraint-target', path, 'aim constraint needs a target joint id or [x,y,z]');
+      if (c.offset != null && !isOffset(c.offset)) err('bad-constraint', path, 'aim constraint offset must be degrees, [x,y,z] Euler degrees or a quaternion [x,y,z,w]');
+    } else if (c.type === 'copy') {
+      if (typeof c.target !== 'string') err('constraint-target', path, 'copy constraint needs a target joint id');
+      else if (!ids.has(c.target)) err('constraint-target', path, `copy constraint targets unknown joint "${c.target}"`);
+      if (c.rotation != null && typeof c.rotation !== 'boolean') err('bad-constraint', path, 'copy constraint rotation must be true or false');
+      if (c.position != null && typeof c.position !== 'boolean') err('bad-constraint', path, 'copy constraint position must be true or false');
+      if (c.offset != null && !isOffset(c.offset)) err('bad-constraint', path, 'copy constraint offset must be degrees, [x,y,z] Euler degrees or a quaternion [x,y,z,w]');
+    } else if (c.type === 'transform') {
+      const source = c.source ?? c.target;
+      if (typeof source !== 'string') err('constraint-source', path, 'transform constraint needs a source joint id');
+      else if (!ids.has(source)) err('constraint-source', path, `transform constraint uses unknown joint "${source}"`);
+      const from = c.from ?? 'rx';
+      const to = c.to ?? 'rx';
+      if (!JOINT_CHANNELS.includes(from)) err('constraint-channel', path, `transform source channel "${from}" must be one of ${JOINT_CHANNELS.join(', ')}`);
+      if (!JOINT_CHANNELS.includes(to)) err('constraint-channel', path, `transform destination channel "${to}" must be one of ${JOINT_CHANNELS.join(', ')}`);
+      if (c.factor != null && !isNum(c.factor)) err('bad-constraint', path, 'transform factor must be a finite number');
+      if (c.offset != null && !isNum(c.offset)) err('bad-constraint', path, 'transform offset must be a finite number');
+    }
   });
 
   (rig.controls || []).forEach((c, i) => {

@@ -89,6 +89,24 @@ export function analyzeClip3d(model, rig, anim, clipRef, opts = {}) {
   const warnings = [];
   const warn = (code, message, extra = {}) => warnings.push({ code, level: 'warn', message, ...extra });
 
+  // IK reach: count frames each solver could not reach its target.
+  const ikStats = {};
+  const ikMiss = {};
+  for (let f = 0; f <= n; f++) {
+    for (const [id, r] of Object.entries(poses[f].ik || {})) {
+      if (!r) continue;
+      const s = ikStats[id] || (ikStats[id] = { id, frames: n + 1, reached: 0, missed: 0, reach: 0, maxDistance: 0 });
+      if (r.reached) s.reached++;
+      else { s.missed++; ikMiss[id] = (ikMiss[id] || 0) + 1; }
+      if (isNum(r.reach)) s.reach = Math.max(s.reach, r.reach);
+      if (isNum(r.distance)) s.maxDistance = Math.max(s.maxDistance, r.distance);
+    }
+  }
+  for (const [id, count] of Object.entries(ikMiss)) {
+    const s = ikStats[id];
+    warn('ik-reach', `IK "${id}" cannot reach its target on ${count} frame(s): the chain is fully stretched or limited`, { joint: id, count, reach: R(s.reach, 4) });
+  }
+
   // pops: one-frame angular spikes in local joint rotation
   const bones = {};
   let totalPops = 0;
@@ -186,9 +204,13 @@ export function analyzeClip3d(model, rig, anim, clipRef, opts = {}) {
     }
   }
 
+  const ik = {};
+  for (const [id, s] of Object.entries(ikStats)) {
+    ik[id] = { ...s, reach: R(s.reach, 4), maxDistance: R(s.maxDistance, 4) };
+  }
   return {
     clip: clip.id, frames: n, fps, length: clip.length, loop: !!clip.loop,
-    loopSeam, rootMotion, contacts, bones, pops: totalPops, warnings,
+    loopSeam, rootMotion, contacts, bones, ik, pops: totalPops, warnings,
   };
 }
 
@@ -236,6 +258,8 @@ export function analyzeRig3d(model, rig, anim, opts = {}) {
       roles: rig?.skeleton?.roles || {},
       ik: (rig?.ik || []).length,
       constraints: (rig?.constraints || []).length,
+      ikChains: (rig?.ik || []).map((k) => ({ id: k.id, joints: k.joints || k.bones || [], target: k.target })),
+      constraintTypes: (rig?.constraints || []).map((c) => c.type),
     },
     weights: checks.weights,
     clips,

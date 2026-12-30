@@ -1,14 +1,16 @@
-// Pose evaluation for 3D rigs: channels -> joint local TRS -> forward kinematics -> two-bone IK
-// and limits -> glTF skinning (JOINTS_0/WEIGHTS_0 + inverse bind matrices) and rigid node poses.
+// Pose evaluation for 3D rigs: channels -> joint local TRS -> forward kinematics -> IK chains
+// (analytic for two joints, iterative for longer chains) -> constraints (aim, limit, copy,
+// transform) -> glTF skinning (JOINTS_0/WEIGHTS_0 + inverse bind matrices) and rigid node poses.
 // Pure ESM, deterministic: the same mesh, rig, clip and frame always give the same vertices.
 import {
   trsMatrix, mulMat4, transformPoint, normalMatrix, transformNormalPreserveLength, nodeLocalMatrix,
+  invertMat4, identityMat4,
 } from '../mesh/gltf.js';
 import { meshBounds } from '../mesh/model.js';
 import { parseRig3d, jointBind, Rig3dError } from './model.js';
 import { sampleClip, findClip, parseJointTarget, JOINT_PROPS } from './clips.js';
 import {
-  quatMul, quatConj, quatNormalize, quatFromUnitVectors, quatSlerp,
+  quatMul, quatConj, quatNormalize, quatFromUnitVectors, quatSlerp, quatRotate,
   quatFromEulerDeg, eulerDegFromQuat, dot3, sub3, len3, normalize3, dist3,
   add3, scale3, clean,
 } from './math.js';
@@ -104,10 +106,33 @@ function tipPoint(ctx, world, ik) {
   return transformPoint(world[B], [0, len, 0]);
 }
 
+function targetVector(pose, target) {
+  if (typeof target === 'string') return pose.world[target] ? worldPos(pose.world, target) : null;
+  if (Array.isArray(target) && target.length === 3) return target;
+  return null;
+}
+
+function worldBendHint(ctx, pose, ik, rootPos) {
+  const raw = ik.bend ?? ik.pole;
+  if (Array.isArray(raw) && raw.length === 3) return raw;
+  if (typeof raw === 'string') {
+    const p = pose.world[raw] ? worldPos(pose.world, raw) : null;
+    if (p) return sub3(p, rootPos);
+  }
+  return [0, 0, 1];
+}
+
+function offsetQuat(offset) {
+  if (isNum(offset)) return quatFromEulerDeg([0, 0, offset]);
+  if (Array.isArray(offset) && offset.length === 3 && offset.every(isNum)) return quatFromEulerDeg(offset);
+  if (Array.isArray(offset) && offset.length === 4 && offset.every(isNum)) return quatNormalize(offset);
+  return null;
+}
+
 /** Rotate a joint by a world-space delta quaternion, optionally blended with `mix`. */
-function applyWorldDelta(ctx, locals, world, worldQuat, jointId, delta, mix, recompute) {
+function applyWorldDelta(ctx, locals, pose, jointId, delta, mix, recompute) {
   const j = ctx.byId.get(jointId);
-  const parentQ = j.parent ? worldQuat[j.parent] : identityQuat();
+  const parentQ = j.parent ? pose.worldQuat[j.parent] : identityQuat();
   // worldQ = parentQ * localQ, so local' = parentQ^-1 * delta * parentQ * localQ.
   const targetLocal = quatNormalize(quatMul(quatMul(quatMul(quatConj(parentQ), delta), parentQ), locals[jointId].r));
   const next = mix < 1 ? quatSlerp(locals[jointId].r, targetLocal, mix) : targetLocal;
@@ -115,15 +140,13 @@ function applyWorldDelta(ctx, locals, world, worldQuat, jointId, delta, mix, rec
   return recompute();
 }
 
-function solveTwoBone(ctx, locals, world, worldQuat, ik, recompute) {
+function solveTwoBone(ctx, locals, pose, ik, recompute) {
   const bones = ik.joints || ik.bones;
-  if (bones.length !== 2) throw new Rig3dError('bad-ik', `IK "${ik.id}" needs exactly two joints (got ${bones.length})`);
   const [A, B] = bones;
   const mix = ik.mix ?? 1;
-  const target = typeof ik.target === 'string'
-    ? (world[ik.target] ? worldPos(world, ik.target) : null)
-    : Array.isArray(ik.target) ? ik.target : null;
+  const target = targetVector(pose, ik.target);
   if (!target) return { reached: false, distance: Infinity, reach: 0 };
+  const world = pose.world;
   let pA = worldPos(world, A), pB = worldPos(world, B), pT = tipPoint(ctx, world, ik);
   const l1 = dist3(pA, pB), l2 = dist3(pB, pT);
   const reach = l1 + l2;
@@ -135,8 +158,8 @@ function solveTwoBone(ctx, locals, world, worldQuat, ik, recompute) {
   let base = normalize3(sub3(target, pA));
   if (len3(base) < 1e-9) base = normalize3(sub3(pB, pA));
   const targetPoint = add3(pA, scale3(base, d));
-  // Bend hint: the supplied world vector, projected perpendicular to the base direction.
-  let hint = Array.isArray(ik.bend) && ik.bend.length === 3 ? ik.bend : [0, 0, 1];
+  // Bend hint: a world direction or pole joint, projected perpendicular to the base direction.
+  const hint = worldBendHint(ctx, pose, ik, pA);
   let hintPerp = sub3(hint, scale3(base, dot3(hint, base)));
   if (len3(hintPerp) < 1e-6) {
     hintPerp = sub3(sub3(pB, pA), scale3(base, dot3(sub3(pB, pA), base)));
@@ -153,20 +176,157 @@ function solveTwoBone(ctx, locals, world, worldQuat, ik, recompute) {
   const wantDirA = normalize3(sub3(newB, pA));
   if (len3(wantDirA) > 0.5 && mix > 0) {
     const deltaA = quatFromUnitVectors(curDirA, wantDirA);
-    ({ world, worldQuat } = applyWorldDelta(ctx, locals, world, worldQuat, A, deltaA, mix, () => recomputeFK(ctx, locals)));
-    pA = worldPos(world, A); pB = worldPos(world, B); pT = tipPoint(ctx, world, ik);
+    applyWorldDelta(ctx, locals, pose, A, deltaA, mix, recompute);
+    pA = worldPos(pose.world, A); pB = worldPos(pose.world, B); pT = tipPoint(ctx, pose.world, ik);
   }
   const curDirB = normalize3(sub3(pT, pB));
   const wantDirB = normalize3(sub3(targetPoint, pB));
   if (len3(curDirB) > 0.5 && len3(wantDirB) > 0.5 && mix > 0) {
     const deltaB = quatFromUnitVectors(curDirB, wantDirB);
-    ({ world, worldQuat } = applyWorldDelta(ctx, locals, world, worldQuat, B, deltaB, mix, () => recomputeFK(ctx, locals)));
+    applyWorldDelta(ctx, locals, pose, B, deltaB, mix, recompute);
   }
-  const finalTip = tipPoint(ctx, world, ik);
+  const finalTip = tipPoint(ctx, pose.world, ik);
   return { reached, distance: clean(rawDist, 6), reach: clean(reach, 6), tip: finalTip.map((v) => clean(v, 6)), target: target.map((v) => clean(v, 6)) };
 }
 
-function applyLimit(ctx, locals, c, recompute) {
+function rotationLimitMap(rig) {
+  const map = new Map();
+  for (const c of rig.constraints || []) {
+    if (!c || c.type !== 'limit' || (c.mix ?? 1) < 1) continue;
+    if (c.channel !== 'rx' && c.channel !== 'ry' && c.channel !== 'rz') continue;
+    const id = c.joint ?? c.bone;
+    if (!map.has(id)) map.set(id, []);
+    map.get(id).push({ axis: c.channel === 'rx' ? 0 : c.channel === 'ry' ? 1 : 2, min: c.min, max: c.max });
+  }
+  return map;
+}
+
+function clampRotationLimits(l, limits) {
+  if (!limits || !limits.length) return;
+  const e = eulerDegFromQuat(l.r);
+  let changed = false;
+  for (const lim of limits) {
+    const next = clamp(e[lim.axis], lim.min, lim.max);
+    if (Math.abs(next - e[lim.axis]) > 1e-12) { e[lim.axis] = next; changed = true; }
+  }
+  if (changed) l.r = quatNormalize(quatFromEulerDeg(e));
+}
+
+/** Iterative FABRIK-style chain IK with bend hint steering and hard limit constraints. */
+function solveChain(ctx, locals, pose, ik, recompute) {
+  const bones = ik.joints || ik.bones;
+  const mix = ik.mix ?? 1;
+  const target = targetVector(pose, ik.target);
+  if (!target) return { reached: false, distance: Infinity, reach: 0 };
+  const points = bones.map((id) => worldPos(pose.world, id));
+  const tipNow = tipPoint(ctx, pose.world, ik);
+  points.push(tipNow);
+  const lens = [];
+  for (let i = 0; i < points.length - 1; i++) lens.push(dist3(points[i], points[i + 1]));
+  const total = lens.reduce((s, x) => s + x, 0);
+  const root = points[0].slice();
+  const rawDist = dist3(target, root);
+  const maxLen = Math.max(...lens);
+  const minReach = Math.max(0, 2 * maxLen - total);
+  const tol = Math.max(1e-6, total * 1e-5);
+  const geomReach = total > 1e-9 && rawDist <= total + tol * 100 && rawDist >= minReach - tol * 100;
+  if (!(total > 1e-9)) return { reached: false, distance: clean(rawDist, 6), reach: 0 };
+  const cleanTip = (p) => p.map((v) => clean(v, 6));
+  if (!(mix > 0)) {
+    return {
+      reached: geomReach && dist3(tipNow, target) <= tol, distance: clean(rawDist, 6), reach: clean(total, 6),
+      tip: cleanTip(tipNow), target: cleanTip(target),
+    };
+  }
+  if (geomReach && dist3(tipNow, target) <= tol) {
+    return {
+      reached: true, distance: clean(rawDist, 6), reach: clean(total, 6),
+      tip: cleanTip(tipNow), target: cleanTip(target),
+    };
+  }
+
+  let P = points.map((p) => p.slice());
+  const rootToTarget = sub3(target, root);
+  const baseDir = len3(rootToTarget) > 1e-9 ? normalize3(rootToTarget) : normalize3(sub3(points[1], points[0]));
+  const hint = worldBendHint(ctx, pose, ik, root);
+  let hintPerp = sub3(hint, scale3(baseDir, dot3(hint, baseDir)));
+  if (len3(hintPerp) < 1e-6) {
+    const seg = normalize3(sub3(points[1], points[0]));
+    hintPerp = sub3(seg, scale3(baseDir, dot3(seg, baseDir)));
+  }
+  if (len3(hintPerp) < 1e-6) {
+    hintPerp = Math.abs(baseDir[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    hintPerp = sub3(hintPerp, scale3(baseDir, dot3(hintPerp, baseDir)));
+  }
+  hintPerp = normalize3(hintPerp);
+  for (let i = 1; i < P.length - 1; i++) {
+    const w = Math.sin((Math.PI * i) / (P.length - 1));
+    P[i] = add3(P[i], scale3(hintPerp, total * 0.05 * w));
+  }
+
+  const limits = rotationLimitMap(ctx.rig);
+  const maxOuter = 32, innerIters = 64;
+  let finalTip = tipNow;
+  let finalErr = dist3(tipNow, target);
+  let prevErr = Infinity;
+  for (let outer = 0; outer < maxOuter; outer++) {
+    if (dist3(root, target) >= total) {
+      const u = normalize3(sub3(target, root));
+      P[0] = root.slice();
+      for (let i = 1; i < P.length; i++) P[i] = add3(P[i - 1], scale3(u, lens[i - 1]));
+    } else {
+      for (let it = 0; it < innerIters; it++) {
+        P[P.length - 1] = target.slice();
+        for (let i = P.length - 2; i >= 0; i--) {
+          const d = sub3(P[i], P[i + 1]);
+          const len = len3(d);
+          const dir = len > 1e-12 ? scale3(d, 1 / len) : [0, 1, 0];
+          P[i] = add3(P[i + 1], scale3(dir, lens[i]));
+        }
+        P[0] = root.slice();
+        for (let i = 1; i < P.length; i++) {
+          const d = sub3(P[i], P[i - 1]);
+          const len = len3(d);
+          const dir = len > 1e-12 ? scale3(d, 1 / len) : [0, 1, 0];
+          P[i] = add3(P[i - 1], scale3(dir, lens[i - 1]));
+        }
+        if (dist3(P[P.length - 1], target) <= tol) break;
+      }
+    }
+    for (let i = 0; i < bones.length; i++) {
+      const id = bones[i];
+      const h = worldPos(pose.world, id);
+      const curEnd = i === bones.length - 1 ? tipPoint(ctx, pose.world, ik) : worldPos(pose.world, bones[i + 1]);
+      const wantDir = normalize3(sub3(P[i + 1], P[i]));
+      const curDir = normalize3(sub3(curEnd, h));
+      if (len3(wantDir) > 0.5 && len3(curDir) > 0.5) {
+        const delta = quatFromUnitVectors(curDir, wantDir);
+        const j = ctx.byId.get(id);
+        const parentQ = j.parent ? pose.worldQuat[j.parent] : identityQuat();
+        const targetLocal = quatNormalize(quatMul(quatMul(quatMul(quatConj(parentQ), delta), parentQ), locals[id].r));
+        const next = mix < 1 ? quatSlerp(locals[id].r, targetLocal, mix) : targetLocal;
+        locals[id].r = quatNormalize(next);
+      }
+      if (mix >= 1) clampRotationLimits(locals[id], limits.get(id));
+      recompute();
+    }
+    finalTip = tipPoint(ctx, pose.world, ik);
+    finalErr = dist3(finalTip, target);
+    if (finalErr <= tol) break;
+    if (mix < 1) break;
+    if (finalErr > prevErr - 1e-7 && outer > 4) break;
+    prevErr = finalErr;
+    P = bones.map((id) => worldPos(pose.world, id));
+    P.push(finalTip);
+  }
+  return {
+    reached: geomReach && finalErr <= Math.max(tol * 4, total * 0.01),
+    distance: clean(rawDist, 6), reach: clean(total, 6), error: clean(finalErr, 6),
+    tip: cleanTip(finalTip), target: cleanTip(target),
+  };
+}
+
+function applyLimit(ctx, locals, pose, c, recompute) {
   const id = c.joint ?? c.bone;
   const l = locals[id];
   if (!l) return;
@@ -177,11 +337,9 @@ function applyLimit(ctx, locals, c, recompute) {
   if (ch === 'rx' || ch === 'ry' || ch === 'rz') {
     const e = eulerDegFromQuat(l.r);
     const i = ch === 'rx' ? 0 : ch === 'ry' ? 1 : 2;
-    const before = e.slice();
     e[i] = lim(e[i]);
     const clamped = quatNormalize(quatFromEulerDeg(e));
     l.r = mix < 1 ? quatSlerp(l.r, clamped, mix) : clamped;
-    void before;
   } else if (ch === 'tx' || ch === 'ty' || ch === 'tz') {
     const i = ch === 'tx' ? 0 : ch === 'ty' ? 1 : 2;
     const v = l.t[i];
@@ -193,7 +351,99 @@ function applyLimit(ctx, locals, c, recompute) {
     l.s = l.s.slice();
     l.s[i] = v + (lim(v) - v) * mix;
   }
-  return recompute();
+  recompute();
+}
+
+function applyAim(ctx, locals, pose, c, recompute) {
+  const id = c.joint ?? c.bone;
+  const l = locals[id];
+  if (!l) return;
+  const mix = c.mix ?? 1;
+  if (!(mix > 0)) return;
+  const target = targetVector(pose, c.target);
+  if (!target) return;
+  const h = worldPos(pose.world, id);
+  const dir = normalize3(sub3(target, h));
+  if (len3(dir) < 1e-9) return;
+  const worldQ = pose.worldQuat[id];
+  const curAxis = quatRotate(worldQ, [0, 1, 0]);
+  const align = quatFromUnitVectors(curAxis, dir);
+  let desiredWorld = quatMul(align, worldQ);
+  const offQ = offsetQuat(c.offset);
+  if (offQ) desiredWorld = quatMul(offQ, desiredWorld);
+  const j = ctx.byId.get(id);
+  const parentQ = j.parent ? pose.worldQuat[j.parent] : identityQuat();
+  const desiredLocal = quatNormalize(quatMul(quatConj(parentQ), desiredWorld));
+  l.r = quatNormalize(mix < 1 ? quatSlerp(l.r, desiredLocal, mix) : desiredLocal);
+  recompute();
+}
+
+function applyCopy(ctx, locals, pose, c, recompute) {
+  const id = c.joint ?? c.bone;
+  const l = locals[id];
+  if (!l) return;
+  const src = c.target;
+  if (typeof src !== 'string' || !pose.world[src]) return;
+  const mix = c.mix ?? 1;
+  if (!(mix > 0)) return;
+  const srcWorldQ = pose.worldQuat[src];
+  const srcWorldPos = worldPos(pose.world, src);
+  if (c.rotation !== false) {
+    const offQ = offsetQuat(c.offset);
+    const desiredWorld = offQ ? quatMul(offQ, srcWorldQ) : srcWorldQ;
+    const j = ctx.byId.get(id);
+    const parentQ = j.parent ? pose.worldQuat[j.parent] : identityQuat();
+    const desiredLocal = quatNormalize(quatMul(quatConj(parentQ), desiredWorld));
+    l.r = quatNormalize(mix < 1 ? quatSlerp(l.r, desiredLocal, mix) : desiredLocal);
+    recompute();
+  }
+  if (c.position) {
+    const j = ctx.byId.get(id);
+    const parentM = j.parent ? pose.world[j.parent] : identityMat4();
+    const localP = transformPoint(invertMat4(parentM), srcWorldPos);
+    l.t = l.t.slice();
+    for (let i = 0; i < 3; i++) l.t[i] += (localP[i] - l.t[i]) * mix;
+    recompute();
+  }
+}
+
+function localChannelOffset(ctx, locals, id, ch) {
+  const l = locals[id], b = ctx.bind[id];
+  const idx = ch[1] === 'x' ? 0 : ch[1] === 'y' ? 1 : 2;
+  if (ch[0] === 'r') return eulerDegFromQuat(l.r)[idx] - eulerDegFromQuat(b.r)[idx];
+  if (ch[0] === 't') return l.t[idx] - b.t[idx];
+  if (ch[0] === 's') {
+    const base = Math.abs(b.s[idx]) > 1e-12 ? b.s[idx] : 1;
+    return l.s[idx] / base - 1;
+  }
+  return null;
+}
+
+function applyTransform(ctx, locals, pose, c, recompute) {
+  const dstId = c.joint ?? c.bone;
+  const srcId = c.source ?? c.target;
+  const dst = locals[dstId], src = locals[srcId];
+  if (!dst || !src) return;
+  const mix = c.mix ?? 1;
+  if (!(mix > 0)) return;
+  const from = c.from || 'rx';
+  const to = c.to || 'rx';
+  const srcVal = localChannelOffset(ctx, locals, srcId, from);
+  if (srcVal == null) return;
+  const amount = (srcVal * (c.factor ?? 1) + (c.offset ?? 0)) * mix;
+  const idx = to[1] === 'x' ? 0 : to[1] === 'y' ? 1 : 2;
+  if (to[0] === 'r') {
+    const e = eulerDegFromQuat(dst.r);
+    e[idx] += amount;
+    dst.r = quatNormalize(quatFromEulerDeg(e));
+  } else if (to[0] === 't') {
+    dst.t = dst.t.slice();
+    dst.t[idx] += amount;
+  } else if (to[0] === 's') {
+    dst.s = dst.s.slice();
+    dst.s[idx] *= 1 + amount;
+  }
+  recompute();
 }
 
 /** Pose the model's primitives from prepared joint locals and world matrices. */
@@ -277,31 +527,38 @@ export function poseModel(ctx, world) {
 /** Evaluate one pose from channel values. Returns joints, IK reports and the posed model. */
 export function evaluatePose(ctx, channels = {}, opts = {}) {
   const locals = localsFromChannels(ctx, channels);
-  let { world, worldQuat } = recomputeFK(ctx, locals);
+  const pose = { world: null, worldQuat: null };
+  const recompute = () => {
+    const latest = recomputeFK(ctx, locals);
+    pose.world = latest.world;
+    pose.worldQuat = latest.worldQuat;
+    return latest;
+  };
+  recompute();
   const ik = {};
   for (const solver of ctx.rig.ik || []) {
     if (!solver || !solver.id) continue;
     const bones = solver.joints || solver.bones;
-    if (!Array.isArray(bones) || bones.length !== 2 || !bones.every((b) => ctx.byId.has(b))) continue;
-    const report = solveTwoBone(ctx, locals, world, worldQuat, solver, () => {
-      ({ world, worldQuat } = recomputeFK(ctx, locals));
-      return { world, worldQuat };
-    });
-    // applyWorldDelta returns recomputed maps; capture the latest after solving.
-    const latest = recomputeFK(ctx, locals);
-    world = latest.world; worldQuat = latest.worldQuat;
-    ik[solver.id] = report;
+    if (!Array.isArray(bones) || bones.length < 2 || !bones.every((b) => ctx.byId.has(b))) continue;
+    let connected = true;
+    for (let i = 1; i < bones.length; i++) {
+      if (ctx.byId.get(bones[i]).parent !== bones[i - 1]) { connected = false; break; }
+    }
+    if (!connected) continue;
+    ik[solver.id] = bones.length === 2
+      ? solveTwoBone(ctx, locals, pose, solver, recompute)
+      : solveChain(ctx, locals, pose, solver, recompute);
+    recompute();
   }
   for (const c of ctx.rig.constraints || []) {
-    if (!c || c.type !== 'limit') continue;
-    applyLimit(ctx, locals, c, () => {
-      const latest = recomputeFK(ctx, locals);
-      world = latest.world; worldQuat = latest.worldQuat;
-      return latest;
-    });
-    const latest = recomputeFK(ctx, locals);
-    world = latest.world; worldQuat = latest.worldQuat;
+    if (!c || !c.type) continue;
+    if (c.type === 'limit') applyLimit(ctx, locals, pose, c, recompute);
+    else if (c.type === 'aim') applyAim(ctx, locals, pose, c, recompute);
+    else if (c.type === 'copy') applyCopy(ctx, locals, pose, c, recompute);
+    else if (c.type === 'transform') applyTransform(ctx, locals, pose, c, recompute);
+    recompute();
   }
+  const { world, worldQuat } = pose;
   const joints = {};
   for (const id of ctx.order) {
     const l = locals[id];

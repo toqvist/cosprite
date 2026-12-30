@@ -42,8 +42,9 @@ const help = `rig3d <command>
 Rig sidecar:  <model>.rig3d.json   format cosprite/rig3d@1
 Clip sidecar: <model>.anim3d.json  format cosprite/anim3d@1
 Channels: joint:<id>.rx|ry|rz (degrees offset from bind), tx|ty|tz (units offset),
-          sx|sy|sz (scale multiplier). IK is two-bone. Rendering is deterministic; previews go
-          to .studio/tmp/.`;
+          sx|sy|sz (scale multiplier). IK solves two-bone chains analytically and longer chains
+          iteratively with a bend hint and joint limits. Constraints (aim, limit, copy, transform)
+          apply in list order after IK. Rendering is deterministic; previews go to .studio/tmp/.`;
 
 function defaultPaths(file) {
   const abs = path.resolve(file);
@@ -293,6 +294,7 @@ try {
         console.log(`  clip ${id}: ${c.frames}f @ ${c.fps} fps${c.loop ? ' loop' : ''}${c.pops ? `, ${c.pops} pop(s)` : ''}`);
         if (c.loopSeam) console.log(`    loop seam: pose ${c.loopSeam.poseDeg}° / ${c.loopSeam.poseDist}, velocity ${c.loopSeam.velocityDeg}° / ${c.loopSeam.velocityDist}`);
         if (c.rootMotion) console.log(`    root motion: ${c.rootMotion.distance} (${vec(c.rootMotion.delta)})`);
+        for (const [id, ikStat] of Object.entries(c.ik || {})) console.log(`    ik ${id}: ${ikStat.reached}/${ikStat.frames} reached, max distance ${ikStat.maxDistance}`);
         for (const [tip, ct] of Object.entries(c.contacts)) console.log(`    contact ${tip}: ${ct.plantedFrames} planted, slide ${ct.slidePerFrame}/frame`);
       }
       for (const e of report.errors) console.log(`  error ${e.code} [${e.path || ''}]: ${e.message}`);

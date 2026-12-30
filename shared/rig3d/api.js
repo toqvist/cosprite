@@ -10,7 +10,7 @@ import {
   trsMatrix, mulMat4, invertMat4, computeWorldMatrices, transformPoint, eulerToQuat, quatToEuler,
 } from '../mesh/gltf.js';
 import { EASES, evalTrack } from '../rig/curves.js';
-import { createRig3d, parseRig3d, jointBind, RIG3D_FORMAT } from './model.js';
+import { createRig3d, parseRig3d, jointBind, RIG3D_FORMAT, JOINT_CHANNELS, CONSTRAINT_TYPES } from './model.js';
 import { createAnim3d, parseAnim3d, parseJointTarget } from './clips.js';
 import { clean, DEG } from './math.js';
 
@@ -19,6 +19,17 @@ const INTERPS = new Set(['auto', 'bezier', 'linear', 'step', 'hold']);
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isVec = (v, n) => Array.isArray(v) && v.length === n && v.every(isNum);
 const TYPE_COUNTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
+
+function normalizeOffset(value, what) {
+  if (isNum(value)) return value;
+  if (isVec(value, 3)) return value.map(Number);
+  if (isVec(value, 4) && Math.hypot(...value) > 1e-12) {
+    const q = value.map(Number);
+    const len = Math.hypot(...q);
+    return q.map((v) => v / len);
+  }
+  throw new Error(`${what} must be degrees, [x,y,z] Euler degrees or a quaternion [x,y,z,w]`);
+}
 
 export function cloneState(s) {
   const doc = JSON.parse(JSON.stringify(s.doc));
@@ -538,21 +549,40 @@ export const OPS = {
     return 'biped';
   },
 
-  /** { id, joints: [a,b], target: jointId | [x,y,z], tip?, bend?: [x,y,z], mix? } */
+  /** { id, joints: [a, b, ...], target: jointId | [x,y,z], tip?, bend?: [x,y,z] | jointId, mix? } */
   addIK(state, o) {
     const rig = ensureRig(state);
-    if (!o.id) throw new Error('addIK needs an id');
-    const joints = o.joints || o.bones;
-    if (!Array.isArray(joints) || joints.length !== 2) throw new Error('addIK needs two joints');
+    if (typeof o.id !== 'string' || !o.id) throw new Error('addIK needs an id');
+    const joints = o.joints ?? o.bones;
+    if (!Array.isArray(joints) || joints.length < 2) throw new Error('addIK needs at least two joints');
     joints.forEach((j) => needJoint(rig, j));
+    for (let i = 1; i < joints.length; i++) {
+      const prev = needJoint(rig, joints[i - 1]);
+      const cur = needJoint(rig, joints[i]);
+      if (cur.parent !== prev.id) throw new Error(`addIK chain must be ordered root to tip: "${cur.id}" is not a child of "${prev.id}"`);
+    }
     if (typeof o.target === 'string') needJoint(rig, o.target, 'target joint');
     else if (!isVec(o.target, 3)) throw new Error('addIK target must be a joint id or [x,y,z]');
-    if (o.tip != null) needJoint(rig, o.tip, 'tip joint');
-    if (o.bend != null && !isVec(o.bend, 3)) throw new Error('addIK bend must be [x,y,z]');
+    if (o.tip != null) {
+      if (typeof o.tip !== 'string') throw new Error('addIK tip must be a joint id');
+      needJoint(rig, o.tip, 'tip joint');
+    }
+    const bendIn = o.bend != null ? o.bend : o.pole;
+    let bend;
+    if (bendIn != null) {
+      if (typeof bendIn === 'string') {
+        needJoint(rig, bendIn, 'bend pole joint');
+        bend = bendIn;
+      } else if (isVec(bendIn, 3) && Math.hypot(...bendIn) > 1e-12) {
+        bend = bendIn.map(Number);
+      } else {
+        throw new Error('addIK bend must be a non-zero [x,y,z] direction or a joint id');
+      }
+    }
     if (o.mix != null && (!isNum(o.mix) || o.mix < 0 || o.mix > 1)) throw new Error('addIK mix must be between 0 and 1');
     const ik = { id: o.id, joints: [...joints], target: typeof o.target === 'string' ? o.target : o.target.map(Number) };
     if (o.tip != null) ik.tip = o.tip;
-    if (o.bend != null) ik.bend = o.bend.map(Number);
+    if (bend !== undefined) ik.bend = bend;
     if (o.mix != null) ik.mix = o.mix;
     rig.ik ||= [];
     rig.ik = rig.ik.filter((x) => x.id !== ik.id).concat([ik]);
@@ -561,16 +591,57 @@ export const OPS = {
 
   addConstraint(state, o) {
     const rig = ensureRig(state);
-    if (o.type !== 'limit') throw new Error('only the limit constraint is supported in 3D');
+    if (!CONSTRAINT_TYPES.includes(o.type)) throw new Error('addConstraint type must be aim, limit, copy or transform');
     const id = o.joint ?? o.bone;
     needJoint(rig, id);
-    if (!['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'].includes(o.channel)) throw new Error(`bad constraint channel "${o.channel}"`);
-    if (!isNum(o.min) || !isNum(o.max) || o.min > o.max) throw new Error('constraint needs finite min <= max');
-    const c = { type: 'limit', joint: id, channel: o.channel, min: o.min, max: o.max };
-    if (o.mix != null) c.mix = o.mix;
+    if (o.mix != null && (!isNum(o.mix) || o.mix < 0 || o.mix > 1)) throw new Error('constraint mix must be between 0 and 1');
+    let c;
+    if (o.type === 'limit') {
+      if (!JOINT_CHANNELS.includes(o.channel)) throw new Error(`bad constraint channel "${o.channel}"`);
+      if (!isNum(o.min) || !isNum(o.max) || o.min > o.max) throw new Error('constraint needs finite min <= max');
+      c = { type: 'limit', joint: id, channel: o.channel, min: o.min, max: o.max };
+      if (o.mix != null) c.mix = o.mix;
+    } else if (o.type === 'aim') {
+      let target;
+      if (typeof o.target === 'string') { needJoint(rig, o.target, 'target joint'); target = o.target; }
+      else if (isVec(o.target, 3)) target = o.target.map(Number);
+      else throw new Error('aim constraint needs a target joint id or [x,y,z]');
+      c = { type: 'aim', joint: id, target };
+      if (o.offset != null) c.offset = normalizeOffset(o.offset, 'aim offset');
+      if (o.mix != null) c.mix = o.mix;
+    } else if (o.type === 'copy') {
+      if (typeof o.target !== 'string') throw new Error('copy constraint needs a target joint id');
+      needJoint(rig, o.target, 'target joint');
+      if (o.rotation != null && typeof o.rotation !== 'boolean') throw new Error('copy constraint rotation must be true or false');
+      if (o.position != null && typeof o.position !== 'boolean') throw new Error('copy constraint position must be true or false');
+      if (o.rotation === false && !o.position) throw new Error('copy constraint needs rotation or position');
+      c = { type: 'copy', joint: id, target: o.target };
+      if (o.rotation != null) c.rotation = o.rotation;
+      if (o.position != null) c.position = o.position;
+      if (o.offset != null) c.offset = normalizeOffset(o.offset, 'copy offset');
+      if (o.mix != null) c.mix = o.mix;
+    } else {
+      const source = o.source ?? o.target;
+      if (typeof source !== 'string') throw new Error('transform constraint needs a source joint id');
+      needJoint(rig, source, 'source joint');
+      const from = o.from ?? 'rx';
+      const to = o.to ?? 'rx';
+      if (!JOINT_CHANNELS.includes(from)) throw new Error(`transform from channel must be one of ${JOINT_CHANNELS.join(', ')}`);
+      if (!JOINT_CHANNELS.includes(to)) throw new Error(`transform to channel must be one of ${JOINT_CHANNELS.join(', ')}`);
+      if (o.factor != null && !isNum(o.factor)) throw new Error('transform factor must be a finite number');
+      if (o.offset != null && !isNum(o.offset)) throw new Error('transform offset must be a finite number');
+      c = { type: 'transform', joint: id, source, from, to };
+      if (o.factor != null) c.factor = o.factor;
+      if (o.offset != null) c.offset = o.offset;
+      if (o.mix != null) c.mix = o.mix;
+    }
     rig.constraints ||= [];
-    rig.constraints = rig.constraints.filter((x) => !(x.type === 'limit' && x.joint === id && x.channel === o.channel)).concat([c]);
-    return `${id}.${o.channel}`;
+    if (o.type === 'limit') {
+      rig.constraints = rig.constraints.filter((x) => !(x.type === 'limit' && (x.joint ?? x.bone) === id && x.channel === o.channel)).concat([c]);
+      return `${id}.${o.channel}`;
+    }
+    rig.constraints.push(c);
+    return `${o.type}:${id}`;
   },
 
   /** { id, length?, loop?, name?, fps?, step? } */

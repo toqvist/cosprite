@@ -3,8 +3,9 @@
 // generation is intentionally not done here (planned later per the design card).
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { ENGINES } from '../../server/projects.mjs';
-import { serializeGLB, transformPoint, normalMatrix, transformNormalPreserveLength } from '../mesh/gltf.js';
+import { serializeGLB, sniffImageMime, transformPoint, normalMatrix, transformNormalPreserveLength } from '../mesh/gltf.js';
 import { loadMeshFromFile } from '../mesh/io.js';
 import { meshBounds } from '../mesh/model.js';
 import {
@@ -100,6 +101,15 @@ class BinaryPacker {
     this.bufferViews = [];
     this.accessors = [];
   }
+  addBufferView(bytes) {
+    const view = bytes instanceof Uint8Array ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+    const pad = (4 - (view.length % 4)) % 4;
+    this.parts.push(view, new Uint8Array(pad));
+    const index = this.bufferViews.length;
+    this.bufferViews.push({ buffer: 0, byteOffset: this.offset, byteLength: view.length });
+    this.offset += view.length + pad;
+    return index;
+  }
   add(typed, type, componentType, extra = {}) {
     const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
     const pad = (4 - (bytes.length % 4)) % 4;
@@ -121,20 +131,23 @@ class BinaryPacker {
   }
 }
 
-function materialKey(mat) {
+function materialKey(mat, textureKey = null) {
   return JSON.stringify([
     mat?.name || 'material',
     mat?.baseColorFactor || [1, 1, 1, 1],
     mat?.alphaMode || 'OPAQUE',
     !!mat?.doubleSided,
+    textureKey,
   ]);
 }
 
-function writeMaterial(mat) {
+function writeMaterial(mat, baseColorTexture = null) {
   const out = { name: mat?.name || 'material' };
-  out.pbrMetallicRoughness = {
+  const pbr = {
     baseColorFactor: Array.isArray(mat?.baseColorFactor) && mat.baseColorFactor.length === 4 ? [...mat.baseColorFactor] : [1, 1, 1, 1],
   };
+  if (baseColorTexture) pbr.baseColorTexture = baseColorTexture;
+  out.pbrMetallicRoughness = pbr;
   if (mat?.alphaMode && mat.alphaMode !== 'OPAQUE') out.alphaMode = mat.alphaMode;
   if (mat?.doubleSided) out.doubleSided = true;
   return out;
@@ -149,11 +162,125 @@ export function assembleSceneGLB(sceneInput, ctx) {
   const packer = new BinaryPacker();
   const materials = [];
   const materialIndex = new Map();
-  const materialFor = (mat) => {
-    const key = materialKey(mat);
+  const images = [];
+  const imageIndexByKey = new Map();
+  const textures = [];
+  const textureIndexByKey = new Map();
+  const samplers = [];
+  const samplerIndexByKey = new Map();
+  const usedExtensions = new Set();
+  const imageInfoCache = new WeakMap();
+
+  const imageInfo = (image) => {
+    if (!image || typeof image !== 'object') return null;
+    if (imageInfoCache.has(image)) return imageInfoCache.get(image);
+    let info = null;
+    if (!image.error && image.bytes && image.bytes.length) {
+      const bytes = Buffer.from(image.bytes);
+      const declared = typeof image.mimeType === 'string' ? image.mimeType.toLowerCase() : null;
+      const sniffed = sniffImageMime(bytes);
+      const mimeType = sniffed === 'image/png' || sniffed === 'image/jpeg'
+        ? sniffed
+        : (declared === 'image/png' || declared === 'image/jpeg' ? declared : null);
+      if (mimeType) info = { bytes, mimeType, hash: createHash('sha256').update(bytes).digest('hex') };
+    }
+    imageInfoCache.set(image, info);
+    return info;
+  };
+
+  const texturePlan = (model, mat) => {
+    const ref = mat?.baseColorTexture;
+    const info = ref ? imageInfo(ref.image) : null;
+    if (!info) return null;
+    const samplerSettings = ref.hasSampler
+      ? {
+          wrapS: ref.wrapS,
+          wrapT: ref.wrapT,
+          ...(ref.magFilter != null ? { magFilter: ref.magFilter } : {}),
+          ...(ref.minFilter != null ? { minFilter: ref.minFilter } : {}),
+        }
+      : null;
+    const samplerKey = samplerSettings
+      ? JSON.stringify([samplerSettings.magFilter ?? null, samplerSettings.minFilter ?? null, samplerSettings.wrapS, samplerSettings.wrapT])
+      : null;
+    const transform = ref.transform && typeof ref.transform === 'object' ? JSON.parse(JSON.stringify(ref.transform)) : null;
+    const texCoord = ref.texCoord ?? 0;
+    const texCoordDefined = ref.texCoordDefined === true;
+    const textureKey = JSON.stringify([info.hash, info.mimeType, samplerKey]);
+    const referenceKey = JSON.stringify([textureKey, texCoordDefined, texCoord, transform ? JSON.stringify(transform) : null]);
+    const rawMat = mat?.index != null ? model?.json?.materials?.[mat.index] : null;
+    const rawRef = rawMat?.pbrMetallicRoughness?.baseColorTexture;
+    const rawTex = Number.isInteger(rawRef?.index) ? model?.json?.textures?.[rawRef.index] : null;
+    const rawImage = Number.isInteger(rawTex?.source) ? model?.json?.images?.[rawTex.source] : null;
+    const rawSampler = rawTex?.sampler != null ? model?.json?.samplers?.[rawTex.sampler] : null;
+    return {
+      info,
+      samplerSettings,
+      samplerKey,
+      transform,
+      texCoord,
+      texCoordDefined,
+      referenceKey,
+      names: {
+        image: typeof rawImage?.name === 'string' ? rawImage.name : null,
+        texture: typeof rawTex?.name === 'string' ? rawTex.name : null,
+        sampler: typeof rawSampler?.name === 'string' ? rawSampler.name : null,
+      },
+    };
+  };
+
+  const registerImage = (plan) => {
+    const key = plan.info.mimeType + ':' + plan.info.hash;
+    if (imageIndexByKey.has(key)) return imageIndexByKey.get(key);
+    const def = { bufferView: packer.addBufferView(plan.info.bytes), mimeType: plan.info.mimeType };
+    if (plan.names.image) def.name = plan.names.image;
+    const idx = images.length;
+    images.push(def);
+    imageIndexByKey.set(key, idx);
+    return idx;
+  };
+
+  const registerSampler = (plan) => {
+    if (!plan.samplerSettings) return null;
+    if (samplerIndexByKey.has(plan.samplerKey)) return samplerIndexByKey.get(plan.samplerKey);
+    const def = { ...plan.samplerSettings };
+    if (plan.names.sampler) def.name = plan.names.sampler;
+    const idx = samplers.length;
+    samplers.push(def);
+    samplerIndexByKey.set(plan.samplerKey, idx);
+    return idx;
+  };
+
+  const registerTexture = (plan, imageIdx, samplerIdx) => {
+    const key = JSON.stringify([imageIdx, samplerIdx]);
+    if (textureIndexByKey.has(key)) return textureIndexByKey.get(key);
+    const def = { source: imageIdx };
+    if (samplerIdx != null) def.sampler = samplerIdx;
+    if (plan.names.texture) def.name = plan.names.texture;
+    const idx = textures.length;
+    textures.push(def);
+    textureIndexByKey.set(key, idx);
+    return idx;
+  };
+
+  const materialFor = (mat, model) => {
+    const plan = texturePlan(model, mat);
+    const key = materialKey(mat, plan ? plan.referenceKey : null);
     if (materialIndex.has(key)) return materialIndex.get(key);
+    let baseColorTexture = null;
+    if (plan) {
+      const imageIdx = registerImage(plan);
+      const samplerIdx = registerSampler(plan);
+      const textureIdx = registerTexture(plan, imageIdx, samplerIdx);
+      baseColorTexture = { index: textureIdx };
+      if (plan.texCoordDefined) baseColorTexture.texCoord = plan.texCoord;
+      if (plan.transform) {
+        baseColorTexture.extensions = { KHR_texture_transform: JSON.parse(JSON.stringify(plan.transform)) };
+        usedExtensions.add('KHR_texture_transform');
+      }
+    }
     const idx = materials.length;
-    materials.push(writeMaterial(mat));
+    materials.push(writeMaterial(mat, baseColorTexture));
     materialIndex.set(key, idx);
     return idx;
   };
@@ -186,7 +313,7 @@ export function assembleSceneGLB(sceneInput, ctx) {
       const useU32 = maxIndex > 65535;
       const idxTyped = useU32 ? Uint32Array.from(prim.indices) : Uint16Array.from(prim.indices);
       const indices = packer.add(idxTyped, 'SCALAR', useU32 ? 5125 : 5123, { target: 34963 });
-      const material = materialFor(prim.material);
+      const material = materialFor(prim.material, model);
       prims.push({ attributes, indices, material });
     }
     const mesh = { name: path.posix.basename(refPath).replace(/\.(glb|gltf)$/i, ''), primitives: prims };
@@ -229,28 +356,38 @@ export function assembleSceneGLB(sceneInput, ctx) {
     nodes: nodes.map(({ instance, ...node }) => node),
     meshes,
     materials,
-    buffers: [{ byteLength: bin.length }],
-    bufferViews: packer.bufferViews,
-    accessors: packer.accessors,
   };
+  if (usedExtensions.size) json.extensionsUsed = [...usedExtensions].sort();
+  if (textures.length) json.textures = textures;
+  if (images.length) json.images = images;
+  if (samplers.length) json.samplers = samplers;
+  json.buffers = [{ byteLength: bin.length }];
+  json.bufferViews = packer.bufferViews;
+  json.accessors = packer.accessors;
   const glb = serializeGLB(json, bin);
+  const stats = {
+    instances: nodes.length,
+    hidden,
+    meshes: meshes.length,
+    materials: materials.length,
+    triangles: totalTriangles,
+    vertices: totalVertices,
+    uniqueTriangles,
+    uniqueVertices,
+    bounds,
+  };
+  if (images.length || textures.length || samplers.length) {
+    stats.images = images.length;
+    stats.textures = textures.length;
+    stats.samplers = samplers.length;
+  }
   return {
     glb: Buffer.from(glb),
     json,
     bin,
     nodes,
     bounds,
-    stats: {
-      instances: nodes.length,
-      hidden,
-      meshes: meshes.length,
-      materials: materials.length,
-      triangles: totalTriangles,
-      vertices: totalVertices,
-      uniqueTriangles,
-      uniqueVertices,
-      bounds,
-    },
+    stats,
   };
 }
 

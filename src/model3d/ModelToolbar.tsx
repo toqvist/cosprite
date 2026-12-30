@@ -1,7 +1,11 @@
-// Floating toolbar for the 3D tab: fixed camera views (the same four directions as
-// bin/mesh.mjs render), grid/axes/wireframe toggles, fit and the agent shortcut.
-import React, { useState } from 'react';
-import { useM, mget, mset, mtoast, type ModelView } from './mstore';
+// Floating toolbar for the 3D tab: transform tools, primitive/duplicate/delete actions, fixed
+// camera views (the same four directions as bin/mesh.mjs render), grid/axes/wireframe toggles,
+// fit and the agent shortcut.
+import React, { useEffect, useState } from 'react';
+import {
+  useM, mget, mset, mtoast, modelAddPrimitive, modelDeleteSelection, modelDuplicateSelection, modelSetTool,
+  type ModelTool, type ModelView, type PrimitiveKind,
+} from './mstore';
 import { I } from '../components/Icons';
 import { showDialog } from '../components/Menu';
 import { set as setApp } from '../store';
@@ -15,18 +19,84 @@ const VIEWS: { id: ModelView; label: string; title: string }[] = [
   { id: 'left', label: 'Left', title: 'Left view: camera at -X looking +X (matches mesh render)' },
 ];
 
+const Svg = ({ children, size = 17 }: { children: React.ReactNode; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    {children}
+  </svg>
+);
+
+const TOOLS: { id: ModelTool; label: string; kbd: string; icon: (p: { size?: number }) => JSX.Element }[] = [
+  { id: 'select', label: 'Select', kbd: 'Q', icon: (p) => <I.select {...p} /> },
+  { id: 'move', label: 'Move', kbd: 'W', icon: (p) => <I.move {...p} /> },
+  { id: 'rotate', label: 'Rotate', kbd: 'E', icon: (p) => <I.rotate {...p} /> },
+  { id: 'scale', label: 'Scale', kbd: 'R', icon: (p) => <Svg {...p}><path d="M5 19 19 5" /><path d="M13 5h6v6M11 19H5v-6" /></Svg> },
+];
+
+const PRIMITIVES: { id: PrimitiveKind; label: string; icon: (p: { size?: number }) => JSX.Element }[] = [
+  { id: 'box', label: 'Box', icon: (p) => <I.cube {...p} /> },
+  { id: 'sphere', label: 'Sphere', icon: (p) => <Svg {...p}><circle cx="12" cy="12" r="8" /><ellipse cx="12" cy="12" rx="8" ry="3.2" /><path d="M12 4v16" /></Svg> },
+  { id: 'plane', label: 'Plane', icon: (p) => <Svg {...p}><path d="M3 15l6-5h12l-6 5z" /></Svg> },
+];
+
+const isTyping = (e: KeyboardEvent) => {
+  const t = e.target as HTMLElement | null;
+  return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable || !!t.closest?.('.xterm'));
+};
+
 export function ModelToolbar() {
   const view = useM((s) => s.view);
   const grid = useM((s) => s.grid), axes = useM((s) => s.axes), wireframe = useM((s) => s.wireframe);
   const textures = useM((s) => s.textures);
   const showBones = useM((s) => s.showBones);
   const rig = useM((s) => s.rig);
+  const tool = useM((s) => s.tool);
+  const sel = useM((s) => s.sel);
   const model = useM((s) => s.model);
   const hasTextures = !!model?.materials?.some((m: any) => !!m.baseColorTexture);
   const hasRig = !!(rig?.skeleton?.joints || []).length;
   const ask = () => { setApp({ agentOpen: true }); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 60); };
+
+  useEffect(() => {
+    const kd = (e: KeyboardEvent) => {
+      if (isTyping(e)) return;
+      const mod = e.metaKey || e.ctrlKey;
+      const k = e.key.toLowerCase();
+      if (mod) {
+        if (k === 'd') { e.preventDefault(); modelDuplicateSelection(); }
+        return;
+      }
+      if (e.altKey) return;
+      if (e.key === 'Escape') { mset({ sel: [], tool: 'select' }); return; }
+      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); modelDeleteSelection(); return; }
+      if (k === 'q') modelSetTool('select');
+      else if (k === 'w') modelSetTool('move');
+      else if (k === 'e') modelSetTool('rotate');
+      else if (k === 'r') modelSetTool('scale');
+      else if (k === 'd') { e.preventDefault(); modelDuplicateSelection(); }
+    };
+    window.addEventListener('keydown', kd);
+    return () => window.removeEventListener('keydown', kd);
+  }, []);
+
   return (
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="model-tools" role="group" aria-label="Transform tools">
+        {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
+          <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
+            title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
+        ))}
+      </div>
+      <span className="tbar-sep" />
+      <div className="model-add" role="group" aria-label="Add primitive">
+        {PRIMITIVES.map(({ id, label, icon: Icon }) => (
+          <button key={id} className="tbar-btn" onClick={() => modelAddPrimitive(id)}
+            title={`Add ${label.toLowerCase()}`} aria-label={`Add ${label}`}><Icon size={17} /></button>
+        ))}
+      </div>
+      <span className="tbar-sep" />
+      <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
+      <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
+      <span className="tbar-sep" />
       <div className="seg model-views" role="group" aria-label="Camera view">
         {VIEWS.map((v) => (
           <button key={v.id} className={view === v.id ? 'on' : ''} onClick={() => mset({ view: v.id })} title={v.title}>{v.label}</button>
@@ -39,7 +109,7 @@ export function ModelToolbar() {
       <button className={'tbar-btn tbar-txt ' + (textures ? 'on' : '')} onClick={() => mset({ textures: !textures })} disabled={!hasTextures} title={hasTextures ? 'Show base colour textures. Turn off to shade with flat material colours.' : 'This model has no textures'} aria-pressed={textures}>Textures</button>
       <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show bones' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
       <span className="tbar-sep" />
-      <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view"><I.fit size={16} /></button>
+      <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view" aria-label="Fit to view"><I.fit size={16} /></button>
       <button className="tbar-ai" onClick={ask} title="Ask the agent to edit or inspect this model (⌘K)"><I.sparkle size={15} />Ask</button>
     </div>
   );

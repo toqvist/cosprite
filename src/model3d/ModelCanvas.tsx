@@ -1,8 +1,11 @@
 // The 3D viewport: interactive orbit camera over the shared normalised model, with the fixed
-// front/right/back/left views matching `bin/mesh.mjs render`, picking, grid/axes and selection.
+// front/right/back/left views matching `bin/mesh.mjs render`, picking, grid/axes, selection and
+// an on-canvas transform gizmo for the move, rotate and scale tools.
 import React, { useEffect, useRef, useState } from 'react';
-import { useM, mget, mset, mtoast, evaluateModelPose } from './mstore';
-import { MM } from './lib';
+import {
+  useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection,
+} from './mstore';
+import { GL, MM } from './lib';
 import { createTextureCache } from './load';
 import type { TextureCache } from './load';
 import { I } from '../components/Icons';
@@ -13,6 +16,8 @@ export default function ModelCanvas() {
   const model = useM((s) => s.model);
   const posed = useM((s) => s.posed);
   const error = useM((s) => s.error);
+  const tool = useM((s) => s.tool);
+  const sel = useM((s) => s.sel);
   const view = useM((s) => s.view);
   const wireframe = useM((s) => s.wireframe);
   const textures = useM((s) => s.textures);
@@ -25,11 +30,14 @@ export default function ModelCanvas() {
   const grid = useM((s) => s.grid);
   const axes = useM((s) => s.axes);
   const fit = useM((s) => s.fit);
-  const sel = useM((s) => s.sel);
   const host = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
   const cacheRef = useRef<{ key: string; cache: TextureCache } | null>(null);
   const warnedRef = useRef('');
+  const tcRef = useRef<any>(null);
+  const proxyRef = useRef<any>(null);
+  const syncGizmoRef = useRef<() => void>(() => {});
+  const gestureRef = useRef<{ baseDoc: any; changed: boolean; pivot: [number, number, number]; mode: string } | null>(null);
   const [ready, setReady] = useState(0);
   const [glError, setGlError] = useState('');
 
@@ -50,6 +58,7 @@ export default function ModelCanvas() {
       try { viewer = createViewer(host.current, { autoRotate: false }); }
       catch (e) { setGlError(String((e as Error)?.message || e)); return; }
       viewer.onPick = (hit: any, shift: boolean) => {
+        if (tcRef.current?.dragging) return;
         const st = mget();
         if (!hit || hit.nodeIndex == null) { if (!shift) mset({ sel: [] }); return; }
         const n = hit.nodeIndex as number;
@@ -71,6 +80,130 @@ export default function ModelCanvas() {
       if (viewerRef.current === viewer) viewerRef.current = null;
     };
   }, [path, !!doc]);
+
+  // Transform gizmo: one proxy object at the selection origin, driven by three's
+  // TransformControls. Each drag edits the live model without history and commits one step.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !doc) return;
+    let cancelled = false;
+    let THREE: any = null;
+    let controls: any = null;
+    let proxy: any = null;
+    import('three').then(async (three) => {
+      const tcMod: any = await import('three/examples/jsm/controls/TransformControls.js');
+      if (cancelled || viewerRef.current !== viewer) return;
+      THREE = three;
+      const TransformControls = tcMod.TransformControls;
+      proxy = new THREE.Object3D();
+      proxy.name = 'cosprite-gizmo-proxy';
+      viewer.scene.add(proxy);
+      controls = new TransformControls(viewer.camera, viewer.renderer.domElement);
+      controls.setSpace('world');
+      viewer.scene.add(controls.getHelper());
+      proxyRef.current = proxy;
+      tcRef.current = controls;
+
+      const finish = () => {
+        const g = gestureRef.current;
+        if (!g) return;
+        gestureRef.current = null;
+        viewer.controls.enabled = true;
+        endModelGesture(g.changed);
+        syncGizmoRef.current();
+      };
+      const onDown = () => {
+        const st = mget();
+        if (!st.doc || !st.sel.length || !proxy) return;
+        const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
+        const pts = st.sel
+          .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
+          .map((i) => [worlds[i][12], worlds[i][13], worlds[i][14]] as [number, number, number]);
+        if (!pts.length) return;
+        const pivot: [number, number, number] = [
+          pts.reduce((a, p) => a + p[0], 0) / pts.length,
+          pts.reduce((a, p) => a + p[1], 0) / pts.length,
+          pts.reduce((a, p) => a + p[2], 0) / pts.length,
+        ];
+        gestureRef.current = { baseDoc: st.doc, changed: false, pivot, mode: st.tool };
+        viewer.controls.enabled = false;
+        beginModelGesture();
+      };
+      const onObjectChange = () => {
+        const g = gestureRef.current;
+        if (!g || !proxy || !THREE) return;
+        const p = g.pivot;
+        const pos = new THREE.Vector3(p[0], p[1], p[2]);
+        const m = new THREE.Matrix4();
+        if (g.mode === 'move') {
+          m.makeTranslation(proxy.position.x - p[0], proxy.position.y - p[1], proxy.position.z - p[2]);
+        } else if (g.mode === 'rotate') {
+          m.compose(pos, proxy.quaternion, new THREE.Vector3(1, 1, 1));
+          m.multiply(new THREE.Matrix4().makeTranslation(-p[0], -p[1], -p[2]));
+        } else if (g.mode === 'scale') {
+          m.compose(pos, new THREE.Quaternion(), proxy.scale);
+          m.multiply(new THREE.Matrix4().makeTranslation(-p[0], -p[1], -p[2]));
+        } else {
+          return;
+        }
+        const changed = modelTransformSelection(m.elements, { record: false, baseDoc: g.baseDoc });
+        if (changed) g.changed = true;
+      };
+      controls.addEventListener('mouseDown', onDown);
+      controls.addEventListener('objectChange', onObjectChange);
+      controls.addEventListener('mouseUp', finish);
+      (controls as any).__cleanup = () => {
+        controls.removeEventListener('mouseDown', onDown);
+        controls.removeEventListener('objectChange', onObjectChange);
+        controls.removeEventListener('mouseUp', finish);
+      };
+      syncGizmoRef.current();
+    }).catch((e) => { if (!cancelled) mtoast('Transform gizmo unavailable: ' + String((e as Error)?.message || e)); });
+    return () => {
+      cancelled = true;
+      if (gestureRef.current) {
+        gestureRef.current = null;
+        cancelModelGesture();
+      }
+      if (viewer) viewer.controls.enabled = true;
+      if (controls) {
+        (controls as any).__cleanup?.();
+        controls.detach();
+        viewer.scene.remove(controls.getHelper());
+        controls.dispose();
+      }
+      if (proxy) viewer.scene.remove(proxy);
+      if (tcRef.current === controls) tcRef.current = null;
+      if (proxyRef.current === proxy) proxyRef.current = null;
+    };
+  }, [ready, path, !!doc]);
+
+  const syncGizmo = () => {
+    const controls = tcRef.current;
+    const proxy = proxyRef.current;
+    if (!controls || !proxy) return;
+    if (gestureRef.current) return;
+    const st = mget();
+    const mode = st.tool === 'select' ? null : st.tool === 'move' ? 'translate' : st.tool;
+    const indices = (st.sel || []).filter((i) => st.doc?.nodes?.[i]);
+    if (!st.doc || !mode || !indices.length) { controls.detach(); return; }
+    const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
+    const pts = indices
+      .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
+      .map((i) => [worlds[i][12], worlds[i][13], worlds[i][14]] as [number, number, number]);
+    if (!pts.length) { controls.detach(); return; }
+    const pivot = [0, 1, 2].map((c) => pts.reduce((a, p) => a + p[c], 0) / pts.length);
+    proxy.position.set(pivot[0], pivot[1], pivot[2]);
+    proxy.quaternion.identity();
+    proxy.scale.set(1, 1, 1);
+    proxy.updateMatrixWorld(true);
+    controls.setMode(mode);
+    controls.setSpace('world');
+    if (controls.object !== proxy) controls.attach(proxy);
+  };
+  syncGizmoRef.current = syncGizmo;
+
+  useEffect(() => { syncGizmoRef.current(); }, [doc, tool, sel, ready, path]);
 
   // Rebuild the three.js geometry whenever the document, pose or texture mode changes.
   useEffect(() => {

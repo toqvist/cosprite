@@ -3,6 +3,7 @@ import {
   MeshError, parseMesh, resolveBuffers, resolveImages, readAccessor, computeWorldMatrices, nodePaths,
   rootNodes, extractMaterials, linkMaterialTextures, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
   decomposeTRS, transformPoint, normalMatrix, transformNormalPreserveLength, serializeGLB, stringifyGLTF,
+  identityMat4, invertMat4, toBytes,
 } from './gltf.js';
 
 /**
@@ -269,6 +270,397 @@ export function setNodeTRS(json, index, patch = {}) {
   const node = { ...nodes[index], translation, rotation: normalized, scale };
   delete node.matrix;
   return { ...json, nodes: nodes.map((n, i) => (i === index ? node : n)) };
+}
+
+const PRIMITIVE_NAMES = { box: 'Box', sphere: 'Sphere', plane: 'Plane' };
+export const PRIMITIVE_KINDS = Object.keys(PRIMITIVE_NAMES);
+
+function align4(n) { return (n + 3) & ~3; }
+
+/** Bytes for a base64 data URI (browser btoa or Node Buffer, so this stays pure ESM). */
+function encodeBase64(bytes) {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+function uniqueNodeName(taken, desired) {
+  let name = desired;
+  let n = 2;
+  while (taken.has(name)) name = `${desired} ${n++}`;
+  return name;
+}
+
+function boxGeometry() {
+  const positions = [], normals = [], uvs = [], indices = [];
+  const faces = [
+    { normal: [0, 0, 1], corners: [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]] },
+    { normal: [0, 0, -1], corners: [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]] },
+    { normal: [1, 0, 0], corners: [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]] },
+    { normal: [-1, 0, 0], corners: [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]] },
+    { normal: [0, 1, 0], corners: [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]] },
+    { normal: [0, -1, 0], corners: [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]] },
+  ];
+  const faceUvs = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  for (const face of faces) {
+    const base = positions.length / 3;
+    face.corners.forEach((corner, ci) => {
+      positions.push(...corner);
+      normals.push(...face.normal);
+      uvs.push(...faceUvs[ci]);
+    });
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+  return { positions, normals, uvs, indices };
+}
+
+function sphereGeometry(radius = 0.5, segments = 16, stacks = 10) {
+  const positions = [], normals = [], uvs = [], indices = [];
+  // Tangents along +phi and rows from top to bottom put outward faces in this winding.
+  const top = 0;
+  positions.push(0, radius, 0); normals.push(0, 1, 0); uvs.push(0.5, 1);
+  const rings = [];
+  for (let r = 1; r < stacks; r++) {
+    const theta = (Math.PI * r) / stacks;
+    const sinT = Math.sin(theta), cosT = Math.cos(theta);
+    rings.push(positions.length / 3);
+    for (let s = 0; s <= segments; s++) {
+      // The seam column repeats the first position exactly so welded edges close.
+      const phi = (2 * Math.PI * (s === segments ? 0 : s)) / segments;
+      const nx = sinT * Math.cos(phi), ny = cosT, nz = sinT * Math.sin(phi);
+      positions.push(nx * radius, ny * radius, nz * radius);
+      normals.push(nx, ny, nz);
+      uvs.push(s / segments, 1 - r / stacks);
+    }
+  }
+  const bottom = positions.length / 3;
+  positions.push(0, -radius, 0); normals.push(0, -1, 0); uvs.push(0.5, 0);
+  const first = rings[0];
+  for (let s = 0; s < segments; s++) indices.push(top, first + s + 1, first + s);
+  for (let r = 0; r < rings.length - 1; r++) {
+    const upper = rings[r], lower = rings[r + 1];
+    for (let s = 0; s < segments; s++) {
+      const au = upper + s, bu = upper + s + 1, al = lower + s, bl = lower + s + 1;
+      indices.push(bu, bl, al, bu, al, au);
+    }
+  }
+  const last = rings[rings.length - 1];
+  for (let s = 0; s < segments; s++) indices.push(last + s + 1, bottom, last + s);
+  return { positions, normals, uvs, indices };
+}
+
+function planeGeometry() {
+  return {
+    positions: [-0.5, 0, 0.5, 0.5, 0, 0.5, 0.5, 0, -0.5, -0.5, 0, -0.5],
+    normals: [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+    uvs: [0, 0, 1, 0, 1, 1, 0, 1],
+    indices: [0, 1, 2, 0, 2, 3],
+  };
+}
+
+/** Positions, normals, UVs and triangle indices for a unit primitive centred on its origin. */
+export function createPrimitiveGeometry(kind) {
+  const k = String(kind || '').toLowerCase();
+  if (k === 'box') return boxGeometry();
+  if (k === 'sphere') return sphereGeometry();
+  if (k === 'plane') return planeGeometry();
+  throw new MeshError('bad-primitive', `unknown primitive "${kind}" (use box, sphere or plane)`);
+}
+
+/**
+ * Append a unit primitive node (box, sphere or plane) to a glTF document. The geometry bytes are
+ * appended to buffer 0, aligned to 4 bytes, so existing accessors stay valid. Returns the new
+ * document together with the updated buffer bytes; `bin` is set for GLB-style buffers and
+ * `buffers` is the resolved buffer array.
+ */
+export function addPrimitiveNode(input, kind, opts = {}) {
+  const model = input && input.json && input.primitives ? input : null;
+  const json = model ? input.json : input;
+  if (!json || typeof json !== 'object') throw new MeshError('bad-input', 'addPrimitiveNode expects a glTF document or loaded model');
+  const k = String(kind || '').toLowerCase();
+  if (!PRIMITIVE_NAMES[k]) throw new MeshError('bad-primitive', `unknown primitive "${kind}" (use box, sphere or plane)`);
+  const geom = createPrimitiveGeometry(k);
+  const binIn = opts.bin !== undefined ? opts.bin : (model ? model.bin : null);
+  const buffersIn = opts.buffers !== undefined ? opts.buffers : (model ? model.buffers : null);
+  const bufferDefs = json.buffers || [];
+  const resolved = bufferDefs.length ? resolveBuffers(json, { bin: binIn, buffers: buffersIn, readUri: opts.readUri }) : [];
+  const baseBytes = resolved[0] ? toBytes(resolved[0]) : new Uint8Array(0);
+  const start = align4(baseBytes.length);
+  const baseAccessors = json.accessors || [];
+  const baseBufferViews = json.bufferViews || [];
+  const newAccessors = [], newBufferViews = [], parts = [];
+  let local = start;
+  const addAccessor = (typed, type, componentType, extra = {}) => {
+    const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+    const pad = align4(bytes.length) - bytes.length;
+    const viewIndex = baseBufferViews.length + newBufferViews.length;
+    const view = { buffer: 0, byteOffset: local, byteLength: bytes.length };
+    if (extra.target != null) view.target = extra.target;
+    newBufferViews.push(view);
+    parts.push(bytes, new Uint8Array(pad));
+    local += bytes.length + pad;
+    const acc = { bufferView: viewIndex, componentType, count: typed.length / (type === 'VEC3' ? 3 : type === 'VEC2' ? 2 : 1), type };
+    if (extra.min) acc.min = extra.min;
+    if (extra.max) acc.max = extra.max;
+    newAccessors.push(acc);
+    return baseAccessors.length + newAccessors.length - 1;
+  };
+  const boundsMin = [Infinity, Infinity, Infinity], boundsMax = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < geom.positions.length; i += 3) {
+    for (let c = 0; c < 3; c++) {
+      const v = geom.positions[i + c];
+      if (v < boundsMin[c]) boundsMin[c] = v;
+      if (v > boundsMax[c]) boundsMax[c] = v;
+    }
+  }
+  const position = addAccessor(new Float32Array(geom.positions), 'VEC3', 5126, { target: 34962, min: boundsMin, max: boundsMax });
+  const normal = addAccessor(new Float32Array(geom.normals), 'VEC3', 5126, { target: 34962 });
+  const uv = addAccessor(new Float32Array(geom.uvs), 'VEC2', 5126, { target: 34962 });
+  const maxIndex = geom.indices.reduce((m, v) => Math.max(m, v), 0);
+  const indexArray = maxIndex > 65535 ? new Uint32Array(geom.indices) : new Uint16Array(geom.indices);
+  const indices = addAccessor(indexArray, 'SCALAR', indexArray instanceof Uint32Array ? 5125 : 5123, { target: 34963 });
+
+  const total = local;
+  const newBuffer = new Uint8Array(total);
+  newBuffer.set(baseBytes, 0);
+  let at = start;
+  for (const part of parts) { newBuffer.set(part, at); at += part.length; }
+  const newBuffers = resolved.slice();
+  newBuffers[0] = newBuffer;
+
+  let outBuffers;
+  if (bufferDefs.length) {
+    outBuffers = bufferDefs.map((def, i) => {
+      if (i !== 0) return def;
+      const next = { ...def, byteLength: total };
+      if (typeof next.uri === 'string' && next.uri.startsWith('data:')) {
+        const comma = next.uri.indexOf(',');
+        const head = comma >= 0 ? next.uri.slice(0, comma) : 'data:application/octet-stream';
+        const meta = /;base64/i.test(head) ? head : head + ';base64';
+        next.uri = `${meta},${encodeBase64(newBuffer)}`;
+      }
+      return next;
+    });
+  } else {
+    const def = { byteLength: total };
+    // A .gltf document with no buffers needs a self-contained URI; GLB callers pass a bin chunk.
+    if (binIn == null) def.uri = `data:application/octet-stream;base64,${encodeBase64(newBuffer)}`;
+    outBuffers = [def];
+  }
+
+  const taken = new Set((json.nodes || []).map((n) => n?.name).filter(Boolean));
+  const name = uniqueNodeName(taken, opts.name || PRIMITIVE_NAMES[k]);
+  const node = { name, mesh: (json.meshes || []).length };
+  const vec = (value, len, label) => {
+    if (value == null) return null;
+    if (!Array.isArray(value) || value.length !== len || value.some((v) => !Number.isFinite(Number(v)))) {
+      throw new MeshError('bad-transform', `${label} must be ${len} finite numbers`);
+    }
+    return value.map(Number);
+  };
+  const translation = vec(opts.translation, 3, 'translation');
+  const rotation = vec(opts.rotation, 4, 'rotation');
+  const scale = vec(opts.scale, 3, 'scale');
+  if (translation) node.translation = translation;
+  if (rotation) node.rotation = rotation;
+  if (scale) node.scale = scale;
+  const nodeIndex = (json.nodes || []).length;
+  const mesh = { name: PRIMITIVE_NAMES[k], primitives: [{ attributes: { POSITION: position, NORMAL: normal, TEXCOORD_0: uv }, indices }] };
+  let outScenes = json.scenes;
+  let outScene = json.scene;
+  if (Array.isArray(json.scenes) && json.scenes.length) {
+    const sceneIndex = Number.isInteger(json.scene) && json.scenes[json.scene] ? json.scene : 0;
+    outScenes = json.scenes.map((sc, i) => (i === sceneIndex ? { ...sc, nodes: [...(sc.nodes || []), nodeIndex] } : sc));
+  } else {
+    outScenes = [{ nodes: [nodeIndex] }];
+    outScene = 0;
+  }
+  const doc = {
+    ...json,
+    nodes: [...(json.nodes || []), node],
+    meshes: [...(json.meshes || []), mesh],
+    accessors: [...baseAccessors, ...newAccessors],
+    bufferViews: [...baseBufferViews, ...newBufferViews],
+    buffers: outBuffers,
+    scenes: outScenes,
+  };
+  if (outScene !== undefined) doc.scene = outScene;
+  const noUri = !outBuffers[0] || outBuffers[0].uri == null;
+  const bin = binIn != null || model?.bin != null || noUri ? newBuffer : null;
+  return { doc, bin, buffers: newBuffers };
+}
+
+/**
+ * Copy one node and its descendant subtree, appending the copies to the same parent (or scene).
+ * The new root node index is the first appended node (the old node count).
+ */
+export function duplicateNode(json, index) {
+  const nodes = json?.nodes || [];
+  if (!Number.isInteger(index) || index < 0 || index >= nodes.length) {
+    throw new MeshError('bad-node', `node ${index} does not exist`);
+  }
+  const order = [], seen = new Set();
+  const walk = (i) => {
+    if (seen.has(i) || i < 0 || i >= nodes.length) return;
+    seen.add(i);
+    order.push(i);
+    for (const c of nodes[i].children || []) walk(c);
+  };
+  walk(index);
+  const map = new Map(order.map((old, k) => [old, nodes.length + k]));
+  const clones = order.map((old) => {
+    const src = nodes[old];
+    const clone = { ...src };
+    if (Array.isArray(src.children)) clone.children = src.children.map((c) => map.get(c) ?? c);
+    for (const key of ['translation', 'rotation', 'scale', 'matrix']) {
+      if (Array.isArray(src[key])) clone[key] = [...src[key]];
+    }
+    return clone;
+  });
+  const rootClone = map.get(index);
+  const taken = new Set([...nodes.map((n) => n?.name), ...clones.map((n) => n?.name)].filter(Boolean));
+  const base = nodes[index].name || `node_${index}`;
+  clones[0].name = uniqueNodeName(taken, `${base} copy`);
+  const outNodes = [...nodes, ...clones];
+  let parent = -1;
+  for (let i = 0; i < nodes.length; i++) {
+    if ((nodes[i].children || []).includes(index)) { parent = i; break; }
+  }
+  let outScenes = json.scenes;
+  if (parent >= 0) {
+    outNodes[parent] = { ...outNodes[parent], children: [...(outNodes[parent].children || []), rootClone] };
+  } else {
+    let placed = false;
+    if (Array.isArray(json.scenes)) {
+      outScenes = json.scenes.map((sc) => {
+        const list = sc?.nodes || [];
+        if (list.includes(index)) { placed = true; return { ...sc, nodes: [...list, rootClone] }; }
+        return sc;
+      });
+    }
+    if (!placed) {
+      if (Array.isArray(outScenes) && outScenes.length) {
+        const sceneIndex = Number.isInteger(json.scene) && outScenes[json.scene] ? json.scene : 0;
+        outScenes = outScenes.map((sc, i) => (i === sceneIndex ? { ...sc, nodes: [...(sc.nodes || []), rootClone] } : sc));
+      } else {
+        outScenes = [{ nodes: [rootClone] }];
+      }
+    }
+  }
+  const out = { ...json, nodes: outNodes };
+  if (outScenes !== undefined) out.scenes = outScenes;
+  if (out.scenes && json.scene === undefined && !Array.isArray(json.scenes)) out.scene = 0;
+  return out;
+}
+
+/**
+ * Remove the selected nodes and their descendants, remapping scene, child, skin and animation
+ * node references. Nodes used as skin joints are refused so the skin stays valid.
+ */
+export function deleteNodes(json, indices) {
+  const nodes = json?.nodes || [];
+  const list = (Array.isArray(indices) ? indices : [indices]).filter((v) => Number.isInteger(v));
+  if (!list.length) return json;
+  for (const i of list) {
+    if (i < 0 || i >= nodes.length) throw new MeshError('bad-node', `node ${i} does not exist`);
+  }
+  const remove = new Set();
+  const collect = (i) => {
+    if (remove.has(i)) return;
+    remove.add(i);
+    for (const c of nodes[i].children || []) collect(c);
+  };
+  for (const i of list) collect(i);
+  for (let si = 0; si < (json.skins || []).length; si++) {
+    const skin = json.skins[si];
+    for (const j of skin.joints || []) {
+      if (remove.has(j)) throw new MeshError('skinned-node', `node ${j} is a skin joint and cannot be deleted`);
+    }
+    if (skin.skeleton != null && remove.has(skin.skeleton)) {
+      throw new MeshError('skinned-node', `node ${skin.skeleton} is a skin skeleton and cannot be deleted`);
+    }
+  }
+  const map = new Map(), kept = [];
+  nodes.forEach((node, i) => {
+    if (remove.has(i)) return;
+    map.set(i, kept.length);
+    kept.push({ ...node });
+  });
+  for (const node of kept) {
+    if (Array.isArray(node.children)) {
+      node.children = node.children.filter((c) => map.has(c)).map((c) => map.get(c));
+      if (!node.children.length) delete node.children;
+    }
+  }
+  const out = { ...json, nodes: kept };
+  if (Array.isArray(json.scenes)) {
+    out.scenes = json.scenes.map((sc) => {
+      const next = { ...sc };
+      const listOut = (sc?.nodes || []).filter((n) => map.has(n)).map((n) => map.get(n));
+      if (listOut.length) next.nodes = listOut;
+      else delete next.nodes;
+      return next;
+    });
+  }
+  if (Array.isArray(json.skins)) {
+    out.skins = json.skins.map((skin) => {
+      const next = { ...skin };
+      if (Array.isArray(skin.joints)) next.joints = skin.joints.map((j) => (map.has(j) ? map.get(j) : j));
+      if (skin.skeleton != null) next.skeleton = map.has(skin.skeleton) ? map.get(skin.skeleton) : skin.skeleton;
+      return next;
+    });
+  }
+  if (Array.isArray(json.animations)) {
+    out.animations = json.animations.map((anim) => {
+      const next = { ...anim };
+      if (Array.isArray(anim.channels)) {
+        next.channels = anim.channels
+          .filter((ch) => ch?.target?.node == null || map.has(ch.target.node))
+          .map((ch) => (ch?.target?.node != null ? { ...ch, target: { ...ch.target, node: map.get(ch.target.node) } } : ch));
+      }
+      return next;
+    });
+  }
+  return out;
+}
+
+/**
+ * Apply a 4×4 world-space matrix to the selected nodes and their current world transforms,
+ * converting each result back to local TRS relative to its parent. Selected descendants ride
+ * their selected ancestor so a group move applies once.
+ */
+export function applyWorldTransform(json, indices, matrix) {
+  const nodes = json?.nodes || [];
+  const list = [...new Set((Array.isArray(indices) ? indices : [indices]).filter((v) => Number.isInteger(v)))];
+  if (!list.length) return json;
+  for (const i of list) {
+    if (i < 0 || i >= nodes.length) throw new MeshError('bad-node', `node ${i} does not exist`);
+  }
+  const m = Array.from(matrix || []).map(Number);
+  if (m.length !== 16 || m.some((v) => !Number.isFinite(v))) {
+    throw new MeshError('bad-transform', 'world matrix must be 16 finite numbers');
+  }
+  const M = Float64Array.from(m);
+  const { worlds, parentOf } = computeWorldMatrices(json);
+  const chosen = new Set(list);
+  const roots = list.filter((i) => {
+    let p = parentOf[i];
+    while (p >= 0) {
+      if (chosen.has(p)) return false;
+      p = parentOf[p];
+    }
+    return true;
+  });
+  let out = json;
+  for (const i of roots) {
+    const parent = parentOf[i];
+    const world = mulMat4(M, worlds[i]);
+    const local = parent >= 0 ? mulMat4(invertMat4(worlds[parent]), world) : world;
+    const trs = decomposeTRS(local);
+    out = setNodeTRS(out, i, { translation: trs.translation, rotation: trs.rotation, scale: trs.scale });
+  }
+  return out;
 }
 
 /** World-space bounds of the primitives that belong to the given node indices. */

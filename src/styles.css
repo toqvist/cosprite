@@ -789,6 +789,8 @@ button.tool-row:hover { background: var(--bg-2); }
 .model-stage canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
 .model-stage canvas:active { cursor: grabbing; }
 .model-error .muted { max-width: 420px; user-select: text; }
+.model-toolbar { flex-wrap: wrap; justify-content: center; width: max-content; max-width: calc(100% - 24px); }
+.model-toolbar .model-tools, .model-toolbar .model-add { display: flex; align-items: center; gap: 2px; }
 .model-toolbar .seg button { height: 28px; padding: 0 9px; font-size: 11.5px; }
 .tbar-btn.tbar-txt { width: auto; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; }
 .mside .mrow { gap: 5px; padding-right: 8px; }

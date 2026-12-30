@@ -1,7 +1,7 @@
 // Right-hand panel for the 3D tab: node tree, local transform fields (position, rotation in
 // degrees, scale), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, mtoast, modelEditNode, modelUndo, modelRedo, selectJoint, poseJointProps, sampledChannels } from './mstore';
+import { useM, mset, mtoast, modelEditNode, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels } from './mstore';
 import { GL, MM, MV, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { I } from '../components/Icons';
@@ -73,6 +73,8 @@ export default function ModelInspector() {
       <div className="card layers-card">
         <div className="card-h">
           Nodes<span className="grow" />
+          <button className="ib xs" title="Duplicate selected node (⌘D)" disabled={!sel.length} onClick={() => modelDuplicateSelection()}><I.duplicate size={14} /></button>
+          <button className="ib xs" title="Delete selected node (Delete)" disabled={!sel.length} onClick={() => modelDeleteSelection()}><I.trash size={14} /></button>
           <button className="ib xs" title="Undo (⌘Z)" disabled={!past} onClick={() => modelUndo()}><I.undo size={14} /></button>
           <button className="ib xs" title="Redo (⇧⌘Z)" disabled={!future} onClick={() => modelRedo()}><I.redo size={14} /></button>
         </div>

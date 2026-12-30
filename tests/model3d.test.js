@@ -2,7 +2,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as THREE from 'three';
 import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
-import { openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs, setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint } from '../src/model3d/mstore.ts';
+import {
+  openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs,
+  setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint,
+  modelAddPrimitive, modelDuplicateSelection, modelDeleteSelection, modelSetTool, modelTransformSelection,
+  beginModelGesture, endModelGesture,
+} from '../src/model3d/mstore.ts';
+import { trsMatrix, eulerToQuat } from '../shared/mesh/gltf.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
@@ -42,8 +48,8 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
   mset({
     path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
-    past: [], future: [], savedText: '', saveState: 'saved', error: null,
-    sel: [], selJoint: null, view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
+    past: [], future: [], savedText: '', savedBuffers: [], saveState: 'saved', error: null,
+    sel: [], selJoint: null, tool: 'select', view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
     posed: null, clipId: null, frame: 0, playing: false,
@@ -359,6 +365,151 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(Buffer.from(decoded[0].bytes)).toEqual(TEXTURE_BYTES.split);
     expect(object.children[0].material.map).toBeTruthy();
     cache.dispose();
+  });
+
+  it('adds each primitive, duplicates and deletes nodes as undoable saves that round-trip', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    expect(mget().tool).toBe('select');
+    modelSetTool('rotate');
+    expect(mget().tool).toBe('rotate');
+    modelSetTool('select');
+
+    for (const [kind, triangles] of [['box', 12], ['sphere', 288], ['plane', 2]]) {
+      mset({ sel: [] });
+      modelAddPrimitive(kind, { translation: [2, 0, 0] });
+      let s = mget();
+      expect(s.doc.nodes.length).toBe(2);
+      expect(s.sel).toEqual([1]);
+      expect(s.model.stats.nodes).toBe(2);
+      expect(s.model.stats.triangles).toBe(12 + triangles);
+      expect(s.past.length).toBe(1);
+      expect(s.saveState).toBe('dirty');
+      await saveModel();
+      const saved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+      expect(saved.stats.nodes).toBe(2);
+      expect(saved.stats.triangles).toBe(12 + triangles);
+      expect(saved.bounds.max[0]).toBeCloseTo(2.5, 6);
+      modelUndo();
+      s = mget();
+      expect(s.doc.nodes.length).toBe(1);
+      expect(s.model.stats.triangles).toBe(12);
+      expect(s.future.length).toBe(1);
+      modelRedo();
+      expect(mget().doc.nodes.length).toBe(2);
+      modelUndo();
+      await saveModel();
+      const restored = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+      expect(restored.stats.nodes).toBe(1);
+      mset({ past: [], future: [] });
+    }
+  });
+
+  it('duplicates and deletes the selected node with one undo step each and saves both', async () => {
+    const initial = Buffer.from(cubeGLB()).toString('base64');
+    served.set('models/cube.glb', { bytes: new Uint8Array(Buffer.from(initial, 'base64')) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    mset({ sel: [0] });
+    modelDuplicateSelection();
+    let s = mget();
+    expect(s.doc.nodes.length).toBe(2);
+    expect(s.doc.nodes[1].name).toBe('Cube copy');
+    expect(s.sel).toEqual([1]);
+    expect(s.model.stats.triangles).toBe(24);
+    expect(s.past.length).toBe(1);
+    await saveModel();
+    expect(writes.at(-1).path).toBe('models/cube.glb');
+    const duplicated = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(duplicated.stats.nodes).toBe(2);
+    expect(duplicated.stats.triangles).toBe(24);
+
+    modelDeleteSelection();
+    s = mget();
+    expect(s.doc.nodes.length).toBe(1);
+    expect(s.sel).toEqual([]);
+    expect(s.model.stats.triangles).toBe(12);
+    expect(s.past.length).toBe(2);
+    await saveModel();
+    expect(loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64'))).stats.nodes).toBe(1);
+
+    // Undo back to the duplicate, then to the original; redo restores each step.
+    modelUndo();
+    expect(mget().model.stats.nodes).toBe(2);
+    modelUndo();
+    expect(mget().model.stats.nodes).toBe(1);
+    await saveModel();
+    expect(writes.at(-1).base64).toBe(initial);
+    modelRedo();
+    expect(mget().model.stats.nodes).toBe(2);
+    modelRedo();
+    expect(mget().model.stats.nodes).toBe(1);
+    expect(mget().future.length).toBe(0);
+  });
+
+  it('saves an external .gltf buffer when geometry is added and restores it on undo', async () => {
+    const { gltf, bin } = cubeExternalGLTF();
+    served.set('assets/robot.gltf', { text: gltf });
+    served.set('assets/cube.bin', { bytes: new Uint8Array(bin) });
+    expect(await openModel('assets/robot.gltf')).toBe(true);
+    modelAddPrimitive('box', { translation: [0, 2, 0] });
+    await saveModel();
+    const gltfWrite = writes.find((w) => w.path === 'assets/robot.gltf');
+    const binWrite = writes.find((w) => w.path === 'assets/cube.bin');
+    expect(gltfWrite).toBeTruthy();
+    expect(binWrite).toBeTruthy();
+    expect(JSON.parse(gltfWrite.content).nodes.length).toBe(2);
+    const writtenBin = Buffer.from(binWrite.base64, 'base64');
+    const saved = loadMesh(gltfWrite.content, { buffers: { 'cube.bin': new Uint8Array(writtenBin) } });
+    expect(saved.stats.nodes).toBe(2);
+    expect(saved.stats.triangles).toBe(24);
+    expect(saved.bounds.max[1]).toBeCloseTo(2.5, 6);
+    expect(mget().saveState).toBe('saved');
+
+    const writeCount = writes.length;
+    modelUndo();
+    await saveModel();
+    expect(writes.slice(writeCount).map((w) => w.path).sort()).toEqual(['assets/cube.bin', 'assets/robot.gltf']);
+    const undoneGltf = writes.filter((w) => w.path === 'assets/robot.gltf').at(-1);
+    const undoneBin = writes.filter((w) => w.path === 'assets/cube.bin').at(-1);
+    const restored = loadMesh(undoneGltf.content, { buffers: { 'cube.bin': Buffer.from(undoneBin.base64, 'base64') } });
+    expect(restored.stats.nodes).toBe(1);
+  });
+
+  it('moves, rotates and scales selected nodes through world transforms and one drag history step', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    mset({ sel: [0] });
+
+    // A drag records no history until the gesture ends.
+    beginModelGesture();
+    expect(modelTransformSelection(trsMatrix([1, 2, 0], [0, 0, 0, 1], [1, 1, 1]), { record: false })).toBe(true);
+    expect(mget().past.length).toBe(0);
+    expect(mget().doc.nodes[0].translation).toEqual([1, 2, 0]);
+    endModelGesture(true);
+    expect(mget().past.length).toBe(1);
+    await saveModel();
+    const moved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(moved.nodes[0].translation).toEqual([1, 2, 0]);
+    expect(moved.bounds.min.map((v) => Number(v.toFixed(4)))).toEqual([0.5, 2, -0.5]);
+    modelUndo();
+    expect(mget().doc.nodes[0].translation || [0, 0, 0]).toEqual([0, 0, 0]);
+
+    modelTransformSelection(trsMatrix([0, 0, 0], eulerToQuat([0, 0, Math.PI / 2]), [1, 1, 1]));
+    expect(mget().doc.nodes[0].rotation.map((v) => Number(v.toFixed(6)))).toEqual([0, 0, Math.SQRT1_2, Math.SQRT1_2].map((v) => Number(v.toFixed(6))));
+    modelUndo();
+
+    modelTransformSelection(trsMatrix([0, 0, 0], [0, 0, 0, 1], [2, 1, 1]));
+    expect(mget().doc.nodes[0].scale).toEqual([2, 1, 1]);
+    expect(mget().model.bounds.size).toEqual([2, 1, 1]);
+    await saveModel();
+    const scaled = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(scaled.nodes[0].scale).toEqual([2, 1, 1]);
+    expect(scaled.bounds.size).toEqual([2, 1, 1]);
+    modelUndo();
+    expect(mget().doc.nodes[0].scale || [1, 1, 1]).toEqual([1, 1, 1]);
+    await saveModel();
+    const restored = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(restored.bounds.size).toEqual([1, 1, 1]);
   });
 
   it('commits plain document edits with shared validation usable in the browser', () => {

@@ -115,10 +115,22 @@ export async function writeFrameSequence(out, count, frameAt, opts = {}) {
   return encodeRgbaFrames(out, count, frameAt, opts);
 }
 
-/** Write a model or glTF document; returns the written path. */
-export function writeMeshToFile(file, input, { format = meshKind(file) || 'glb', bin = null } = {}) {
+/**
+ * Write a model, glTF document or mesh-edit result (`{ doc, bin, buffers }`); returns the written
+ * path. Buffers are written alongside .gltf files when present.
+ */
+export function writeMeshToFile(file, input, { format = meshKind(file) || 'glb', bin = null, buffers = null } = {}) {
   const abs = path.resolve(file);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const model = input && input.json && input.primitives ? input : null;
+  const edit = input && input.doc && !model && !input.asset ? input : null;
+  const doc = edit ? edit.doc : input;
+  const nextBin = bin ?? edit?.bin ?? model?.bin ?? null;
+  const nextBuffers = buffers ?? edit?.buffers ?? model?.buffers ?? null;
+  if (edit || nextBuffers) {
+    writeMeshDocument(abs, doc, { format, bin: nextBin, buffers: nextBuffers });
+    return abs;
+  }
   const data = writeMesh(input, { format, bin });
   if (format === 'gltf') {
     fs.writeFileSync(abs, data);

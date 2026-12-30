@@ -136,7 +136,7 @@ function packGeometry(geom, opts = {}) {
       bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length });
       parts.push(bytes, new Uint8Array(padded - bytes.length));
       offset += padded;
-      image = { bufferView: viewIndex };
+      image = { bufferView: viewIndex, mimeType: kind.mime };
     } else if (kind && storage === 'dataUri') {
       image = { uri: `data:${kind.mime};base64,${kind.bytes.toString('base64')}` };
     } else if (kind) {

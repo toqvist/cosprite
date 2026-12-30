@@ -19,6 +19,9 @@ import {
   modelClearMeshSelection, modelMoveSelectedVertices, modelDeleteSelectedFaces, modelDuplicateSelectedFaces,
   modelMirrorSelectedFaces, modelOffsetSelectedUVs, modelScaleSelectedUVs, modelRotateSelectedUVs,
   modelMoveVertices, modelDeleteFaces, modelDuplicateFaces, modelMirrorFaces, modelOffsetUVs,
+  rigAddJoint, rigUpdateJoint, rigRenameJoint, rigDeleteJoint, rigAssignRole, rigRemoveRole,
+  rigAutoRig, rigBindMesh, rigUnbindMesh, rigAddIK, rigUpdateIK, rigDeleteIK,
+  rigAddConstraint, rigUpdateConstraint, rigDeleteConstraint, autoRigLandmarks,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
 import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
@@ -28,8 +31,8 @@ import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evalu
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
-import { boneOverlaySegments, createBoneOverlayObject, createMeshSelectionObject, nearestVertexInFace } from '../src/lib/model3d.ts';
-import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
+import { boneOverlaySegments, createBoneOverlayObject, createMeshSelectionObject, nearestVertexInFace, jointWorldPositions, jointScreenPositions, pickJointAt } from '../src/lib/model3d.ts';
+import { formatAnalyzeReport, runRigAnalysis, buildJointTree, jointRoleMap } from '../src/model3d/ModelInspector.tsx';
 import {
   buildModelRequest, isModelRefImage, normalizeFaceLimit, modelReferenceAssets,
   defaultModelProviderId, defaultModelForProvider, modelProviderReady,
@@ -1803,5 +1806,231 @@ describe('3D keyboard shortcuts', () => {
     expect(handleModelKey(key('Delete', { readOnly: true }))).toBeNull();
     expect(handleModelKey(key('d', { metaKey: true, readOnly: true }))).toBeNull();
     expect(mget()).toMatchObject({ tool: 'select', sel: [0] });
+  });
+});
+
+describe('3D rig authoring actions', () => {
+  const openCube = async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+  };
+
+  it('creates a joint hierarchy with parents and roles, renames, rejects invalid parenting inline and deletes joints undoably', async () => {
+    await openCube();
+    expect(mget().rig).toBeNull();
+    expect(rigAddJoint({ id: 'root', name: 'Root', role: 'root' })).toBe('root');
+    expect(mget().rigError).toBeNull();
+    expect(rigAddJoint({ id: 'hips', name: 'Hips', parent: 'root', role: 'hips' })).toBe('hips');
+    expect(rigAddJoint({ id: 'upperarm_l', parent: 'hips', role: 'arm_l' })).toBe('upperarm_l');
+    expect(rigAddJoint({ id: 'forearm_l', parent: 'upperarm_l' })).toBe('forearm_l');
+    expect(rigAssignRole('arm_l', 'forearm_l')).toBe(true);
+    expect(rigAddJoint({ id: 'ghost', parent: 'nope' })).toBeNull();
+    expect(mget().rigError).toMatch(/unknown parent joint/i);
+
+    let s = mget();
+    expect(s.rig.skeleton.joints.map((j) => j.id)).toEqual(['root', 'hips', 'upperarm_l', 'forearm_l']);
+    expect(s.rig.skeleton.roles).toEqual({ root: 'root', hips: 'hips', arm_l: ['upperarm_l', 'forearm_l'] });
+    expect(s.selJoint).toBe('forearm_l');
+    expect(buildJointTree(s.rig).map((r) => [r.id, r.depth])).toEqual([['root', 0], ['hips', 1], ['upperarm_l', 2], ['forearm_l', 3]]);
+    expect(jointRoleMap(s.rig)).toEqual({ root: ['root'], hips: ['hips'], upperarm_l: ['arm_l'], forearm_l: ['arm_l'] });
+
+    expect(rigUpdateJoint('root', { parent: 'forearm_l' })).toBe(false);
+    expect(mget().rigError).toMatch(/cycle/i);
+    expect(mget().rig.skeleton.joints[0].parent).toBeNull();
+    expect(mget().past.length).toBe(5);
+    expect(rigRenameJoint('hips', 'Pelvis')).toBe(true);
+    expect(mget().rigError).toBeNull();
+    expect(mget().rig.skeleton.joints.find((j) => j.id === 'hips').name).toBe('Pelvis');
+    expect(rigRenameJoint('hips', '  ')).toBe(false);
+    expect(mget().rigError).toMatch(/name cannot be empty/i);
+
+    const beforeDelete = mget().past.length;
+    expect(rigDeleteJoint('root')).toBe(false);
+    expect(mget().rigError).toMatch(/child joints/i);
+    expect(rigDeleteJoint('forearm_l')).toBe(true);
+    expect(mget().rig.skeleton.joints.map((j) => j.id)).toEqual(['root', 'hips', 'upperarm_l']);
+    expect(mget().rig.skeleton.roles.arm_l).toEqual(['upperarm_l']);
+    expect(mget().past.length).toBe(beforeDelete + 1);
+    expect(rigRemoveRole('arm_l', 'upperarm_l')).toBe(true);
+    expect(mget().rig.skeleton.roles.arm_l).toBeUndefined();
+
+    modelUndo();
+    expect(mget().rig.skeleton.roles.arm_l).toEqual(['upperarm_l']);
+    modelUndo();
+    expect(mget().rig.skeleton.joints.map((j) => j.id)).toContain('forearm_l');
+    modelRedo();
+    expect(mget().rig.skeleton.joints.map((j) => j.id)).not.toContain('forearm_l');
+    await saveModel();
+  });
+
+  it('binds a mesh node, reports invalid skin targets inline, and undoes the binding', async () => {
+    await openCube();
+    expect(rigBindMesh(0)).toBe(false);
+    expect(mget().rigError).toMatch(/at least one joint/i);
+    expect(rigAddJoint({ id: 'root', role: 'root' })).toBe('root');
+    expect(rigAddJoint({ id: 'tip', parent: 'root' })).toBe('tip');
+    expect(rigBindMesh(0, { joint: 'missing' })).toBe(false);
+    expect(mget().rigError).toMatch(/unknown joint "missing"/i);
+    expect(mget().doc.skins || []).toHaveLength(0);
+    expect(mget().past.length).toBe(2);
+
+    expect(rigBindMesh(0)).toBe(true);
+    let s = mget();
+    expect(s.rigError).toBeNull();
+    expect(s.doc.skins).toHaveLength(1);
+    expect(s.doc.skins[0].joints).toHaveLength(2);
+    expect(s.model.primitives[0].skinned).toBe(true);
+    expect(s.posed).not.toBeNull();
+    expect(s.past.length).toBe(3);
+    expect(rigBindMesh(99)).toBe(false);
+    expect(mget().rigError).toMatch(/node 99 does not exist/i);
+
+    modelUndo();
+    s = mget();
+    expect(s.doc.skins || []).toHaveLength(0);
+    expect(s.model.primitives[0].skinned).toBe(false);
+    expect(s.rig.skeleton.joints).toHaveLength(2);
+    modelRedo();
+    expect(mget().model.primitives[0].skinned).toBe(true);
+    expect(rigDeleteJoint('tip')).toBe(false);
+    expect(mget().rigError).toMatch(/mesh skin/i);
+    expect(rigUnbindMesh(0)).toBe(true);
+    expect(mget().rigError).toBeNull();
+    expect(mget().model.primitives[0].skinned).toBe(false);
+    expect(mget().doc.skins || []).toHaveLength(0);
+    expect(rigDeleteJoint('tip')).toBe(true);
+    expect(mget().rig.skeleton.joints.map((j) => j.id)).toEqual(['root']);
+    modelUndo();
+    expect(mget().rig.skeleton.joints).toHaveLength(2);
+    expect(mget().model.primitives[0].skinned).toBe(false);
+    modelUndo();
+    expect(mget().model.primitives[0].skinned).toBe(true);
+    await saveModel();
+  });
+
+  it('auto-rigs from mesh bounds, edits IK and constraints with inline validation, and saves a reloadable rig sidecar', async () => {
+    await openCube();
+    const bounds = mget().model.bounds;
+    const landmarks = autoRigLandmarks(bounds);
+    expect(landmarks.hips[1]).toBeCloseTo(bounds.min[1] + (bounds.max[1] - bounds.min[1]) * 0.5, 6);
+    expect(rigAutoRig()).toBe(true);
+    let s = mget();
+    expect(s.rigError).toBeNull();
+    const ids = s.rig.skeleton.joints.map((j) => j.id);
+    expect(ids).toEqual(expect.arrayContaining([
+      'root', 'hips', 'spine', 'neck', 'head',
+      'upperarm_l', 'forearm_l', 'hand_l', 'upperarm_r', 'forearm_r', 'hand_r',
+      'thigh_l', 'shin_l', 'foot_l', 'thigh_r', 'shin_r', 'foot_r', 'foot_ctrl_l', 'foot_ctrl_r',
+    ]));
+    expect(s.rig.skeleton.roles.root).toBe('root');
+    expect(s.rig.skeleton.roles.arm_l).toEqual(['upperarm_l', 'forearm_l', 'hand_l']);
+    expect(s.rig.skeleton.roles.leg_r).toEqual(['thigh_r', 'shin_r', 'foot_r']);
+    expect(s.rig.ik.map((x) => x.id)).toEqual(['leg_l', 'leg_r']);
+    expect(s.rig.ik[0].target).toBe('foot_ctrl_l');
+    expect(s.doc.skins).toHaveLength(1);
+    expect(s.model.primitives[0].skinned).toBe(true);
+    expect(s.posed).not.toBeNull();
+    expect(s.past.length).toBe(1);
+    const rigAfterAuto = JSON.stringify(s.rig);
+    expect(rigAutoRig()).toBe(false);
+    expect(mget().rigError).toMatch(/already exists/i);
+    expect(JSON.stringify(mget().rig)).toBe(rigAfterAuto);
+    expect(mget().past.length).toBe(1);
+
+    expect(rigAddIK({ id: 'arm_ik_l', joints: 'upperarm_l, forearm_l', target: 'hand_l', tip: 'hand_l', bend: '[0,0,1]', mix: '0.5' })).toBe('arm_ik_l');
+    s = mget();
+    expect(s.rig.ik.find((x) => x.id === 'arm_ik_l')).toEqual({ id: 'arm_ik_l', joints: ['upperarm_l', 'forearm_l'], target: 'hand_l', tip: 'hand_l', bend: [0, 0, 1], mix: 0.5 });
+    expect(rigAddIK({ id: 'bad_ik', joints: 'forearm_l, upperarm_l', target: [0, 0, 0] })).toBeNull();
+    expect(mget().rigError).toMatch(/ordered root to tip/i);
+    expect(rigAddIK({ id: 'bad_target', joints: 'upperarm_l, forearm_l', target: 'missing_target' })).toBeNull();
+    expect(mget().rigError).toMatch(/unknown target joint "missing_target"/i);
+    expect(rigUpdateIK('arm_ik_l', { id: 'arm_ik_l', joints: 'upperarm_l, forearm_l', target: [0.5, 1.5, 0.5], bend: 'hand_l', mix: '' })).toBe('arm_ik_l');
+    s = mget();
+    expect(s.rig.ik.find((x) => x.id === 'arm_ik_l').target).toEqual([0.5, 1.5, 0.5]);
+    expect(s.rig.ik.find((x) => x.id === 'arm_ik_l').bend).toBe('hand_l');
+    expect(s.rig.ik.find((x) => x.id === 'arm_ik_l').mix).toBeUndefined();
+    expect(rigDeleteIK('arm_ik_l')).toBe(true);
+    expect(mget().rig.ik.some((x) => x.id === 'arm_ik_l')).toBe(false);
+    modelUndo();
+    expect(mget().rig.ik.find((x) => x.id === 'arm_ik_l').bend).toBe('hand_l');
+
+    expect(rigAddConstraint({ type: 'limit', joint: 'shin_l', channel: 'rx', min: '-30', max: '30' })).toBe(true);
+    expect(rigAddConstraint({ type: 'aim', joint: 'head', target: 'hand_l', offset: '15' })).toBe(true);
+    expect(rigAddConstraint({ type: 'copy', joint: 'hand_r', target: 'hand_l', rotation: true, position: false, offset: '[0, 0, 90]' })).toBe(true);
+    expect(rigAddConstraint({ type: 'transform', joint: 'shin_r', source: 'shin_l', from: 'rx', to: 'rz', factor: '0.5', offset: '5' })).toBe(true);
+    s = mget();
+    expect(s.rig.constraints).toHaveLength(4);
+    expect(s.rig.constraints[0]).toEqual({ type: 'limit', joint: 'shin_l', channel: 'rx', min: -30, max: 30 });
+    expect(s.rig.constraints[1]).toEqual({ type: 'aim', joint: 'head', target: 'hand_l', offset: 15 });
+    expect(s.rig.constraints[2]).toEqual({ type: 'copy', joint: 'hand_r', target: 'hand_l', rotation: true, position: false, offset: [0, 0, 90] });
+    expect(s.rig.constraints[3]).toEqual({ type: 'transform', joint: 'shin_r', source: 'shin_l', from: 'rx', to: 'rz', factor: 0.5, offset: 5 });
+
+    const consBefore = JSON.stringify(mget().rig.constraints);
+    const pastBefore = mget().past.length;
+    expect(rigAddConstraint({ type: 'limit', joint: 'shin_l', channel: 'rx', min: '60', max: '-60' })).toBe(false);
+    expect(mget().rigError).toMatch(/min <= max/i);
+    expect(JSON.stringify(mget().rig.constraints)).toBe(consBefore);
+    expect(mget().past.length).toBe(pastBefore);
+    expect(rigAddConstraint({ type: 'copy', joint: 'hand_r', target: 'missing', rotation: true, position: false })).toBe(false);
+    expect(mget().rigError).toMatch(/unknown target joint/i);
+
+    expect(rigUpdateConstraint(0, { type: 'limit', joint: 'shin_l', channel: 'rx', min: '-10', max: '10' })).toBe(true);
+    expect(mget().rig.constraints[0]).toEqual({ type: 'limit', joint: 'shin_l', channel: 'rx', min: -10, max: 10 });
+    expect(mget().rig.constraints).toHaveLength(4);
+    expect(rigDeleteConstraint(1)).toBe(true);
+    expect(mget().rig.constraints.map((c) => c.type)).toEqual(['limit', 'copy', 'transform']);
+    modelUndo();
+    expect(mget().rig.constraints.map((c) => c.type)).toEqual(['limit', 'aim', 'copy', 'transform']);
+
+    await saveModel();
+    s = mget();
+    expect(s.saveState).toBe('saved');
+    const rigWrite = writes.find((w) => w.path === 'models/cube.rig3d.json');
+    expect(rigWrite).toBeTruthy();
+    expect(writes.some((w) => w.path === 'models/cube.glb')).toBe(true);
+    const savedRig = JSON.parse(rigWrite.content);
+    expect(savedRig.skeleton.roles.arm_l).toEqual(['upperarm_l', 'forearm_l', 'hand_l']);
+    expect(savedRig.constraints.map((c) => c.type)).toEqual(['limit', 'aim', 'copy', 'transform']);
+
+    expect(await openModel('models/cube.glb')).toBe(true);
+    s = mget();
+    expect(s.rigError).toBeNull();
+    expect(s.rigPath).toBe('models/cube.rig3d.json');
+    expect(s.rig.skeleton.joints.map((j) => j.id)).toEqual(ids);
+    expect(s.rig.skeleton.roles).toEqual(savedRig.skeleton.roles);
+    expect(s.rig.ik).toEqual(savedRig.ik);
+    expect(s.rig.constraints).toEqual(savedRig.constraints);
+    const nonControl = savedRig.skeleton.joints.filter((j) => !j.control).length;
+    expect(s.doc.skins).toHaveLength(1);
+    expect(s.doc.skins[0].joints).toHaveLength(nonControl);
+    expect(s.model.primitives[0].skinned).toBe(true);
+    expect(s.posed).not.toBeNull();
+  });
+
+  it('projects joints to screen pixels, picks the nearest joint and marks the selected joint in the overlay', () => {
+    const model = loadMesh(new Uint8Array(skinnedGLB()));
+    const rig = barRig();
+    const pose = evaluatePose(prepareRig3d(model, rig), {});
+    const world = jointWorldPositions(rig, pose);
+    expect(world.get('base')).toEqual([0, 0, 0]);
+    expect(world.get('tip')).toEqual([0, 1, 0]);
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+    camera.position.set(0, 0.5, 5);
+    camera.lookAt(0, 0.5, 0);
+    camera.updateMatrixWorld();
+    const screen = jointScreenPositions(rig, pose, camera, 400, 400);
+    const basePt = screen.find((p) => p.id === 'base');
+    const tipPt = screen.find((p) => p.id === 'tip');
+    expect(basePt.x).toBeCloseTo(200, 1);
+    expect(tipPt.x).toBeCloseTo(200, 1);
+    expect(tipPt.y).toBeLessThan(basePt.y);
+    expect(pickJointAt(rig, pose, camera, 400, 400, tipPt.x, tipPt.y)).toBe('tip');
+    expect(pickJointAt(rig, pose, camera, 400, 400, basePt.x, basePt.y)).toBe('base');
+    expect(pickJointAt(rig, pose, camera, 400, 400, 5, 5)).toBeNull();
+    const group = createBoneOverlayObject(rig, pose, { selectedJoint: 'tip' });
+    const mark = group.getObjectByName('selected-joint');
+    expect(mark).toBeTruthy();
+    expect(Array.from(mark.geometry.attributes.position.array)).toEqual([0, 1, 0]);
+    expect(createBoneOverlayObject(rig, pose, { selectedJoint: null }).getObjectByName('selected-joint')).toBeUndefined();
   });
 });

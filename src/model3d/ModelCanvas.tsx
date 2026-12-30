@@ -4,7 +4,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection, setSceneViewDistance,
-  modelSelectMeshFaces, modelSelectMeshVertices,
+  modelSelectMeshFaces, modelSelectMeshVertices, selectJoint,
 } from './mstore';
 import { GL, MM } from './lib';
 import { createTextureCache } from './load';
@@ -31,6 +31,7 @@ export default function ModelCanvas() {
   const textures = useM((s) => s.textures);
   const showBones = useM((s) => s.showBones);
   const rig = useM((s) => s.rig);
+  const selJoint = useM((s) => s.selJoint);
   const anim = useM((s) => s.anim);
   const clipId = useM((s) => s.clipId);
   const frame = useM((s) => s.frame);
@@ -94,7 +95,7 @@ export default function ModelCanvas() {
           const prim = (active?.primitives || []).find((p: any) => p.nodeIndex === hit.nodeIndex && p.primitiveIndex === hit.primitiveIndex);
           if (!prim) return;
           const targetChanged = st.meshTarget?.nodeIndex !== hit.nodeIndex || st.meshTarget?.primitiveIndex !== hit.primitiveIndex;
-          mset({ meshTarget: { nodeIndex: hit.nodeIndex, primitiveIndex: hit.primitiveIndex }, sel: [hit.nodeIndex] });
+          mset({ meshTarget: { nodeIndex: hit.nodeIndex, primitiveIndex: hit.primitiveIndex }, sel: [hit.nodeIndex], selJoint: null });
           if (st.meshSelMode === 'vertex') {
             const picked = mod.nearestVertexInFace(prim, hit.faceIndex ?? null, hit.point ?? null);
             if (picked == null) return;
@@ -108,9 +109,14 @@ export default function ModelCanvas() {
           }
           return;
         }
-        if (!hit || hit.nodeIndex == null) { if (!shift) mset({ sel: [] }); return; }
+        if (!hit || hit.nodeIndex == null) { if (!shift) mset({ sel: [], selJoint: null }); return; }
         const n = hit.nodeIndex as number;
-        mset({ sel: shift ? (st.sel.includes(n) ? st.sel.filter((x) => x !== n) : [...st.sel, n]) : [n] });
+        mset({ sel: shift ? (st.sel.includes(n) ? st.sel.filter((x) => x !== n) : [...st.sel, n]) : [n], selJoint: null });
+      };
+      viewer.onJointPick = (jointId: string | null, shift: boolean) => {
+        if (tcRef.current?.dragging) return;
+        if (jointId) selectJoint(jointId);
+        else if (!shift) selectJoint(null);
       };
       viewer.onCameraChange = (distance: number) => {
         if (mget().format === 'scene3d') setSceneViewDistance(distance);
@@ -296,8 +302,8 @@ export default function ModelCanvas() {
     if (!viewer) return;
     if (!showBones || !rig || !model) { viewer.setBones(null, null); return; }
     const pose = evaluateModelPose({ model, rig, anim, clipId, frame, params }, { mesh: false });
-    viewer.setBones(rig, pose);
-  }, [showBones, rig, model, anim, clipId, frame, params, ready]);
+    viewer.setBones(rig, pose, { selectedJoint: selJoint });
+  }, [showBones, rig, model, anim, clipId, frame, params, selJoint, ready]);
   useEffect(() => { if (fit) viewerRef.current?.frame(); }, [fit]);
 
   useEffect(() => {

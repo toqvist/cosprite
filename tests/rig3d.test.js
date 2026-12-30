@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { loadMesh } from '../shared/mesh/model.js';
-import { cubeDoc } from './helpers/mesh-fixtures.js';
+import { cubeDoc, cubeGLB } from './helpers/mesh-fixtures.js';
 import {
   skinnedGLB, skinnedDoc, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip,
 } from './helpers/rig3d-fixtures.js';
@@ -16,6 +16,7 @@ import {
 import {
   createAnim3d, parseAnim3d, stringifyAnim3d, validateAnim3d, sampleClip, clipFrame, findClip,
 } from '../shared/rig3d/clips.js';
+import { validateMesh } from '../shared/mesh/validate.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { applyOps } from '../shared/rig3d/api.js';
@@ -138,6 +139,44 @@ describe('pose evaluation and skinning', () => {
     expect([near(n[0]), near(n[1]), near(n[2])]).toEqual([0, -1, 0]);
     const again = evaluatePose(ctx, { 'joint:base.rx': 90 });
     expect(Array.from(again.model.primitives[0].positions)).toEqual(Array.from(p));
+  });
+
+  it('keeps posed skinned normals unit and valid under non-uniform joint scale', () => {
+    const ctx = prepareRig3d(modelOf(), barRig());
+    const posed = evaluatePose(ctx, {
+      'joint:base.rx': 90,
+      'joint:base.sx': 2, 'joint:base.sy': 0.5, 'joint:base.sz': 3,
+    });
+    const normals = posed.model.primitives[0].normals;
+    for (let i = 0; i < normals.length; i += 3) {
+      expect(Math.hypot(normals[i], normals[i + 1], normals[i + 2])).toBeCloseTo(1, 6);
+    }
+    expect([near(normals[0]), near(normals[1]), near(normals[2])]).toEqual([0, -1, 0]);
+    const validation = validateMesh(posed.model);
+    expect(validation.ok).toBe(true);
+    expect(validation.errors).toEqual([]);
+  });
+
+  it('keeps posed rigid node normals unit and valid under scaled joints', () => {
+    const rig = {
+      format: 'cosprite/rig3d@1',
+      gltf: 'cube.glb',
+      skeleton: {
+        joints: [{ id: 'root', node: 0, parent: null, bind: { t: [0, 1, 0], r: [0, 0, 0, 1], s: [2, 0.5, 3] } }],
+        roles: {},
+      },
+      ik: [], constraints: [], controls: [], meta: {},
+    };
+    const posed = evaluatePose(prepareRig3d(loadMesh(cubeGLB()), rig), { 'joint:root.rx': 45 });
+    const normals = posed.model.primitives[0].normals;
+    for (let i = 0; i < normals.length; i += 3) {
+      expect(Math.hypot(normals[i], normals[i + 1], normals[i + 2])).toBeCloseTo(1, 6);
+    }
+    // The +Z face normal tilts to -Y/+Z, unchanged in direction by the non-uniform scale.
+    expect([near(normals[0]), near(normals[1]), near(normals[2])]).toEqual([0, near(-Math.SQRT1_2), near(Math.SQRT1_2)]);
+    const validation = validateMesh(posed.model);
+    expect(validation.ok).toBe(true);
+    expect(validation.errors).toEqual([]);
   });
 
   it('evaluates parent-to-child transforms and offsets in the parent frame', () => {

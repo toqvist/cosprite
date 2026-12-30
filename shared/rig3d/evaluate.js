@@ -824,6 +824,18 @@ export function evaluatePose(ctx, channelsIn = {}, opts = {}) {
 }
 
 /**
+ * Evaluate one clip frame on an already-prepared rig, sampling its channels with the shared loop
+ * and step semantics and evaluating FK, IK, constraints and springs through `evaluatePose`.
+ * Pass `opts.physics` to carry a spring state across frames; without it a spring steps from
+ * fresh for this frame. Returns local joint TRS without skinning the mesh unless `opts.mesh` is set.
+ */
+export function evaluateClipPose(ctx, clip, frame, opts = {}) {
+  const fps = opts.fps ?? clip?.fps ?? 24;
+  const channels = opts.channels ?? sampleClip(clip, frame, { fps, wrap: opts.wrap });
+  return evaluatePose(ctx, channels, { ...opts, fps, mesh: opts.mesh ?? false });
+}
+
+/**
  * Evaluate a clip frame (or a rig's rest/bind pose when no clip is given). `opts.channels`
  * supplies raw channels directly; `opts.wrap: false` keeps loop clips from wrapping at `length`.
  */

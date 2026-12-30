@@ -26,6 +26,8 @@ through `{{RIG3D}} apply <model.glb> ops.json`. If the model has no rig yet, run
                   --clip walk --frame 12 --onion --before 3 --after 2 --every 2 --size 128
 {{RIG3D}} render  <model.glb> .studio/tmp/trails.png --rig <model>.rig3d.json --anim <model>.anim3d.json \
                   --clip walk --trails --from 0 --to 24 --every 2 --joints hand_l,hand_r,foot_l,foot_r --size 128
+{{RIG3D}} export  <model.glb> <out.glb> --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  [--clip ID]... [--json]
 ```
 
 
@@ -160,6 +162,25 @@ built from a preset, or both and then rendered/analyzed like any other clip.
 - To bake IK-resolved motion into plain joint keys, run `bake` on the clip after keying controls:
   `{ "op": "bake", "clip": "walk", "every": 1 }`. Note that `bake` samples each track's own keys;
   set the IK targets in pose mode or via a clip and compare frame renders.
+
+## Export an animated GLB
+
+`export` bakes the chosen clips (all clips when `--clip` is omitted; repeat `--clip ID` to pick
+several) through the shared evaluator, including IK, limits, constraints and springs, into glTF 2.0 `animations`:
+translation, rotation and scale channels for every joint, sampled at each integer frame. It keeps
+the mesh, skin, materials, textures and node structure, and uses each clip's own `fps` (otherwise
+the anim3d `fps`) and `length`; looping clips sample their wrapped endpoints and non-looping clips
+clamp at the end. Timestamps and bytes are deterministic.
+
+```sh
+{{RIG3D}} export body.glb build/body.walk.glb --clip walk
+{{RIG3D}} export body.glb build/body.animated.glb --clip idle --clip walk --json
+```
+
+The editor's 3D export dialog offers the same "Download animated GLB" action when a rig and at
+least one clip are loaded, with a clip picker. A model without a rig or clips stays a static model:
+`export` reports that a static export keeps the rest pose and exits 1, so the rig's rest pose is
+always available by exporting the original model unchanged.
 
 ## Verify
 

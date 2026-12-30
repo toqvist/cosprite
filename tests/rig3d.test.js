@@ -18,8 +18,10 @@ import {
 } from '../shared/rig3d/clips.js';
 import { MOTIONS, STYLES, makeMotion, applyStyle } from '../shared/rig3d/motion.js';
 import { validateMesh } from '../shared/mesh/validate.js';
+import { parseGLB, readAccessor } from '../shared/mesh/gltf.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
+import { exportAnimatedGlb, selectExportClips } from '../shared/rig3d/export.js';
 import { applyOps } from '../shared/rig3d/api.js';
 import { quatRotate, eulerDegFromQuat, quatAngleDeg } from '../shared/rig3d/math.js';
 import { renderFourView } from '../shared/mesh/render.js';
@@ -125,6 +127,68 @@ function readGif(buf) {
     } else throw new Error('unexpected GIF block 0x' + marker.toString(16));
   }
   return { width, height, frames, delays, transparent };
+}
+
+function validateAnimatedGlb(json, bin, expectedJoints) {
+  expect(json.asset.version).toBe('2.0');
+  expect(json.buffers).toHaveLength(1);
+  expect(json.buffers[0].byteLength).toBeLessThanOrEqual(bin.byteLength);
+  expect(bin.byteLength - json.buffers[0].byteLength).toBeLessThan(4);
+  for (const bv of json.bufferViews) {
+    expect(bv.buffer).toBe(0);
+    expect((bv.byteOffset || 0) + bv.byteLength).toBeLessThanOrEqual(json.buffers[0].byteLength);
+  }
+  const buffers = [bin];
+  for (const animation of json.animations) {
+    expect(typeof animation.name).toBe('string');
+    expect(animation.channels).toHaveLength(expectedJoints * 3);
+    const seen = new Set();
+    for (const chan of animation.channels) {
+      expect(Number.isInteger(chan.sampler)).toBe(true);
+      expect(chan.sampler).toBeGreaterThanOrEqual(0);
+      expect(chan.sampler).toBeLessThan(animation.samplers.length);
+      expect(Number.isInteger(chan.target.node)).toBe(true);
+      expect(chan.target.node).toBeGreaterThanOrEqual(0);
+      expect(chan.target.node).toBeLessThan(json.nodes.length);
+      expect(['translation', 'rotation', 'scale']).toContain(chan.target.path);
+      const targetKey = chan.target.node + ':' + chan.target.path;
+      expect(seen.has(targetKey)).toBe(false);
+      seen.add(targetKey);
+      const sampler = animation.samplers[chan.sampler];
+      expect(['LINEAR', 'STEP', 'CUBICSPLINE']).toContain(sampler.interpolation || 'LINEAR');
+      const inputAcc = json.accessors[sampler.input];
+      expect(inputAcc).toMatchObject({ type: 'SCALAR', componentType: 5126 });
+      expect(Array.isArray(inputAcc.min)).toBe(true);
+      expect(Array.isArray(inputAcc.max)).toBe(true);
+      const times = readAccessor(json, sampler.input, buffers);
+      expect(times.length).toBeGreaterThanOrEqual(2);
+      expect(times[0]).toBeCloseTo(inputAcc.min[0], 6);
+      expect(times[times.length - 1]).toBeCloseTo(inputAcc.max[0], 6);
+      for (let i = 1; i < times.length; i++) expect(times[i]).toBeGreaterThan(times[i - 1]);
+      const comps = chan.target.path === 'rotation' ? 4 : 3;
+      const outAcc = json.accessors[sampler.output];
+      expect(outAcc).toMatchObject({ componentType: 5126, type: comps === 4 ? 'VEC4' : 'VEC3', count: times.length });
+      const values = readAccessor(json, sampler.output, buffers);
+      expect(values.length).toBe(times.length * comps);
+      expect(Array.from(values).every(Number.isFinite)).toBe(true);
+      if (comps === 4) {
+        for (let i = 0; i < values.length; i += 4) {
+          expect(Math.hypot(values[i], values[i + 1], values[i + 2], values[i + 3])).toBeCloseTo(1, 5);
+        }
+      }
+    }
+  }
+}
+
+function animationChannel(json, bin, animation, node, path) {
+  const chan = animation.channels.find((c) => c.target.node === node && c.target.path === path);
+  if (!chan) throw new Error(`missing channel for node ${node} ${path}`);
+  const sampler = animation.samplers[chan.sampler];
+  return {
+    times: readAccessor(json, sampler.input, [bin]),
+    values: readAccessor(json, sampler.output, [bin]),
+    sampler,
+  };
 }
 
 function writeProject(dir, opts = {}) {
@@ -893,6 +957,163 @@ describe('rig3d parameters, shapes, switches and roles', () => {
 });
 
 
+describe('animated GLB export', () => {
+  it('bakes every clip into glTF animations matching evaluated poses and preserves the model', () => {
+    const model = modelOf();
+    const glb = skinnedGLB();
+    const rig = barRig();
+    const anim = anim3d([cleanSpinClip(), bendClip()]);
+    const originalDoc = JSON.parse(JSON.stringify(model.json));
+    const beforeModel = JSON.stringify(model.json);
+    const result = exportAnimatedGlb(model, rig, anim);
+    expect(JSON.stringify(model.json)).toBe(beforeModel);
+    expect(result.glb).toBe(result.bytes);
+    const { json, bin } = parseGLB(result.glb);
+    expect(result.glb).toBeInstanceOf(Uint8Array);
+    expect(json.animations.map((a) => a.name)).toEqual(['spin', 'bend']);
+    expect(result.clips.map((c) => c.id)).toEqual(['spin', 'bend']);
+
+    for (const key of ['scene', 'scenes', 'nodes', 'meshes', 'materials', 'skins']) {
+      expect(json[key]).toEqual(originalDoc[key]);
+    }
+    expect(json.accessors.slice(0, originalDoc.accessors.length)).toEqual(originalDoc.accessors);
+    expect(json.bufferViews.slice(0, originalDoc.bufferViews.length)).toEqual(originalDoc.bufferViews);
+    expect(Buffer.from(bin.subarray(0, model.bin.byteLength))).toEqual(Buffer.from(model.bin));
+    validateAnimatedGlb(json, bin, 2);
+    expect(validateMesh(loadMesh(result.glb)).ok).toBe(true);
+    // Re-import through shared/mesh keeps the skinned geometry intact.
+    const reimport = loadMesh(result.glb);
+    expect(reimport.primitives[0].skinned).toBe(true);
+    expect(reimport.primitives[0].skin.joints).toEqual([1, 2]);
+    expect(Array.from(reimport.primitives[0].positions)).toEqual(Array.from(model.primitives[0].positions));
+
+    const ctx = prepareRig3d(model, rig);
+    for (const clip of anim.clips) {
+      const animation = json.animations.find((a) => a.name === clip.id);
+      const fps = clip.fps ?? anim.fps;
+      const frames = [0, 1, 2, 3, 6, 12, 18, 23, 24];
+      const poses = new Map(frames.map((f) => [f, evaluatePose(ctx, sampleClip(clip, f, { fps }))]));
+      const times = readAccessor(json, animation.samplers[0].input, [bin]);
+      expect(times).toHaveLength(25);
+      for (let f = 0; f <= 24; f++) expect(times[f]).toBeCloseTo(f / fps, 5);
+      for (const [node, jointId] of [[1, 'base'], [2, 'tip']]) {
+        for (const [path, key] of [['translation', 't'], ['rotation', 'r'], ['scale', 's']]) {
+          const channel = animationChannel(json, bin, animation, node, path);
+          const comps = key === 'r' ? 4 : 3;
+          for (const f of frames) {
+            const expected = poses.get(f).joints[jointId][key];
+            for (let c = 0; c < comps; c++) expect(channel.values[f * comps + c]).toBeCloseTo(expected[c], 5);
+          }
+        }
+      }
+    }
+    // The spin clip turns base 90° about X at frame 6.
+    const spin = json.animations.find((a) => a.name === 'spin');
+    const spinRot = animationChannel(json, bin, spin, 1, 'rotation').values;
+    expect(spinRot[6 * 4]).toBeCloseTo(Math.SQRT1_2, 5);
+    expect(spinRot[6 * 4 + 3]).toBeCloseTo(Math.SQRT1_2, 5);
+  });
+
+  it('is deterministic and uses clip fps, length, loop wrap and evaluator constraints', () => {
+    const model = modelOf();
+    const rig = barRig();
+    const loopClip = {
+      id: 'loop', length: 12, loop: true, fps: 12,
+      tracks: [{ target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 12, v: 90, interp: 'linear' }] }],
+    };
+    const holdClip = {
+      id: 'hold', length: 12, loop: false, fps: 12,
+      tracks: [{ target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 12, v: 90, interp: 'linear' }] }],
+    };
+    const anim = anim3d([loopClip, holdClip]);
+    const a = exportAnimatedGlb(model, rig, anim);
+    const b = exportAnimatedGlb(model, rig, anim);
+    expect(Buffer.from(a.glb).equals(Buffer.from(b.glb))).toBe(true);
+    const { json, bin } = parseGLB(a.glb);
+    validateAnimatedGlb(json, bin, 2);
+    for (const animation of json.animations) {
+      const times = readAccessor(json, animation.samplers[0].input, [bin]);
+      expect(Array.from(times)).toHaveLength(13);
+      expect(times[0]).toBe(0);
+      expect(times[12]).toBeCloseTo(1, 5); // 12 frames at 12 fps
+    }
+    const loopRot = animationChannel(json, bin, json.animations[0], 1, 'rotation').values;
+    expect(loopRot[12 * 4]).toBeCloseTo(0, 5); // loop wraps frame 12 back to frame 0
+    expect(loopRot[12 * 4 + 3]).toBeCloseTo(1, 5);
+    const holdRot = animationChannel(json, bin, json.animations[1], 1, 'rotation').values;
+    expect(holdRot[12 * 4]).toBeCloseTo(Math.SQRT1_2, 5); // non-loop clamps at 90°
+    expect(holdRot[12 * 4 + 3]).toBeCloseTo(Math.SQRT1_2, 5);
+
+    const limited = barRig();
+    limited.constraints = [{ type: 'limit', joint: 'base', channel: 'rx', min: -30, max: 30 }];
+    const limitedOut = exportAnimatedGlb(model, limited, anim3d([bendClip()]));
+    const parsedLimited = parseGLB(limitedOut.glb);
+    const limitedRot = animationChannel(parsedLimited.json, parsedLimited.bin, parsedLimited.json.animations[0], 1, 'rotation').values;
+    expect(limitedRot[0]).toBeCloseTo(Math.sin(Math.PI / 12), 5);
+    expect(limitedRot[3]).toBeCloseTo(Math.cos(Math.PI / 12), 5);
+  });
+
+  it('bakes spring follow-through against the evaluated timeline', () => {
+    const res = applyOps(rigState(), [
+      { op: 'addSpring', id: 'flop', joints: ['tip'], stiffness: 120, damping: 8, inertia: 0 },
+      { op: 'addClip', id: 'kick', length: 30, loop: false },
+      { op: 'setKey', clip: 'kick', target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'step' }, { f: 4, v: 60, interp: 'step' }, { f: 30, v: 60 }] },
+    ]);
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    const out = exportAnimatedGlb(model, res.state.rig, res.state.anim);
+    const { json, bin } = parseGLB(out.glb);
+    const tipRot = animationChannel(json, bin, json.animations[0], 2, 'rotation').values;
+    const rest = Array.from(tipRot.slice(0, 4));
+    for (let i = 0; i < 4; i++) expect(rest[i]).toBeCloseTo([0, 0, 0, 1][i], 5);
+    const kick = evaluateFrame(model, res.state.rig, res.state.anim, 'kick', 6);
+    const lag = quatAngleDeg(kick.joints.tip.r, [0, 0, 0, 1]);
+    expect(lag).toBeGreaterThan(1);
+    const at6 = Array.from(tipRot.slice(6 * 4, 6 * 4 + 4));
+    for (let i = 0; i < 4; i++) expect(at6[i]).toBeCloseTo(kick.joints.tip.r[i], 5);
+    expect(quatAngleDeg(at6, [0, 0, 0, 1])).toBeGreaterThan(1);
+    validateAnimatedGlb(json, bin, 2);
+  });
+
+  it('preserves materials, textures and embedded image bytes', () => {
+    const glb = skinnedGLB({ textured: true });
+    const model = loadMesh(glb);
+    const rig = barRig();
+    const anim = anim3d([bendClip()]);
+    const result = exportAnimatedGlb(model, rig, anim);
+    const original = parseGLB(glb);
+    const { json, bin } = parseGLB(result.glb);
+    for (const key of ['nodes', 'meshes', 'materials', 'textures', 'images', 'skins']) {
+      expect(json[key]).toEqual(original.json[key]);
+    }
+    const reimport = loadMesh(result.glb);
+    expect(validateMesh(reimport).ok).toBe(true);
+    expect(reimport.materials[0].baseColorTexture).toBeTruthy();
+    expect(Buffer.from(reimport.materials[0].baseColorTexture.image.bytes))
+      .toEqual(Buffer.from(model.materials[0].baseColorTexture.image.bytes));
+    validateAnimatedGlb(json, bin, 2);
+  });
+
+  it('selects clips and reports clear rest-pose and no-clip errors', () => {
+    const model = modelOf();
+    const rig = barRig();
+    const anim = anim3d([cleanSpinClip(), bendClip()]);
+    const only = exportAnimatedGlb(model, rig, anim, { clips: ['bend'] });
+    const parsed = parseGLB(only.glb);
+    expect(parsed.json.animations.map((a) => a.name)).toEqual(['bend']);
+    expect(selectExportClips(anim, ['bend']).clips.map((c) => c.id)).toEqual(['bend']);
+    const named = anim3d([{ ...cleanSpinClip('s'), name: 'Spin Name' }]);
+    expect(parseGLB(exportAnimatedGlb(model, rig, named, { clips: ['Spin Name'] }).glb).json.animations[0].name).toBe('Spin Name');
+    const codeOf = (fn) => { try { fn(); return null; } catch (e) { return e.code; } };
+    expect(codeOf(() => exportAnimatedGlb(model, rig, anim, { clips: ['nope'] }))).toBe('unknown-clip');
+    expect(() => exportAnimatedGlb(model, rig, anim, { clips: ['nope'] })).toThrow(/no clip "nope".*bend/);
+    expect(codeOf(() => exportAnimatedGlb(model, rig, null))).toBe('no-clips');
+    expect(() => exportAnimatedGlb(model, rig, anim3d([]))).toThrow(/no animation clips to export/);
+    expect(codeOf(() => exportAnimatedGlb(model, null, anim))).toBe('no-rig');
+    expect(() => exportAnimatedGlb(model, { ...rig, skeleton: { joints: [], roles: {} } }, anim)).toThrow(/at least one joint/);
+    expect(() => exportAnimatedGlb(model, rig, anim, { clips: [] })).toThrow(/no clips selected/);
+  });
+});
+
 describe('bin/rig3d.mjs CLI', () => {
   it('prints info for a model with rig and clips', () => {
     const dir = tmp();
@@ -1239,6 +1460,70 @@ describe('bin/rig3d.mjs CLI', () => {
     expect(help.stdout).toMatch(/shape:<node>\.<name>/);
   });
 
+  it('exports animated GLBs from the CLI deterministically and keeps static exports unchanged', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const before = fs.readFileSync(glb);
+    expect(parseGLB(before).json.animations).toBeUndefined();
+    const outA = path.join(dir, 'outA.glb');
+    const res = runCli(['export', glb, outA, '--clip', 'bend']);
+    expect(res.status).toBe(0);
+    expect(fs.readFileSync(glb).equals(before)).toBe(true);
+    const parsed = parseGLB(fs.readFileSync(outA));
+    expect(parsed.json.animations.map((a) => a.name)).toEqual(['bend']);
+    expect(parsed.json.animations[0].channels).toHaveLength(6);
+    validateAnimatedGlb(parsed.json, parsed.bin, 2);
+    expect(validateMesh(loadMesh(fs.readFileSync(outA))).ok).toBe(true);
+
+    const outB = path.join(dir, 'outB.glb');
+    expect(runCli(['export', glb, outB, '--clip', 'bend']).status).toBe(0);
+    expect(fs.readFileSync(outA).equals(fs.readFileSync(outB))).toBe(true);
+
+    const allOut = path.join(dir, 'all.glb');
+    const all = runCli(['export', glb, allOut, '--json']);
+    expect(all.status).toBe(0);
+    expect(JSON.parse(all.stdout).clips.map((c) => c.id)).toEqual(['bend', 'spin', 'broken']);
+    expect(parseGLB(fs.readFileSync(allOut)).json.animations.map((a) => a.name)).toEqual(['bend', 'spin', 'broken']);
+
+    const multiOut = path.join(dir, 'multi.glb');
+    const multi = runCli(['export', glb, multiOut, '--clip', 'spin', '--clip', 'bend']);
+    expect(multi.status).toBe(0);
+    expect(parseGLB(fs.readFileSync(multiOut)).json.animations.map((a) => a.name)).toEqual(['spin', 'bend']);
+    const multiListOut = path.join(dir, 'multi-list.glb');
+    const multiList = runCli(['export', glb, multiListOut, '--clip', 'spin', 'bend']);
+    expect(multiList.status).toBe(0);
+    expect(parseGLB(fs.readFileSync(multiListOut)).json.animations.map((a) => a.name)).toEqual(['spin', 'bend']);
+
+    const bad = runCli(['export', glb, path.join(dir, 'bad.glb'), '--clip', 'nope']);
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toMatch(/no clip "nope"/);
+    expect(fs.existsSync(path.join(dir, 'bad.glb'))).toBe(false);
+
+    const opsFile = path.join(dir, 'noop.json');
+    fs.writeFileSync(opsFile, '[]');
+    const staticOut = path.join(dir, 'static.glb');
+    expect(runCli(['apply', glb, opsFile, '--out', staticOut]).status).toBe(0);
+    expect(parseGLB(fs.readFileSync(staticOut)).json.animations).toBeUndefined();
+  });
+
+  it('reports a clear missing rig or no-clip message for export', () => {
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const noRig = runCli(['export', glb, path.join(dir, 'a.glb'), '--rig', path.join(dir, 'missing.rig3d.json')]);
+    expect(noRig.status).toBe(1);
+    expect(noRig.stderr).toMatch(/no rig file found/);
+    expect(fs.existsSync(path.join(dir, 'a.glb'))).toBe(false);
+    const noAnim = runCli(['export', glb, path.join(dir, 'b.glb'), '--anim', path.join(dir, 'missing.anim3d.json')]);
+    expect(noAnim.status).toBe(1);
+    expect(noAnim.stderr).toMatch(/no clips to export/);
+    expect(noAnim.stderr).toMatch(/rest pose/);
+    expect(fs.existsSync(path.join(dir, 'b.glb'))).toBe(false);
+    const emptyAnim = path.join(dir, 'empty.anim3d.json');
+    fs.writeFileSync(emptyAnim, JSON.stringify(anim3d([])));
+    const empty = runCli(['export', glb, path.join(dir, 'c.glb'), '--anim', emptyAnim]);
+    expect(empty.status).toBe(1);
+    expect(empty.stderr).toMatch(/no clips to export/);
+  });
 
   it('fails clearly on a missing rig or malformed ops file', () => {
     const dir = tmp();

@@ -9,6 +9,7 @@ import { parseRig3d, stringifyRig3d, validateRig3d, describeRig3d, roleChain } f
 import { parseAnim3d, stringifyAnim3d, validateAnim3d, describeAnim3d, findClip, sampleClip } from '../shared/rig3d/clips.js';
 import { prepareRig3d, evaluatePose } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
+import { exportAnimatedGlb } from '../shared/rig3d/export.js';
 import { applyOps, OPS } from '../shared/rig3d/api.js';
 import { MOTIONS, STYLES } from '../shared/rig3d/motion.js';
 import { EASES } from '../shared/rig/curves.js';
@@ -16,8 +17,21 @@ import { EASES } from '../shared/rig/curves.js';
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = {}; const pos = [];
 for (let i = 0; i < rest.length; i++) {
-  if (rest[i].startsWith('--')) { const k = rest[i].slice(2); const v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true; flags[k] = v; }
-  else pos.push(rest[i]);
+  if (rest[i].startsWith('--')) {
+    const k = rest[i].slice(2);
+    if (k === 'clip' && cmd === 'export') {
+      const vals = [];
+      while (i + 1 < rest.length && !rest[i + 1].startsWith('--')) vals.push(rest[++i]);
+      if (!vals.length) vals.push(true);
+      for (const v of vals) {
+        if (flags.clip === undefined) flags.clip = v;
+        else flags.clip = Array.isArray(flags.clip) ? [...flags.clip, v] : [flags.clip, v];
+      }
+    } else {
+      const v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true;
+      flags[k] = v;
+    }
+  } else pos.push(rest[i]);
 }
 const die = (m, code = 1) => { console.error(m); process.exit(code); };
 const r = (v, d = 4) => Number(Number(v).toFixed(d));
@@ -49,6 +63,10 @@ const help = `rig3d <command>
           skeleton validity, rig parts (springs, params, shapes, switches), skin weight sums,
           unweighted vertices, loop seam, pops, contacts, twinning, IK reach, root motion;
           exits 1 on errors
+  export  <model.glb|gltf> <out.glb> [--rig rig3d.json] [--anim anim3d.json] [--clip ID]... [--json]
+          bake selected clips (default all) through the evaluator into glTF 2.0 animations and
+          write a .glb that plays in glTF viewers; static exports keep the rest pose and need
+          a rig plus at least one clip
   ops     list ops, motions, styles and eases
 
 Rig sidecar:  <model>.rig3d.json   format cosprite/rig3d@1
@@ -243,6 +261,44 @@ try {
       anim: next.anim ? validateAnim3d(next.anim, next.rig, modelForCheck) : null,
     };
     console.log(JSON.stringify({ ok: true, dry: !!flags.dry, wrote, results: result.results, checks }, null, 2));
+  } else if (cmd === 'export') {
+    const file = pos[0];
+    const outArg = pos[1];
+    if (!file || !outArg) die(help);
+    if (!/\.glb$/i.test(outArg)) die('error: export output must be a .glb file');
+    const defs = defaultPaths(file);
+    const rigPath = sidecarPath(flags.rig, defs.rig);
+    const animPath = sidecarPath(flags.anim, defs.anim);
+    const model = loadModelOrDie(file);
+    const rig = readRig(rigPath);
+    if (!rig) die(`error: no rig file found for ${path.basename(file)} (${rigPath}); animated GLB export needs a rig and at least one clip`);
+    const anim = readAnim(animPath);
+    if (!anim || !(anim.clips || []).length) {
+      die(`error: no clips to export for ${path.basename(file)} (${animPath}); a static export keeps the rest pose, add clips with the rig3d-animate skill`);
+    }
+    let refs = null;
+    if (flags.clip !== undefined) {
+      const raw = Array.isArray(flags.clip) ? flags.clip : [flags.clip];
+      if (raw.some((v) => typeof v !== 'string' || !v)) die('error: --clip needs a clip id');
+      refs = raw;
+    }
+    let result;
+    try { result = exportAnimatedGlb(model, rig, anim, { clips: refs }); }
+    catch (e) { die('error: ' + (e?.message || e)); }
+    const out = path.resolve(outArg);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, result.glb);
+    const summary = {
+      ok: true,
+      out,
+      bytes: result.glb.length,
+      clips: result.clips.map((c) => ({
+        id: c.id, name: c.name, fps: c.fps, length: c.length, loop: c.loop,
+        frames: c.frames, duration: Number(c.duration.toFixed(6)), channels: c.channels,
+      })),
+    };
+    if (flags.json) console.log(JSON.stringify(summary, null, 2));
+    else console.log(`wrote ${out} (${result.clips.length} clip(s): ${result.clips.map((c) => c.name).join(', ')})`);
   } else if (cmd === 'render') {
     const file = pos[0] || die(help);
     const outArg = pos[1] || null;

@@ -1,7 +1,7 @@
 // The 3D viewport: interactive orbit camera over the shared normalised model, with the fixed
 // front/right/back/left views matching `bin/mesh.mjs render`, picking, grid/axes and selection.
 import React, { useEffect, useRef, useState } from 'react';
-import { useM, mget, mset, mtoast } from './mstore';
+import { useM, mget, mset, mtoast, evaluateModelPose } from './mstore';
 import { MM } from './lib';
 import { createTextureCache } from './load';
 import type { TextureCache } from './load';
@@ -16,6 +16,11 @@ export default function ModelCanvas() {
   const view = useM((s) => s.view);
   const wireframe = useM((s) => s.wireframe);
   const textures = useM((s) => s.textures);
+  const showBones = useM((s) => s.showBones);
+  const rig = useM((s) => s.rig);
+  const anim = useM((s) => s.anim);
+  const clipId = useM((s) => s.clipId);
+  const frame = useM((s) => s.frame);
   const reloadTick = useM((s) => s.reloadTick);
   const grid = useM((s) => s.grid);
   const axes = useM((s) => s.axes);
@@ -101,6 +106,14 @@ export default function ModelCanvas() {
   useEffect(() => { viewerRef.current?.setWireframe(wireframe); }, [wireframe, ready]);
   useEffect(() => { viewerRef.current?.setGrid(grid); }, [grid, ready]);
   useEffect(() => { viewerRef.current?.setAxes(axes); }, [axes, ready]);
+  // The skeleton follows the same pose evaluation as the skinned mesh at the active clip frame.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    if (!showBones || !rig || !model) { viewer.setBones(null, null); return; }
+    const pose = evaluateModelPose({ model, rig, anim, clipId, frame }, { mesh: false });
+    viewer.setBones(rig, pose);
+  }, [showBones, rig, model, anim, clipId, frame, ready]);
   useEffect(() => { if (fit) viewerRef.current?.frame(); }, [fit]);
 
   useEffect(() => {

@@ -1,14 +1,55 @@
 // Right-hand panel for the 3D tab: node tree, local transform fields (position, rotation in
 // degrees, scale), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, modelEditNode, modelUndo, modelRedo, selectJoint, poseJointProps, sampledChannels } from './mstore';
-import { GL, MM, MV, R3M } from './lib';
+import { useM, mset, mtoast, modelEditNode, modelUndo, modelRedo, selectJoint, poseJointProps, sampledChannels } from './mstore';
+import { GL, MM, MV, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { I } from '../components/Icons';
 
 const r = (v: number, d = 3) => { const x = Number(Number(v).toFixed(d)); return Object.is(x, -0) ? 0 : x; };
 const fmt = (v: number) => String(r(v, 2));
 const fmtVec = (v: number[] | undefined, d = 3) => (v || []).map((x) => r(x, d)).join(', ');
+
+export interface AnalyzeLine {
+  level: 'error' | 'warn' | 'info';
+  code: string;
+  message: string;
+  clip?: string;
+}
+
+export interface FormattedAnalyzeReport {
+  ok: boolean;
+  errors: number;
+  warnings: number;
+  infos: number;
+  lines: AnalyzeLine[];
+}
+
+/** Format a shared rig3d analysis report for the 3D report card. */
+export function formatAnalyzeReport(report: any): FormattedAnalyzeReport {
+  const lines: AnalyzeLine[] = [];
+  for (const e of report?.errors || []) {
+    if (!e) continue;
+    const line: AnalyzeLine = { level: 'error', code: String(e.code || 'error'), message: String(e.message || '') };
+    if (e.clip) line.clip = String(e.clip);
+    lines.push(line);
+  }
+  for (const w of report?.warnings || []) {
+    if (!w) continue;
+    const line: AnalyzeLine = { level: w.level === 'info' ? 'info' : 'warn', code: String(w.code || 'warning'), message: String(w.message || '') };
+    if (w.clip) line.clip = String(w.clip);
+    lines.push(line);
+  }
+  const errors = lines.filter((l) => l.level === 'error').length;
+  const warnings = lines.filter((l) => l.level === 'warn').length;
+  const infos = lines.filter((l) => l.level === 'info').length;
+  return { ok: !!report?.ok && errors === 0, errors, warnings, infos, lines };
+}
+
+/** Run the shared analysis for the selected clip, or the rig alone when no clip is active. */
+export function runRigAnalysis(model: any, rig: any, anim: any, clipId: string | null): any {
+  return clipId && anim ? R3A.analyzeRig3d(model, rig, anim, { clip: clipId }) : R3A.analyzeRig3d(model, rig, null, {});
+}
 
 export default function ModelInspector() {
   const doc = useM((s) => s.doc);
@@ -50,6 +91,7 @@ export default function ModelInspector() {
         </div>
       </div>
       {rig && <JointsCard rig={rig} doc={doc} selJoint={selJoint} />}
+      {rig && model && <RigCheckCard model={model} rig={rig} />}
       <div className="card grow">
         <div className="card-h">{one ? one.name : sel.length > 1 ? `${sel.length} selected` : selJoint ? 'Joint' : 'Model'}</div>
         <div className="scroll">
@@ -135,6 +177,52 @@ function StatsSection({ model, validation }: { model: MeshModel; validation: Val
         </div>
       </div>
     </>
+  );
+}
+
+function RigCheckCard({ model, rig }: { model: MeshModel; rig: any }) {
+  const anim = useM((s) => s.anim);
+  const clipId = useM((s) => s.clipId);
+  const frame = useM((s) => s.frame);
+  const [result, setResult] = useState<{ report: any; clipId: string | null; frame: number } | null>(null);
+  useEffect(() => { setResult(null); }, [model, rig, anim, clipId, frame]);
+  const analyze = () => {
+    try {
+      setResult({ report: runRigAnalysis(model, rig, anim, clipId), clipId, frame });
+    } catch (e) {
+      mtoast('Analyze failed: ' + String((e as Error)?.message || e));
+    }
+  };
+  const formatted = result ? formatAnalyzeReport(result.report) : null;
+  const context = result ? (result.clipId ? `clip “${result.clipId}” · frame ${result.frame}` : 'bind pose · no clip') : '';
+  const issueCount = formatted ? formatted.errors + formatted.warnings + formatted.infos : 0;
+  return (
+    <div className="card rig-check-card">
+      <div className="card-h">
+        Rig check<span className="grow" />
+        <button className="btn small" onClick={analyze} title="Check the rig and active clip with the shared 3D analyser">Analyze</button>
+      </div>
+      {formatted && (
+        <div className="section" style={{ paddingTop: 0 }}>
+          <div className="section-t">Report<span className="grow" />
+            <span className={formatted.ok ? 'faint' : 'mono'} style={formatted.ok ? undefined : { color: 'var(--danger)' }}>
+              {formatted.ok
+                ? (issueCount ? `${issueCount} warning${issueCount === 1 ? '' : 's'}` : 'Passed')
+                : `${formatted.errors} error${formatted.errors === 1 ? '' : 's'}`}
+            </span>
+          </div>
+          <div className="faint vnote mono">{context}</div>
+          <div className="vreport">
+            {formatted.lines.length === 0 && <div className="ok">No problems found.</div>}
+            {formatted.lines.map((line, i) => (
+              <div key={i} className={'w ' + (line.level === 'error' ? 'error' : line.level === 'warn' ? 'warn' : '')}>
+                <b className="mono">{line.code}</b>{line.clip ? <span className="faint"> · {line.clip}</span> : null} {line.message}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

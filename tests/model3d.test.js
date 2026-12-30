@@ -3,9 +3,13 @@ import * as THREE from 'three';
 import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
 import { openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs, setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint } from '../src/model3d/mstore.ts';
-import { skinnedGLB, barRig, anim3d, cleanSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
+import { skinnedGLB, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
+import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
+import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
+import { boneOverlaySegments, createBoneOverlayObject } from '../src/lib/model3d.ts';
+import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
 
 // A tiny in-memory project behind the file API: GET /api/file serves `served`, PUT records writes.
 let served;
@@ -39,7 +43,7 @@ beforeEach(() => {
   mset({
     path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
     past: [], future: [], savedText: '', saveState: 'saved', error: null,
-    sel: [], selJoint: null, view: 'persp', wireframe: false, textures: true, grid: true, axes: true, fit: 0, tick: 0,
+    sel: [], selJoint: null, view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
     posed: null, clipId: null, frame: 0, playing: false,
@@ -233,6 +237,49 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(JSON.parse(writes[0].content).skeleton.joints[0].bind.r.map((v) => Number(v.toFixed(4)))).toEqual([0.7071, 0, 0, 0.7071]);
   });
 
+  it('keeps showBones as view-only state outside undo and saved files', async () => {
+    served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
+    served.set('models/body.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
+    served.set('models/body.anim3d.json', { text: JSON.stringify(anim3d([cleanSpinClip()]), null, 2) });
+    expect(await openModel('models/body.glb')).toBe(true);
+    expect(mget().showBones).toBe(false);
+    mset({ showBones: true });
+    expect(mget().showBones).toBe(true);
+    expect(mget().saveState).toBe('saved');
+    expect(mget().past.length).toBe(0);
+    await saveModel();
+    expect(writes.length).toBe(0);
+
+    // A rig edit still saves only rig content; the overlay flag is never serialized.
+    setClipId(null);
+    poseJointProps('base', { rx: 30 });
+    expect(mget().past.length).toBe(1);
+    expect(mget().showBones).toBe(true);
+    await saveModel();
+    expect(writes.map((w) => w.path)).toEqual(['models/body.rig3d.json']);
+    expect(writes[0].content).not.toContain('showBones');
+    expect(JSON.parse(writes[0].content).skeleton.joints[0].bind.r).toBeTruthy();
+
+    // Undo restores the rig snapshot without touching the view toggle.
+    modelUndo();
+    expect(mget().showBones).toBe(true);
+    expect(mget().past.length).toBe(0);
+
+    // Model saves and downloads only carry the model document.
+    modelEditNode(0, { translation: [1, 0, 0] });
+    await saveModel();
+    const glbWrite = writes.find((w) => w.path === 'models/body.glb');
+    expect(glbWrite).toBeTruthy();
+    const savedText = Buffer.from(glbWrite.base64, 'base64').toString('utf8');
+    expect(savedText).not.toContain('showBones');
+    expect(mget().showBones).toBe(true);
+
+    // The view choice follows the editor across files, like wireframe and grid.
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    expect(mget().showBones).toBe(true);
+  });
+
   it('reloads an external rig or clip sidecar edit as one undoable step', async () => {
     served.set('models/body.glb', { bytes: new Uint8Array(skinnedGLB()) });
     served.set('models/body.rig3d.json', { text: JSON.stringify(barRig(), null, 2) });
@@ -398,5 +445,90 @@ describe('3D scene builder', () => {
 
     const wire = await buildTHREEScene(model, { wireframe: true });
     expect(wire.object.children[0].material.wireframe).toBe(true);
+  });
+});
+
+describe('3D skeleton overlay helpers', () => {
+  const rounded = (values) => values.map((v) => Number(v.toFixed(6)));
+
+  it('builds joint points and parent-child segments from the evaluated pose', () => {
+    const model = loadMesh(skinnedGLB());
+    const rig = barRig();
+    const rest = boneOverlaySegments(rig, evaluatePose(prepareRig3d(model, rig), {}));
+    expect(rounded(rest.points)).toEqual([0, 0, 0, 0, 1, 0]);
+    expect(rounded(rest.segments)).toEqual([0, 0, 0, 0, 1, 0]);
+
+    // The bend clip rotates base 90° about X: the tip moves from (0,1,0) to (0,0,1), matching the skinned mesh.
+    const bent = evaluateFrame(model, rig, anim3d([bendClip()]), 'bend', 12);
+    const overlay = boneOverlaySegments(rig, bent);
+    expect(rounded(overlay.points)).toEqual([0, 0, 0, 0, 0, 1]);
+    expect(rounded(overlay.segments)).toEqual([0, 0, 0, 0, 0, 1]);
+    expect(rounded(overlay.points.slice(3))).toEqual(rounded(bent.joints.tip.worldPos));
+  });
+
+  it('skips joints without finite positions and root joints without a parent segment', () => {
+    expect(boneOverlaySegments(null, null)).toEqual({ segments: [], points: [] });
+    expect(boneOverlaySegments(barRig(), { joints: { base: { worldPos: [0, 0, 0] } } })).toEqual({ segments: [], points: [0, 0, 0] });
+    expect(boneOverlaySegments(barRig(), { joints: { base: { worldPos: [0, 0, 0] }, tip: { worldPos: [0, NaN, 0] } } })).toEqual({ segments: [], points: [0, 0, 0] });
+  });
+
+  it('builds an overlay object drawn above textures and wireframe', () => {
+    const model = loadMesh(skinnedGLB());
+    const rig = barRig();
+    const pose = evaluatePose(prepareRig3d(model, rig), {});
+    const group = createBoneOverlayObject(rig, pose);
+    expect(group.name).toBe('bones');
+    expect(group.children.map((c) => c.type)).toEqual(['LineSegments', 'Points', 'Points']);
+    for (const child of group.children) {
+      expect(child.material.depthTest).toBe(false);
+      expect(child.material.depthWrite).toBe(false);
+      expect(child.frustumCulled).toBe(false);
+      expect(child.renderOrder).toBeGreaterThan(0);
+      expect(child.geometry.attributes.position.count).toBe(2);
+    }
+    expect(group.children[0].material.color.getHex()).not.toBe(group.children[2].material.color.getHex());
+    expect(createBoneOverlayObject(null, null)).toBeNull();
+    group.traverse((c) => { c.geometry?.dispose(); c.material?.dispose?.(); });
+  });
+});
+
+describe('3D rig report formatting', () => {
+  it('formats clean and broken clip findings in the shared analysis shape with clip labels', () => {
+    const model = loadMesh(skinnedGLB());
+    const rig = barRig();
+    const anim = anim3d([cleanSpinClip(), brokenSpinClip()]);
+
+    const clean = runRigAnalysis(model, rig, anim, 'spin');
+    expect(clean).toEqual(analyzeRig3d(model, rig, anim, { clip: 'spin' }));
+    expect(formatAnalyzeReport(clean)).toEqual({ ok: true, errors: 0, warnings: 0, infos: 0, lines: [] });
+
+    const broken = runRigAnalysis(model, rig, anim, 'broken');
+    expect(broken).toEqual(analyzeRig3d(model, rig, anim, { clip: 'broken' }));
+    const formatted = formatAnalyzeReport(broken);
+    expect(formatted).toMatchObject({ ok: true, errors: 0, warnings: 1, infos: 0 });
+    expect(formatted.lines).toEqual([
+      expect.objectContaining({ level: 'warn', code: 'loop-seam', clip: 'broken', message: expect.stringContaining('loop does not close') }),
+    ]);
+  });
+
+  it('puts errors first, keeps info entries separate and analyses only the rig in rest pose', () => {
+    const model = loadMesh(skinnedGLB());
+    const badRig = barRig();
+    badRig.skeleton.roles.head = 'ghost';
+    const bad = runRigAnalysis(model, badRig, null, null);
+    expect(bad).toEqual(analyzeRig3d(model, badRig, null, {}));
+    const failed = formatAnalyzeReport(bad);
+    expect(failed).toMatchObject({ ok: false, errors: 1, warnings: 0, infos: 0 });
+    expect(failed.lines[0]).toMatchObject({ level: 'error', code: 'role-unknown' });
+
+    const cubeModel = loadMesh(cubeGLB());
+    const cubeRig = {
+      format: 'cosprite/rig3d@1', gltf: 'cube.glb',
+      skeleton: { joints: [{ id: 'root', node: 0, parent: null }], roles: { root: 'root', hips: 'root' } },
+      ik: [], constraints: [], controls: [], meta: {},
+    };
+    const info = formatAnalyzeReport(runRigAnalysis(cubeModel, cubeRig, null, null));
+    expect(info).toMatchObject({ ok: true, errors: 0, warnings: 0, infos: 1 });
+    expect(info.lines).toEqual([expect.objectContaining({ level: 'info', code: 'no-skin' })]);
   });
 });

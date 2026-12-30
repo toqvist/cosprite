@@ -21,6 +21,78 @@ const PERSP_DIR: [number, number, number] = [1.3, 0.9, 1.6];
 
 export interface PickHit { nodeIndex: number | null; primitiveIndex: number | null }
 
+export interface BoneOverlay {
+  /** Flat xyz pairs for LineSegments: parent joint to child joint. */
+  segments: number[];
+  /** Flat xyz positions for Points: one per evaluated joint. */
+  points: number[];
+}
+
+/** Build the skeleton overlay from a rig and its evaluated pose (world positions per joint). */
+export function boneOverlaySegments(rig: any, pose: any): BoneOverlay {
+  const joints = Array.isArray(rig?.skeleton?.joints) ? rig.skeleton.joints : [];
+  const worldOf = (id: string): number[] | null => {
+    const p = pose?.joints?.[id]?.worldPos;
+    if (!Array.isArray(p) || p.length < 3) return null;
+    const out = [Number(p[0]), Number(p[1]), Number(p[2])];
+    return out.every(Number.isFinite) ? out : null;
+  };
+  const points: number[] = [];
+  const segments: number[] = [];
+  const positioned = new Map<string, number[]>();
+  for (const joint of joints) {
+    const id = joint?.id;
+    if (typeof id !== 'string') continue;
+    const p = worldOf(id);
+    if (!p) continue;
+    positioned.set(id, p);
+    points.push(p[0], p[1], p[2]);
+  }
+  for (const joint of joints) {
+    const id = joint?.id;
+    if (typeof id !== 'string') continue;
+    const child = positioned.get(id);
+    const parentId = joint?.parent ?? pose?.joints?.[id]?.parent ?? null;
+    if (!child || typeof parentId !== 'string') continue;
+    const parent = positioned.get(parentId);
+    if (!parent) continue;
+    segments.push(parent[0], parent[1], parent[2], child[0], child[1], child[2]);
+  }
+  return { segments, points };
+}
+
+/** Three.js objects for the skeleton overlay, drawn above textures and wireframe. */
+export function createBoneOverlayObject(rig: any, pose: any): THREE.Group | null {
+  const overlay = boneOverlaySegments(rig, pose);
+  if (!overlay.segments.length && !overlay.points.length) return null;
+  const group = new THREE.Group();
+  group.name = 'bones';
+  if (overlay.segments.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(overlay.segments, 3));
+    const mat = new THREE.LineBasicMaterial({ color: 0x22d3ee, depthTest: false, depthWrite: false, transparent: true });
+    const lines = new THREE.LineSegments(geo, mat);
+    // View helper: skip depth so the skeleton stays readable over textured and wireframe meshes.
+    lines.renderOrder = 900;
+    lines.frustumCulled = false;
+    group.add(lines);
+  }
+  if (overlay.points.length) {
+    const addPoints = (color: number, size: number, order: number) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(overlay.points, 3));
+      const mat = new THREE.PointsMaterial({ color, size, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true });
+      const pts = new THREE.Points(geo, mat);
+      pts.renderOrder = order;
+      pts.frustumCulled = false;
+      group.add(pts);
+    };
+    addPoints(0x0b1220, 9, 901);
+    addPoints(0xffd60a, 5, 902);
+  }
+  return group;
+}
+
 export interface Viewer {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
@@ -37,6 +109,7 @@ export interface Viewer {
   setWireframe(on: boolean): void;
   setGrid(on: boolean): void;
   setAxes(on: boolean): void;
+  setBones(rig: any, pose: any): void;
   setSelectionBox(bounds: { min: number[]; max: number[] } | null): void;
   frame(): void;
   dispose(): void;
@@ -93,6 +166,7 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
   let grid: THREE.GridHelper | null = null;
   let axes: THREE.AxesHelper | null = null;
   let selection: THREE.Box3Helper | null = null;
+  let bones: THREE.Group | null = null;
   let content: THREE.Object3D | null = null;
   let raf = 0;
 
@@ -131,6 +205,18 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       viewer.axesVisible = !!on;
       if (axes) axes.visible = viewer.axesVisible;
     },
+    setBones(rig, pose) {
+      if (bones) {
+        scene.remove(bones);
+        disposeObject(bones);
+        bones = null;
+      }
+      if (!rig || !pose) return;
+      const group = createBoneOverlayObject(rig, pose);
+      if (!group) return;
+      bones = group;
+      scene.add(group);
+    },
     setSelectionBox(b) {
       if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
       if (!b || !finiteBounds(b)) return;
@@ -168,6 +254,7 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       if (grid) { scene.remove(grid); grid.geometry.dispose(); (grid.material as any).dispose?.(); grid = null; }
       if (axes) { scene.remove(axes); axes.geometry.dispose(); (axes.material as any).dispose?.(); axes = null; }
       if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
+      if (bones) { scene.remove(bones); disposeObject(bones); bones = null; }
       controls.dispose();
       renderer.dispose();
       renderer.domElement.remove();

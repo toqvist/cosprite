@@ -34,6 +34,7 @@ export interface ModelState {
   view: ModelView;
   wireframe: boolean;
   textures: boolean;
+  showBones: boolean;
   grid: boolean;
   axes: boolean;
   fit: number;
@@ -56,7 +57,7 @@ export interface ModelState {
 const initial = () => ({
   path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
   past: [], future: [], savedText: '', saveState: 'saved' as const, error: null,
-  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, textures: true, grid: true, axes: true, fit: 0, tick: 0,
+  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
   posed: null, clipId: null, frame: 0, playing: false,
@@ -90,18 +91,23 @@ function findActiveClip(s: Pick<ModelState, 'anim' | 'clipId'>) {
   return R3C.findClip(s.anim, s.clipId);
 }
 
-/** Posed vertices for the active clip frame (or the bind pose), or null when no rig exists. */
-export function computePosed(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>): MeshModel | null {
+/** Evaluate the active clip frame (or the bind pose); null when the rig cannot be posed. */
+export function evaluateModelPose(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>, opts: { mesh?: boolean } = {}): any | null {
   if (!s.model || !s.rig) return null;
   if (!(s.rig.skeleton?.joints || []).length) return null;
   try {
     const ctx = R3E.prepareRig3d(s.model, s.rig);
     const clip = findActiveClip(s);
     const channels = clip ? R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 }) : {};
-    return R3E.evaluatePose(ctx, channels).model as MeshModel;
+    return R3E.evaluatePose(ctx, channels, opts);
   } catch {
     return null;
   }
+}
+
+/** Posed vertices for the active clip frame (or the bind pose), or null when no rig exists. */
+export function computePosed(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>): MeshModel | null {
+  return evaluateModelPose(s)?.model ?? null;
 }
 
 /** Raw sampled channel values at the active clip frame (editor inspector uses these). */

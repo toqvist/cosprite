@@ -6,9 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { parseGLB, serializeGLB, MeshError, eulerToQuat, quatToEuler, trsMatrix } from '../shared/mesh/gltf.js';
-import { loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh } from '../shared/mesh/model.js';
+import { loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh, addPrimitiveNode, duplicateNode, deleteNodes, applyWorldTransform } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
-import { loadMeshFromFile } from '../shared/mesh/io.js';
+import { loadMeshFromFile, writeMeshToFile } from '../shared/mesh/io.js';
 import { renderFourView, renderTurntable, projectPoint, VIEW_ORDER } from '../shared/mesh/render.js';
 import {
   cubeGLB, cubeGLTF, cubeExternalGLTF, cubeDoc, multiNodeGLB,
@@ -475,6 +475,144 @@ describe('mesh transform and write helpers', () => {
       expect(Math.hypot(m[0], m[4], m[8])).toBeCloseTo(1, 9);
     }
     expect(eulerToQuat([0, 0, Math.PI / 2]).map((v) => Number(v.toFixed(6)))).toEqual([0, 0, 0.707107, 0.707107]);
+  });
+});
+
+describe('mesh authoring mutations', () => {
+  it('adds box, sphere and plane primitives with valid buffers, normals and serialized round-trip', () => {
+    const expectedSize = { box: [1, 1, 1], sphere: [1, 1, 1], plane: [1, 0, 1] };
+    const expectedTriangles = { box: 12, sphere: 288, plane: 2 };
+    for (const kind of ['box', 'sphere', 'plane']) {
+      const source = cubeDoc();
+      const originalNodes = source.json.nodes.length;
+      const added = addPrimitiveNode(source.json, kind, { bin: source.bin, buffers: [source.bin] });
+      expect(source.json.nodes.length).toBe(originalNodes); // source document is untouched
+      expect(added.doc.nodes.length).toBe(2);
+      expect(added.doc.nodes[1].mesh).toBe(1);
+      expect(added.doc.meshes.length).toBe(2);
+      expect(added.bin).toBeInstanceOf(Uint8Array);
+      expect(added.buffers[0].byteLength).toBe(added.doc.buffers[0].byteLength);
+      const model = loadMesh(serializeMesh(added.doc, { format: 'glb', bin: added.bin }));
+      expect(model.stats.nodes).toBe(2);
+      expect(model.stats.meshes).toBe(2);
+      expect(model.stats.triangles).toBe(12 + expectedTriangles[kind]);
+      expect(model.stats.vertices).toBeGreaterThan(24);
+      const prim = model.primitives.find((p) => p.nodeIndex === 1);
+      expect(prim).toBeTruthy();
+      expect(prim.normals).toBeTruthy();
+      for (let i = 0; i < prim.normals.length; i += 3) {
+        expect(Math.hypot(prim.normals[i], prim.normals[i + 1], prim.normals[i + 2])).toBeCloseTo(1, 5);
+      }
+      expect(prim.uvs).toBeTruthy();
+      // The primitive keeps its original world size when added at the origin.
+      const addedBounds = boundsForNodes(model, [1]);
+      expect(addedBounds.size.map((v) => Number(v.toFixed(4)))).toEqual(expectedSize[kind]);
+      const validation = validateMesh(model);
+      expect(validation.errors).toEqual([]);
+    }
+  });
+
+  it('appends primitive bytes to an embedded data URI and an external .gltf buffer', () => {
+    const gltfDoc = JSON.parse(cubeGLTF());
+    const edit = addPrimitiveNode(gltfDoc, 'sphere', { translation: [0, 2, 0] });
+    expect(edit.doc.buffers[0].uri).toMatch(/^data:.*;base64,/);
+    const fromText = loadMesh(serializeMesh(edit.doc, { format: 'gltf' }));
+    expect(fromText.stats.nodes).toBe(2);
+    expect(fromText.bounds.max[1]).toBeCloseTo(2.5, 6);
+    expect(validateMesh(fromText).errors).toEqual([]);
+
+    const dir = tmp();
+    const { gltf, bin } = cubeExternalGLTF();
+    const file = path.join(dir, 'cube.gltf');
+    fs.writeFileSync(file, gltf);
+    fs.writeFileSync(path.join(dir, 'cube.bin'), bin);
+    const model = loadMeshFromFile(file);
+    const before = fs.statSync(path.join(dir, 'cube.bin')).size;
+    const added = addPrimitiveNode(model, 'box', { translation: [3, 0, 0] });
+    expect(added.doc.buffers[0].uri).toBe('cube.bin');
+    const out = path.join(dir, 'edited.gltf');
+    writeMeshToFile(out, added);
+    expect(fs.statSync(path.join(dir, 'cube.bin')).size).toBeGreaterThan(before);
+    const reloaded = loadMeshFromFile(out);
+    expect(reloaded.stats.nodes).toBe(2);
+    expect(reloaded.bounds.max[0]).toBeCloseTo(3.5, 6);
+    expect(validateMesh(reloaded).errors).toEqual([]);
+  });
+
+  it('duplicates a node subtree into the same parent and remaps children', () => {
+    const { json, bin } = parseGLB(multiNodeGLB());
+    const rootCopy = duplicateNode(json, 0);
+    expect(json.nodes.length).toBe(2); // original untouched
+    expect(rootCopy.nodes.length).toBe(4);
+    expect(rootCopy.nodes[2].name).toBe('Base copy');
+    expect(rootCopy.nodes[2].children).toEqual([3]);
+    expect(rootCopy.nodes[3].translation).toEqual([0, 3, 0]);
+    expect(rootCopy.scenes[0].nodes).toEqual([0, 2]);
+    const rootModel = loadMesh(serializeGLB(rootCopy, bin));
+    expect(rootModel.stats.nodes).toBe(4);
+    expect(rootModel.bounds.max[1]).toBeCloseTo(3.5, 6);
+    expect(validateMesh(rootModel).errors).toEqual([]);
+
+    const childCopy = duplicateNode(json, 1);
+    expect(childCopy.nodes.length).toBe(3);
+    expect(childCopy.nodes[0].children).toEqual([1, 2]);
+    expect(childCopy.nodes[2].name).toBe('Arm copy');
+    expect(childCopy.nodes[2].translation).toEqual([0, 3, 0]);
+    const childModel = loadMesh(serializeGLB(childCopy, bin));
+    expect(childModel.stats.nodes).toBe(3);
+    expect(validateMesh(childModel).errors).toEqual([]);
+    expect(() => duplicateNode(json, 9)).toThrow(/node 9/);
+  });
+
+  it('deletes nodes and descendants and remaps scene, child and animation references', () => {
+    const doc = JSON.parse(cubeGLTF());
+    doc.nodes = [
+      { name: 'A', mesh: 0 },
+      { name: 'B', mesh: 0, children: [2] },
+      { name: 'C', mesh: 0 },
+    ];
+    doc.scenes = [{ nodes: [0, 1] }];
+    doc.animations = [{ channels: [{ target: { node: 0 } }, { target: { node: 1 } }, { target: { node: 2 } }], samplers: [] }];
+    const deleted = deleteNodes(doc, [0]);
+    expect(doc.nodes.length).toBe(3); // original untouched
+    expect(deleted.nodes.map((n) => n.name)).toEqual(['B', 'C']);
+    expect(deleted.nodes[0].children).toEqual([1]);
+    expect(deleted.scenes[0].nodes).toEqual([0]);
+    expect(deleted.animations[0].channels.map((c) => c.target.node)).toEqual([0, 1]);
+    const model = loadMesh(serializeMesh(deleted, { format: 'gltf' }));
+    expect(model.stats.nodes).toBe(2);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const leaf = deleteNodes(doc, [2]);
+    expect(leaf.nodes[1].children).toBeUndefined();
+    expect(() => deleteNodes(doc, [7])).toThrow(/node 7/);
+    doc.skins = [{ joints: [1] }];
+    expect(() => deleteNodes(doc, [1])).toThrow(/skin joint/);
+  });
+
+  it('applies world-space move, rotate and scale to local node transforms', () => {
+    const { json } = parseGLB(multiNodeGLB());
+    const moved = applyWorldTransform(json, [1], trsMatrix([1, 0, 0], [0, 0, 0, 1], [1, 1, 1]));
+    expect(json.nodes[1].translation).toEqual([0, 3, 0]); // original untouched
+    expect(moved.nodes[1].translation.map((v) => Number(v.toFixed(6)))).toEqual([1, 3, 0]);
+    expect(moved.nodes[1].rotation.map((v) => Number(v.toFixed(6)))).toEqual([0, 0, Math.SQRT1_2, Math.SQRT1_2].map((v) => Number(v.toFixed(6))));
+
+    // Selecting parent and child moves the group once: the child rides its parent.
+    const group = applyWorldTransform(json, [0, 1], trsMatrix([0, 1, 0], [0, 0, 0, 1], [1, 1, 1]));
+    expect(group.nodes[0].translation.map((v) => Number(v.toFixed(6)))).toEqual([2, 1, 0]);
+    expect(group.nodes[1].translation).toEqual([0, 3, 0]);
+
+    const cube = JSON.parse(cubeGLTF());
+    const rotated = applyWorldTransform(cube, [0], trsMatrix([0, 0, 0], eulerToQuat([0, Math.PI / 2, 0]), [1, 1, 1]));
+    expect(rotated.nodes[0].rotation.map((v) => Number(v.toFixed(6)))).toEqual([0, Math.SQRT1_2, 0, Math.SQRT1_2].map((v) => Number(v.toFixed(6))));
+    const scaled = applyWorldTransform(cube, [0], trsMatrix([1, 2, 3], [0, 0, 0, 1], [2, 3, 4]));
+    expect(scaled.nodes[0].scale).toEqual([2, 3, 4]);
+    expect(scaled.nodes[0].translation).toEqual([1, 2, 3]);
+    const round = loadMesh(serializeMesh(scaled, { format: 'gltf' }));
+    expect(round.bounds.size).toEqual([2, 3, 4]);
+    expect(validateMesh(round).errors).toEqual([]);
+    expect(() => applyWorldTransform(cube, [0], [1, 2, 3])).toThrow(/matrix/);
+    expect(applyWorldTransform(cube, [], trsMatrix([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]))).toBe(cube);
   });
 });
 

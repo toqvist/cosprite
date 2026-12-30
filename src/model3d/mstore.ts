@@ -5,15 +5,19 @@ import { create } from 'zustand';
 import { api, bytesToBase64 } from '../lib/api';
 import { MM, R3, R3C, R3E, R3M } from './lib';
 import type { MeshModel } from './lib';
-import { loadModelFile, modelFormat } from './load';
+import { loadModelFile, modelFormat, resolveRelPath } from './load';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
+export type ModelTool = 'select' | 'move' | 'rotate' | 'scale';
+export type PrimitiveKind = 'box' | 'sphere' | 'plane';
 export type ModelDoc = Record<string, any>;
 
 export interface ModelSnapshot {
   doc: ModelDoc;
   rig: any | null;
   anim: any | null;
+  bin: Uint8Array | null;
+  buffers: Uint8Array[] | null;
 }
 
 export interface ModelState {
@@ -27,10 +31,12 @@ export interface ModelState {
   reloadTick: number;
   past: ModelSnapshot[]; future: ModelSnapshot[];
   savedText: string;
+  savedBuffers: string[];
   saveState: 'saved' | 'saving' | 'dirty' | 'error';
   error: string | null;
   sel: number[];
   selJoint: string | null;
+  tool: ModelTool;
   view: ModelView;
   wireframe: boolean;
   textures: boolean;
@@ -56,8 +62,8 @@ export interface ModelState {
 
 const initial = () => ({
   path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
-  past: [], future: [], savedText: '', saveState: 'saved' as const, error: null,
-  sel: [], selJoint: null, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
+  past: [], future: [], savedText: '', savedBuffers: [] as string[], saveState: 'saved' as const, error: null,
+  sel: [], selJoint: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
   posed: null, clipId: null, frame: 0, playing: false,
@@ -133,8 +139,13 @@ function snapshotOf(s: ModelState): ModelSnapshot {
     doc: s.doc!,
     rig: s.rig ? JSON.parse(JSON.stringify(s.rig)) : null,
     anim: s.anim ? JSON.parse(JSON.stringify(s.anim)) : null,
+    bin: s.bin,
+    buffers: s.buffers,
   };
 }
+
+const bufferSignatures = (buffers: Uint8Array[] | null | undefined): string[] =>
+  (buffers || []).map((b) => (b ? bytesToBase64(b) : ''));
 
 function clampFrame(s: Pick<ModelState, 'anim' | 'clipId'>, frame: number) {
   const clip = findActiveClip(s);
@@ -168,8 +179,8 @@ export async function openModel(path: string) {
     const next = {
       path, format: loaded.format, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
       reloadTick: mget().reloadTick + 1,
-      savedText: loaded.savedText, saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
-      error: null, view: 'persp' as ModelView, tick: mget().tick + 1,
+      savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
+      error: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, tick: mget().tick + 1,
       rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
       animPath: anim ? paths.anim : null, anim, animSaved, animError,
       clipId, frame: 0, playing: false,
@@ -182,7 +193,7 @@ export async function openModel(path: string) {
     mset({
       path, format: modelFormat(path), doc: null, model: null, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
-      savedText: '', saveState: 'saved', past: [], future: [], sel: [], selJoint: null, error: String((e as Error)?.message || e),
+      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool, error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
       posed: null, clipId: null, frame: 0, playing: false,
       tick: mget().tick + 1,
@@ -227,10 +238,31 @@ export async function saveModel() {
     mtoast('Save failed: ' + (e as Error).message);
     return;
   }
+  // Edits that append geometry change an external .gltf buffer file as well as the JSON.
+  const externalBuffers: { index: number; path: string; base64: string }[] = [];
+  if (s.format === 'gltf') {
+    const buffers = s.buffers || [];
+    try {
+      (s.doc.buffers || []).forEach((def: any, index: number) => {
+        const uri = def?.uri;
+        if (typeof uri !== 'string' || !uri || uri.startsWith('data:')) return;
+        const bytes = buffers[index];
+        if (!bytes) return;
+        const base64 = bytesToBase64(bytes);
+        if (s.savedBuffers?.[index] === base64) return;
+        externalBuffers.push({ index, path: resolveRelPath(s.path!, uri), base64 });
+      });
+    } catch (e) {
+      mset({ saveState: 'error' });
+      mtoast('Save failed: ' + (e as Error).message);
+      return;
+    }
+  }
   const needDoc = text !== s.savedText;
+  const needBuffers = externalBuffers.length > 0;
   const needRig = rigText != null && rigText !== s.rigSaved;
   const needAnim = animText != null && animText !== s.animSaved;
-  if (!needDoc && !needRig && !needAnim) { mset({ saveState: 'saved' }); return; }
+  if (!needDoc && !needBuffers && !needRig && !needAnim) { mset({ saveState: 'saved' }); return; }
   const paths = sidecarPaths(s.path);
   mset({ saveState: 'saving' });
   try {
@@ -238,6 +270,14 @@ export async function saveModel() {
       if (s.format === 'glb') await api.writeBinary(s.path, payload.base64!);
       else await api.write(s.path, payload.content!);
       mset({ savedText: text });
+    }
+    if (needBuffers) {
+      const nextBuffers = [...(s.savedBuffers || [])];
+      for (const buf of externalBuffers) {
+        await api.writeBinary(buf.path, buf.base64);
+        nextBuffers[buf.index] = buf.base64;
+      }
+      mset({ savedBuffers: nextBuffers });
     }
     if (needRig) {
       const p = s.rigPath || paths.rig;
@@ -259,14 +299,16 @@ export async function saveModel() {
 export async function flushModelSave() { if (saveTimer) await saveModel(); }
 
 /** Replace the document with an edited one, keeping the previous snapshot for undo. */
-export function modelCommit(doc: ModelDoc, record = true) {
+export function modelCommit(doc: ModelDoc, record = true, opts: { bin?: Uint8Array | null; buffers?: Uint8Array[] | null } = {}) {
   const s = mget();
   if (!s.doc) return;
+  const bin = opts.bin !== undefined ? opts.bin : s.bin;
+  const buffers = opts.buffers !== undefined ? opts.buffers : s.buffers;
   let model: MeshModel;
-  try { model = loadDoc(doc, s.buffers, s.images); }
+  try { model = loadDoc(doc, buffers, s.images); }
   catch (e) { mtoast('Edit failed: ' + (e as Error).message); return; }
   const next = {
-    doc, model,
+    doc, model, bin, buffers,
     past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
     future: record ? [] : s.future,
     sel: pruneSel(s.sel, doc),
@@ -281,6 +323,88 @@ export function modelEditNode(index: number, patch: { translation?: number[]; ro
   try { modelCommit(MM.setNodeTRS(s.doc, index, patch) as ModelDoc); }
   catch (e) { mtoast((e as Error).message); }
 }
+
+export function modelSetTool(tool: ModelTool) {
+  if (tool === 'select' || tool === 'move' || tool === 'rotate' || tool === 'scale') mset({ tool });
+}
+
+/** Add a unit primitive node and select it. */
+export function modelAddPrimitive(kind: PrimitiveKind, opts: { translation?: number[]; name?: string; rotation?: number[]; scale?: number[] } = {}) {
+  const s = mget();
+  if (!s.doc) return;
+  try {
+    const added = MM.addPrimitiveNode(s.doc, kind, { ...opts, bin: s.bin, buffers: s.buffers }) as { doc: ModelDoc; bin: Uint8Array | null; buffers: Uint8Array[] };
+    const index = (added.doc.nodes || []).length - 1;
+    modelCommit(added.doc, true, { bin: added.bin, buffers: added.buffers });
+    mset({ sel: [index] });
+  } catch (e) { mtoast('Add failed: ' + (e as Error).message); }
+}
+
+/** Duplicate the selected nodes (with their subtrees) and select the copies. */
+export function modelDuplicateSelection() {
+  const s = mget();
+  if (!s.doc || !s.sel.length) return;
+  try {
+    let doc: ModelDoc = s.doc;
+    const added: number[] = [];
+    const sorted = [...new Set(s.sel)].filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.nodes || []).length).sort((a, b) => a - b);
+    for (const index of sorted) {
+      const before = (doc.nodes || []).length;
+      doc = MM.duplicateNode(doc, index) as ModelDoc;
+      added.push(before);
+    }
+    if (!added.length) return;
+    modelCommit(doc);
+    mset({ sel: added });
+  } catch (e) { mtoast('Duplicate failed: ' + (e as Error).message); }
+}
+
+/** Delete the selected nodes and their subtrees. */
+export function modelDeleteSelection() {
+  const s = mget();
+  if (!s.doc || !s.sel.length) return;
+  try {
+    const doc = MM.deleteNodes(s.doc, s.sel) as ModelDoc;
+    modelCommit(doc);
+    mset({ sel: [] });
+  } catch (e) { mtoast('Delete failed: ' + (e as Error).message); }
+}
+
+/** Apply a world-space matrix to the selected nodes (live without history during a drag). */
+export function modelTransformSelection(matrix: ArrayLike<number>, opts: { record?: boolean; baseDoc?: ModelDoc } = {}): boolean {
+  const s = mget();
+  if (!s.doc || !s.sel.length) return false;
+  const source = opts.baseDoc || s.doc;
+  try {
+    const doc = MM.applyWorldTransform(source, s.sel, matrix) as ModelDoc;
+    if (doc === source) return false;
+    modelCommit(doc, opts.record !== false);
+    return true;
+  } catch (e) {
+    if (opts.record !== false) mtoast((e as Error).message);
+    return false;
+  }
+}
+
+let gestureBase: ModelSnapshot | null = null;
+
+/** Start a drag gesture: live edits record no history until endModelGesture. */
+export function beginModelGesture() {
+  const s = mget();
+  if (!s.doc) return;
+  gestureBase = snapshotOf(s);
+}
+
+export function endModelGesture(changed = true) {
+  const base = gestureBase;
+  gestureBase = null;
+  const s = mget();
+  if (!base || !s.doc || !changed) return;
+  mset({ past: [...s.past, base].slice(-100), future: [] });
+  scheduleSave();
+}
+
+export function cancelModelGesture() { gestureBase = null; }
 
 /** Replace the rig3d sidecar state with an edited copy, keeping history for undo. */
 export function rigCommit(rig: any, record = true) {
@@ -313,11 +437,13 @@ export function animCommit(anim: any, record = true) {
 function restoreSnapshot(snap: ModelSnapshot, past: ModelSnapshot[], future: ModelSnapshot[]) {
   const s = mget();
   if (!snap || !snap.doc) return;
+  const bin = snap.bin !== undefined ? snap.bin : s.bin;
+  const buffers = snap.buffers !== undefined ? snap.buffers : s.buffers;
   let model: MeshModel;
-  try { model = loadDoc(snap.doc, s.buffers, s.images); } catch { return; }
+  try { model = loadDoc(snap.doc, buffers, s.images); } catch { return; }
   const clipId = snap.anim && snap.anim.clips ? (snap.anim.clips.some((c: any) => c.id === s.clipId) ? s.clipId : snap.anim.clips[0]?.id ?? null) : null;
   const base = {
-    doc: snap.doc, model, rig: snap.rig, anim: snap.anim,
+    doc: snap.doc, model, bin, buffers, rig: snap.rig, anim: snap.anim,
     rigError: null, animError: null,
     rigPath: snap.rig ? (s.rigPath || (s.path ? sidecarPaths(s.path).rig : null)) : s.rigPath,
     animPath: snap.anim ? (s.animPath || (s.path ? sidecarPaths(s.path).anim : null)) : s.animPath,
@@ -357,7 +483,7 @@ export async function onModelFs(path: string) {
     const next = {
       doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
       reloadTick: cur.reloadTick + 1,
-      savedText: loaded.savedText, saveState: 'saved' as const, error: null,
+      savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, error: null,
       past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
       sel: pruneSel(cur.sel, loaded.doc),
     };

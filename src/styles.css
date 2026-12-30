@@ -534,11 +534,16 @@ select.btn { padding: 0 6px; }
 .drawer-main .drawer-body { flex: 1; min-width: 0; }
 .afolders { flex: none; width: 196px; overflow: auto; padding: 6px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px; }
 .drawer.full .afolders { width: 240px; padding: 10px 8px; }
-.afolders button { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px; border-radius: 6px; color: var(--muted); text-align: left; flex: none; }
-.afolders button span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.afolders button:hover { background: var(--bg-2); color: var(--text); }
-.afolders button.on { background: var(--sel-soft); color: var(--text); }
-.afolders button svg { flex: none; color: var(--faint); }
+.afolders > button, .afolder-btn { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px; border-radius: 6px; color: var(--muted); text-align: left; flex: none; }
+.afolder-row { display: flex; align-items: center; flex: none; }
+.afolder-btn { flex: 1; min-width: 0; padding-left: 2px; }
+.afolders > button span:first-of-type, .afolder-btn span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.afolders > button:hover, .afolder-btn:hover { background: var(--bg-2); color: var(--text); }
+.afolders > button.on, .afolder-btn.on { background: var(--sel-soft); color: var(--text); }
+.afolders > button svg, .afolder-btn svg { flex: none; color: var(--faint); }
+.afolder-toggle { flex: none; width: 18px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--faint); }
+button.afolder-toggle:hover { background: var(--bg-2); color: var(--text); }
+.afolder-toggle svg { flex: none; color: currentColor; }
 .afolders .n { font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 
 /* projects */

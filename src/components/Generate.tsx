@@ -169,8 +169,8 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
     loadModelProviders().then(setMInfo).catch((e) => toast(e.message));
   }, []);
   useEffect(() => {
-    if (focus3d && mInfo) ref3d.current?.scrollIntoView({ block: 'start' });
-  }, [focus3d, mInfo]);
+    if (focus3d && info && mInfo) ref3d.current?.scrollIntoView({ block: 'start' });
+  }, [focus3d, info, mInfo]);
   if (!info || !mInfo) return <div><h2>Image, video & 3D providers</h2><p className="muted">Loading…</p></div>;
   const field = (id: string, k: 'key' | 'image' | 'edit' | 'video', v: string) => setEdit({ ...edit, [id]: { ...edit[id], [k]: v } });
   const mField = (id: string, k: 'key' | 'model', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });

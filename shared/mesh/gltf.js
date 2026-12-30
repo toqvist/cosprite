@@ -430,6 +430,126 @@ function readSparseIndices(json, buffers, def, count, indexComp, label) {
   return out;
 }
 
+const COMPONENT_ARRAYS = {
+  5120: Int8Array,
+  5121: Uint8Array,
+  5122: Int16Array,
+  5123: Uint16Array,
+  5125: Uint32Array,
+  5126: Float32Array,
+};
+
+/** Number of scalar components in an accessor type (`SCALAR` 1 … `MAT4` 16). */
+export function accessorComponentCount(type) {
+  const count = TYPE_COUNT[type];
+  if (!count) throw new MeshError('bad-accessor', `unsupported accessor type ${type}`);
+  return count;
+}
+
+/** Encode flat float values back into the typed array an accessor's componentType expects. */
+export function encodeAccessorValues(acc, values) {
+  const comp = COMPONENTS[acc.componentType];
+  const ArrayType = COMPONENT_ARRAYS[acc.componentType];
+  if (!comp || !ArrayType) throw new MeshError('bad-accessor', `unsupported componentType ${acc.componentType}`);
+  if (acc.componentType === 5126) return Float32Array.from(values);
+  const out = new ArrayType(values.length);
+  const normalized = !!acc.normalized;
+  const ranges = {
+    5120: [-128, 127], 5121: [0, 255], 5122: [-32768, 32767], 5123: [0, 65535], 5125: [0, 4294967295],
+  };
+  const [lo, hi] = ranges[acc.componentType];
+  const factors = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535, 5125: 4294967295 };
+  for (let i = 0; i < values.length; i++) {
+    const v = Number.isFinite(values[i]) ? values[i] : 0;
+    const scaled = normalized ? v * factors[acc.componentType] : v;
+    out[i] = Math.max(lo, Math.min(hi, Math.round(scaled)));
+  }
+  return out;
+}
+
+/**
+ * Append accessor data to buffer 0 of a glTF document. Each spec supplies `data` (a typed array),
+ * `type`, `componentType`, `count`, and optional `normalized`, `target`, `byteStride`, `min` and
+ * `max`. New bufferViews and accessors are appended while existing bytes and accessors stay
+ * valid. Returns the new document together with updated `{ doc, bin, buffers, accessors }`;
+ * `bin` is set when the document uses a GLB binary chunk and `accessors` are the new indices.
+ */
+export function appendAccessors(json, specs, opts = {}) {
+  if (!json || typeof json !== 'object') throw new MeshError('bad-input', 'appendAccessors expects a glTF document');
+  if (!Array.isArray(specs) || !specs.length) return { doc: json, bin: opts.bin ?? null, buffers: null, accessors: [] };
+  const bufferDefs = json.buffers || [];
+  const resolved = bufferDefs.length
+    ? resolveBuffers(json, { bin: opts.bin ?? null, buffers: opts.buffers ?? null, readUri: opts.readUri ?? null })
+    : [];
+  const baseBytes = resolved[0] ? toBytes(resolved[0]) : new Uint8Array(0);
+  const start = (baseBytes.length + 3) & ~3;
+  const baseAccessors = json.accessors || [];
+  const baseBufferViews = json.bufferViews || [];
+  const newAccessors = [], newBufferViews = [], parts = [];
+  let local = start;
+  if (start > baseBytes.length) parts.push(new Uint8Array(start - baseBytes.length));
+  for (const spec of specs) {
+    const typed = toBytes(spec.data);
+    const bytes = new Uint8Array(typed);
+    const viewIndex = baseBufferViews.length + newBufferViews.length;
+    const view = { buffer: 0, byteOffset: local, byteLength: bytes.byteLength };
+    if (spec.target != null) view.target = spec.target;
+    if (spec.byteStride != null) view.byteStride = spec.byteStride;
+    newBufferViews.push(view);
+    parts.push(bytes);
+    const pad = (4 - (bytes.byteLength % 4)) % 4;
+    if (pad) parts.push(new Uint8Array(pad));
+    local += bytes.byteLength + pad;
+    const acc = {
+      bufferView: viewIndex,
+      componentType: spec.componentType,
+      count: spec.count ?? 0,
+      type: spec.type,
+    };
+    if (spec.normalized) acc.normalized = true;
+    if (spec.min) acc.min = spec.min;
+    if (spec.max) acc.max = spec.max;
+    newAccessors.push(acc);
+  }
+  const total = local;
+  const newBuffer = new Uint8Array(total);
+  newBuffer.set(baseBytes, 0);
+  let at = baseBytes.length;
+  for (const part of parts) { newBuffer.set(part, at); at += part.length; }
+  const newBuffers = resolved.slice();
+  newBuffers[0] = newBuffer;
+  let outBuffers;
+  if (bufferDefs.length) {
+    outBuffers = bufferDefs.map((def, i) => {
+      if (i !== 0) return def;
+      const next = { ...def, byteLength: total };
+      if (typeof next.uri === 'string' && next.uri.startsWith('data:')) {
+        const comma = next.uri.indexOf(',');
+        const head = comma >= 0 ? next.uri.slice(0, comma) : 'data:application/octet-stream';
+        const meta = /;base64/i.test(head) ? head : head + ';base64';
+        next.uri = `${meta},${bytesToBase64(newBuffer)}`;
+      }
+      return next;
+    });
+  } else {
+    const def = { byteLength: total };
+    if (opts.bin == null) def.uri = `data:application/octet-stream;base64,${bytesToBase64(newBuffer)}`;
+    outBuffers = [def];
+  }
+  const noUri = !outBuffers[0] || outBuffers[0].uri == null;
+  const bin = opts.bin != null || noUri ? newBuffer : null;
+  const doc = {
+    ...json,
+    accessors: [...baseAccessors, ...newAccessors],
+    bufferViews: [...baseBufferViews, ...newBufferViews],
+    buffers: outBuffers,
+  };
+  return {
+    doc, bin, buffers: newBuffers,
+    accessors: newAccessors.map((_, i) => baseAccessors.length + i),
+  };
+}
+
 // ---------------------------------------------------------------------------------------
 // 4×4 column-major matrices (glTF convention).
 

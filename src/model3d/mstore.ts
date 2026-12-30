@@ -11,7 +11,11 @@ import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
 export type ModelTool = 'select' | 'move' | 'rotate' | 'scale';
 export type PrimitiveKind = 'box' | 'sphere' | 'plane';
+export type ModelEditMode = 'object' | 'mesh';
+export type MeshSelMode = 'vertex' | 'face';
+export interface MeshPrimitiveTarget { nodeIndex: number; primitiveIndex: number }
 export type ModelDoc = Record<string, any>;
+export interface MeshEditResult { doc: ModelDoc; bin: Uint8Array | null; buffers: Uint8Array[] | null; faceIndices?: number[]; vertexIndices?: number[] }
 
 export interface ModelSnapshot {
   doc: ModelDoc;
@@ -40,6 +44,11 @@ export interface ModelState {
   sel: number[];
   selJoint: string | null;
   tool: ModelTool;
+  editMode: ModelEditMode;
+  meshSelMode: MeshSelMode;
+  meshTarget: MeshPrimitiveTarget | null;
+  meshVertexSel: number[];
+  meshFaceSel: number[];
   view: ModelView;
   wireframe: boolean;
   textures: boolean;
@@ -70,7 +79,7 @@ export interface ModelState {
 const initial = () => ({
   path: null, format: null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
   past: [], future: [], savedText: '', savedBuffers: [] as string[], saveState: 'saved' as const, error: null,
-  sel: [], selJoint: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
+  sel: [], selJoint: null, tool: 'select' as ModelTool, editMode: 'object' as ModelEditMode, meshSelMode: 'face' as MeshSelMode, meshTarget: null as MeshPrimitiveTarget | null, meshVertexSel: [] as number[], meshFaceSel: [] as number[], view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
   posed: null, clipId: null, frame: 0, playing: false, params: {} as Record<string, number>,
@@ -89,6 +98,44 @@ export const mtoast = (t: string) => toastFn(t);
 const loadDoc = (doc: ModelDoc, buffers: Uint8Array[] | null, images: Record<string, Uint8Array> | null = null): MeshModel =>
   MM.loadMesh(doc, { buffers: buffers || undefined, images: images || undefined }) as MeshModel;
 const pruneSel = (sel: number[], doc: ModelDoc) => sel.filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.nodes || []).length);
+
+function primitiveForTarget(model: MeshModel | null, target: MeshPrimitiveTarget | null) {
+  if (!model || !target) return null;
+  return (model.primitives || []).find((p: any) => p.nodeIndex === target.nodeIndex && p.primitiveIndex === target.primitiveIndex) || null;
+}
+
+function defaultMeshTarget(model: MeshModel | null, sel: number[], preferred: MeshPrimitiveTarget | null = null): MeshPrimitiveTarget | null {
+  const prims = model?.primitives || [];
+  if (!prims.length) return null;
+  for (const nodeIndex of sel) {
+    const p = prims.find((x: any) => x.nodeIndex === nodeIndex);
+    if (p) return { nodeIndex: p.nodeIndex, primitiveIndex: p.primitiveIndex };
+  }
+  if (preferred && primitiveForTarget(model, preferred)) return { ...preferred };
+  const first = prims[0];
+  return { nodeIndex: first.nodeIndex, primitiveIndex: first.primitiveIndex };
+}
+
+function pruneMeshState(
+  editMode: ModelEditMode,
+  model: MeshModel | null,
+  target: MeshPrimitiveTarget | null,
+  sel: number[],
+  vertexSel: number[],
+  faceSel: number[],
+) {
+  let nextTarget = target && primitiveForTarget(model, target) ? { ...target } : null;
+  if (!nextTarget && editMode === 'mesh') nextTarget = defaultMeshTarget(model, sel);
+  if (!nextTarget) return { meshTarget: null, meshVertexSel: [], meshFaceSel: [] };
+  const prim = primitiveForTarget(model, nextTarget);
+  const vertexCount = Math.floor((prim?.positions?.length || 0) / 3);
+  const faceCount = Math.floor((prim?.indices?.length || 0) / 3);
+  return {
+    meshTarget: nextTarget,
+    meshVertexSel: [...new Set(vertexSel)].filter((i) => Number.isInteger(i) && i >= 0 && i < vertexCount).sort((a, b) => a - b),
+    meshFaceSel: [...new Set(faceSel)].filter((i) => Number.isInteger(i) && i >= 0 && i < faceCount).sort((a, b) => a - b),
+  };
+}
 
 export function sidecarPaths(path: string) {
   const base = path.replace(/\.(glb|gltf|obj|fbx)$/i, '');
@@ -259,6 +306,7 @@ export async function openModel(path: string) {
       path, format: loaded.format, savePath: loaded.savePath, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
       reloadTick: mget().reloadTick + 1,
       savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
+      editMode: 'object' as ModelEditMode, meshSelMode: 'face' as MeshSelMode, meshTarget: null, meshVertexSel: [], meshFaceSel: [],
       error: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, tick: mget().tick + 1,
       rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
       animPath: anim ? paths.anim : null, anim, animSaved, animError,
@@ -273,7 +321,9 @@ export async function openModel(path: string) {
     mset({
       path, format: failedSource ? editableFormat(failedSource) : null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
-      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool, error: String((e as Error)?.message || e),
+      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool,
+      editMode: 'object' as ModelEditMode, meshSelMode: 'face' as MeshSelMode, meshTarget: null, meshVertexSel: [], meshFaceSel: [],
+      error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
       posed: null, clipId: null, frame: 0, playing: false, params: {}, scene: null,
       tick: mget().tick + 1,
@@ -290,6 +340,7 @@ async function openScene3dModel(path: string): Promise<boolean> {
       path, format: 'scene3d', doc: loaded.doc, model: loaded.composed, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
       savedText: loaded.text, savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null,
+      editMode: 'object' as ModelEditMode, meshSelMode: 'face' as MeshSelMode, meshTarget: null, meshVertexSel: [], meshFaceSel: [],
       error: null, tool: 'select', view: 'persp', tick: mget().tick + 1,
       rigPath: null, rig: null, rigSaved: '', rigError: null,
       animPath: null, anim: null, animSaved: '', animError: null,
@@ -303,7 +354,9 @@ async function openScene3dModel(path: string): Promise<boolean> {
     mset({
       path, format: 'scene3d', doc: null, model: null, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
-      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select', view: 'persp', error: String((e as Error)?.message || e),
+      savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select', view: 'persp',
+      editMode: 'object' as ModelEditMode, meshSelMode: 'face' as MeshSelMode, meshTarget: null, meshVertexSel: [], meshFaceSel: [],
+      error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
       posed: null, clipId: null, frame: 0, playing: false, params: {}, scene: null,
       tick: mget().tick + 1,
@@ -431,11 +484,13 @@ export function modelCommit(doc: ModelDoc, record = true, opts: { bin?: Uint8Arr
   let model: MeshModel;
   try { model = loadDoc(doc, buffers, nextImages); }
   catch (e) { mtoast('Edit failed: ' + (e as Error).message); return false; }
+  const sel = pruneSel(s.sel, doc);
   const next = {
     doc, model, bin, buffers, ...(opts.images ? { images: opts.images } : {}),
     past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
     future: record ? [] : s.future,
-    sel: pruneSel(s.sel, doc),
+    sel,
+    ...pruneMeshState(s.editMode, model, s.meshTarget, sel, s.meshVertexSel, s.meshFaceSel),
   };
   mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
   scheduleSave();
@@ -452,6 +507,198 @@ export function modelEditNode(index: number, patch: { translation?: number[]; ro
 export function modelSetTool(tool: ModelTool) {
   if (tool === 'select' || tool === 'move' || tool === 'rotate' || tool === 'scale') mset({ tool });
 }
+
+/** Switch between object (node) editing and Mesh/UV editing. */
+export function modelSetEditMode(mode: ModelEditMode) {
+  if (mode !== 'object' && mode !== 'mesh') return;
+  const s = mget();
+  if (mode === 'object') { mset({ editMode: 'object' }); return; }
+  const target = defaultMeshTarget(s.model, s.sel, s.meshTarget);
+  if (!target) { mset({ editMode: 'mesh', meshTarget: null, meshVertexSel: [], meshFaceSel: [] }); return; }
+  const sel = s.sel.includes(target.nodeIndex) ? s.sel : [target.nodeIndex];
+  const mesh = pruneMeshState('mesh', s.model, target, sel, [], []);
+  mset({ editMode: 'mesh', sel, ...mesh });
+}
+
+export function modelSetMeshSelMode(mode: MeshSelMode) {
+  if (mode === 'vertex' || mode === 'face') mset({ meshSelMode: mode });
+}
+
+/** Select the primitive (node + glTF primitive index) edited in Mesh mode. */
+export function modelSetMeshTarget(nodeIndex: number, primitiveIndex = 0): boolean {
+  const s = mget();
+  const prim = primitiveForTarget(s.model, { nodeIndex, primitiveIndex });
+  if (!prim) return false;
+  mset({ meshTarget: { nodeIndex, primitiveIndex }, meshVertexSel: [], meshFaceSel: [], sel: [nodeIndex] });
+  return true;
+}
+
+export function modelClearMeshSelection() {
+  mset({ meshVertexSel: [], meshFaceSel: [] });
+}
+
+export function modelSelectMeshVertices(indices: number[]) {
+  const s = mget();
+  const prim = primitiveForTarget(s.model, s.meshTarget);
+  const count = Math.floor((prim?.positions?.length || 0) / 3);
+  const next = [...new Set(indices)].filter((i) => Number.isInteger(i) && i >= 0 && i < count).sort((a, b) => a - b);
+  mset({ meshVertexSel: next, meshFaceSel: [] });
+}
+
+export function modelSelectMeshFaces(indices: number[]) {
+  const s = mget();
+  const prim = primitiveForTarget(s.model, s.meshTarget);
+  const count = Math.floor((prim?.indices?.length || 0) / 3);
+  const next = [...new Set(indices)].filter((i) => Number.isInteger(i) && i >= 0 && i < count).sort((a, b) => a - b);
+  mset({ meshFaceSel: next, meshVertexSel: [] });
+}
+
+function activeMeshTarget(s: ModelState): MeshPrimitiveTarget | null {
+  return defaultMeshTarget(s.model, s.sel, s.meshTarget);
+}
+
+function commitMeshEditResult(result: MeshEditResult, record = true): boolean {
+  return modelCommit(result.doc, record, { bin: result.bin, buffers: result.buffers });
+}
+
+/** Move the selected vertices of the current primitive by a local-space delta. */
+export function modelMoveSelectedVertices(delta: number[], opts: { record?: boolean } = {}): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshVertexSel.length) return false;
+  const vertexSel = [...s.meshVertexSel];
+  try {
+    const result = MM.moveVertices(s.doc, target, vertexSel, delta, { bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result, opts.record !== false)) return false;
+    mset({ meshTarget: target, meshVertexSel: vertexSel });
+    return true;
+  } catch (e) {
+    if (opts.record !== false) mtoast((e as Error).message);
+    return false;
+  }
+}
+
+/** Delete the selected faces of the current primitive as one undo step. */
+export function modelDeleteSelectedFaces(): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.deleteFaces(s.doc, target, s.meshFaceSel, { bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    mset({ meshTarget: target, meshVertexSel: [], meshFaceSel: [] });
+    return true;
+  } catch (e) {
+    mtoast((e as Error).message);
+    return false;
+  }
+}
+
+/** Duplicate selected faces and select the copies. */
+export function modelDuplicateSelectedFaces(opts: { offset?: number[] } = {}): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.duplicateFaces(s.doc, target, s.meshFaceSel, { ...opts, bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    const faces = result.faceIndices || [];
+    const verts = result.vertexIndices || [];
+    mset({
+      meshTarget: target,
+      meshFaceSel: s.meshSelMode === 'face' ? faces : [],
+      meshVertexSel: s.meshSelMode === 'vertex' ? verts : [],
+    });
+    return true;
+  } catch (e) {
+    mtoast((e as Error).message);
+    return false;
+  }
+}
+
+/** Mirror selected faces across an axis plane and select the new geometry. */
+export function modelMirrorSelectedFaces(axis: string | number = 'x', opts: { plane?: number; keepOriginal?: boolean } = {}): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.mirrorFaces(s.doc, target, s.meshFaceSel, { ...opts, axis, bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    const faces = result.faceIndices || [];
+    const verts = result.vertexIndices || [];
+    mset({
+      meshTarget: target,
+      meshFaceSel: s.meshSelMode === 'face' ? faces : [],
+      meshVertexSel: s.meshSelMode === 'vertex' ? verts : [],
+    });
+    return true;
+  } catch (e) {
+    mtoast((e as Error).message);
+    return false;
+  }
+}
+
+/** Offset the UVs of selected faces as one undo step. */
+export function modelOffsetSelectedUVs(offset: number[]): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.offsetUVs(s.doc, target, s.meshFaceSel, offset, { bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    mset({ meshTarget: target, meshVertexSel: [] });
+    return true;
+  } catch (e) { mtoast((e as Error).message); return false; }
+}
+
+/** Scale the UVs of selected faces around their centroid (or options.pivot). */
+export function modelScaleSelectedUVs(scale: number | [number, number], options: { pivot?: [number, number] } = {}): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.scaleUVs(s.doc, target, s.meshFaceSel, scale, { ...options, bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    mset({ meshTarget: target, meshVertexSel: [] });
+    return true;
+  } catch (e) { mtoast((e as Error).message); return false; }
+}
+
+/** Rotate the UVs of selected faces by degrees around their centroid (or options.pivot). */
+export function modelRotateSelectedUVs(degrees: number, options: { pivot?: [number, number] } = {}): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.rotateUVs(s.doc, target, s.meshFaceSel, degrees, { ...options, bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    mset({ meshTarget: target, meshVertexSel: [] });
+    return true;
+  } catch (e) { mtoast((e as Error).message); return false; }
+}
+
+/** Apply offset, scale and rotation to the UVs of selected faces as one undo step. */
+export function modelTransformSelectedUVs(transform: { offset?: number[]; scale?: number | [number, number]; rotate?: number; pivot?: [number, number] }): boolean {
+  const s = mget();
+  const target = activeMeshTarget(s);
+  if (!s.doc || !target || !s.meshFaceSel.length) return false;
+  try {
+    const result = MM.transformUVs(s.doc, target, s.meshFaceSel, transform, { bin: s.bin, buffers: s.buffers }) as MeshEditResult;
+    if (!commitMeshEditResult(result)) return false;
+    mset({ meshTarget: target, meshVertexSel: [] });
+    return true;
+  } catch (e) { mtoast((e as Error).message); return false; }
+}
+
+// Short aliases matching the shared mesh library operation names.
+export const modelMoveVertices = modelMoveSelectedVertices;
+export const modelDeleteFaces = modelDeleteSelectedFaces;
+export const modelDuplicateFaces = modelDuplicateSelectedFaces;
+export const modelMirrorFaces = modelMirrorSelectedFaces;
+export const modelOffsetUVs = modelOffsetSelectedUVs;
+export const modelScaleUVs = modelScaleSelectedUVs;
+export const modelRotateUVs = modelRotateSelectedUVs;
+export const modelTransformUVs = modelTransformSelectedUVs;
 
 /** Add a unit primitive node and select it. */
 export function modelAddPrimitive(kind: PrimitiveKind, opts: { translation?: number[]; name?: string; rotation?: number[]; scale?: number[] } = {}) {
@@ -636,12 +883,14 @@ function restoreSnapshot(snap: ModelSnapshot, past: ModelSnapshot[], future: Mod
   let model: MeshModel;
   try { model = loadDoc(snap.doc, buffers, s.images); } catch { return; }
   const clipId = snap.anim && snap.anim.clips ? (snap.anim.clips.some((c: any) => c.id === s.clipId) ? s.clipId : snap.anim.clips[0]?.id ?? null) : null;
+  const sel = pruneSel(s.sel, snap.doc);
   const base = {
     doc: snap.doc, model, bin, buffers, rig: snap.rig, anim: snap.anim,
     rigError: null, animError: null,
     rigPath: snap.rig ? (s.rigPath || (s.path ? sidecarPaths(s.path).rig : null)) : s.rigPath,
     animPath: snap.anim ? (s.animPath || (s.path ? sidecarPaths(s.path).anim : null)) : s.animPath,
-    past, future, sel: pruneSel(s.sel, snap.doc),
+    past, future, sel,
+    ...pruneMeshState(s.editMode, model, s.meshTarget, sel, s.meshVertexSel, s.meshFaceSel),
     selJoint: snap.rig && (snap.rig.skeleton?.joints || []).some((j: any) => j.id === s.selJoint) ? s.selJoint : null,
     clipId,
   };
@@ -718,12 +967,14 @@ export async function onModelFs(path: string) {
     try { loaded = await loadModelFile(path); } catch { return false; }
     const cur = mget();
     if (cur.path !== path || loaded.savedText === cur.savedText) return false;
+    const sel = pruneSel(cur.sel, loaded.doc);
     const next = {
       doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
       reloadTick: cur.reloadTick + 1,
       savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, error: null,
       past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
-      sel: pruneSel(cur.sel, loaded.doc), params: {},
+      sel, params: {},
+      ...pruneMeshState(cur.editMode, loaded.model, cur.meshTarget, sel, cur.meshVertexSel, cur.meshFaceSel),
     };
     mset({ ...next, ...refreshPosed(next), tick: cur.tick + 1 });
     return true;

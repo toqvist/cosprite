@@ -4,6 +4,7 @@
 import React, { useState } from 'react';
 import {
   useM, mget, mset, mtoast, modelAddPrimitive, modelDeleteSelection, modelDuplicateSelection, modelSetTool,
+  modelSetEditMode, modelSetMeshSelMode, modelDeleteSelectedFaces, modelDuplicateSelectedFaces,
   type ModelTool, type ModelView, type PrimitiveKind,
 } from './mstore';
 import { I } from '../components/Icons';
@@ -47,6 +48,9 @@ export function ModelToolbar() {
   const rig = useM((s) => s.rig);
   const tool = useM((s) => s.tool);
   const sel = useM((s) => s.sel);
+  const editMode = useM((s) => s.editMode);
+  const meshSelMode = useM((s) => s.meshSelMode);
+  const meshFaceSel = useM((s) => s.meshFaceSel);
   const isScene = useM((s) => s.format === 'scene3d');
   const model = useM((s) => s.model);
   const hasTextures = !!model?.materials?.some((m: any) => !!m.baseColorTexture);
@@ -57,23 +61,49 @@ export function ModelToolbar() {
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
       {!isScene && (
         <>
-          <div className="model-tools" role="group" aria-label="Transform tools">
-            {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
-              <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
-                title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
-            ))}
+          <div className="seg model-mode" role="group" aria-label="Edit mode">
+            <button className={editMode === 'object' ? 'on' : ''} onClick={() => modelSetEditMode('object')}
+              title="Transform whole nodes" aria-pressed={editMode === 'object'}>Object</button>
+            <button className={editMode === 'mesh' ? 'on' : ''} onClick={() => modelSetEditMode('mesh')}
+              title="Edit vertices, faces and UVs of a primitive" aria-pressed={editMode === 'mesh'}>Mesh</button>
           </div>
           <span className="tbar-sep" />
-          <div className="model-add" role="group" aria-label="Add primitive">
-            {PRIMITIVES.map(({ id, label, icon: Icon }) => (
-              <button key={id} className="tbar-btn" onClick={() => modelAddPrimitive(id)}
-                title={`Add ${label.toLowerCase()}`} aria-label={`Add ${label}`}><Icon size={17} /></button>
-            ))}
-          </div>
-          <span className="tbar-sep" />
-          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (D or ⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
-          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
-          <span className="tbar-sep" />
+          {editMode === 'mesh' ? (
+            <>
+              <div className="seg model-msel" role="group" aria-label="Mesh selection mode">
+                <button className={meshSelMode === 'vertex' ? 'on' : ''} onClick={() => modelSetMeshSelMode('vertex')}
+                  title="Select vertices" aria-pressed={meshSelMode === 'vertex'}>Vertex</button>
+                <button className={meshSelMode === 'face' ? 'on' : ''} onClick={() => modelSetMeshSelMode('face')}
+                  title="Select faces" aria-pressed={meshSelMode === 'face'}>Face</button>
+              </div>
+              <span className="tbar-sep" />
+              <button className="tbar-btn" disabled={!meshFaceSel.length} onClick={() => modelDuplicateSelectedFaces()}
+                title="Duplicate selected faces (D or ⌘D)" aria-label="Duplicate selected faces"><I.duplicate size={17} /></button>
+              <button className="tbar-btn" disabled={!meshFaceSel.length} onClick={() => modelDeleteSelectedFaces()}
+                title="Delete selected faces (Delete)" aria-label="Delete selected faces"><I.trash size={17} /></button>
+              <span className="tbar-sep" />
+            </>
+          ) : (
+            <>
+              <div className="model-tools" role="group" aria-label="Transform tools">
+                {TOOLS.map(({ id, label, kbd, icon: Icon }) => (
+                  <button key={id} className={'tbar-btn ' + (tool === id ? 'on' : '')} onClick={() => modelSetTool(id)}
+                    title={`${label} (${kbd})`} aria-label={`${label} tool`} aria-pressed={tool === id}><Icon size={17} /></button>
+                ))}
+              </div>
+              <span className="tbar-sep" />
+              <div className="model-add" role="group" aria-label="Add primitive">
+                {PRIMITIVES.map(({ id, label, icon: Icon }) => (
+                  <button key={id} className="tbar-btn" onClick={() => modelAddPrimitive(id)}
+                    title={`Add ${label.toLowerCase()}`} aria-label={`Add ${label}`}><Icon size={17} /></button>
+                ))}
+              </div>
+              <span className="tbar-sep" />
+              <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (D or ⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
+              <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
+              <span className="tbar-sep" />
+            </>
+          )}
         </>
       )}
       <div className="seg model-views" role="group" aria-label="Camera view">

@@ -4,6 +4,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   useM, mget, mset, mtoast, evaluateModelPose, beginModelGesture, endModelGesture, cancelModelGesture, modelTransformSelection, setSceneViewDistance,
+  modelSelectMeshFaces, modelSelectMeshVertices,
 } from './mstore';
 import { GL, MM } from './lib';
 import { createTextureCache } from './load';
@@ -19,6 +20,10 @@ export default function ModelCanvas() {
   const error = useM((s) => s.error);
   const tool = useM((s) => s.tool);
   const sel = useM((s) => s.sel);
+  const editMode = useM((s) => s.editMode);
+  const meshTarget = useM((s) => s.meshTarget);
+  const meshFaceSel = useM((s) => s.meshFaceSel);
+  const meshVertexSel = useM((s) => s.meshVertexSel);
   const scene = useM((s) => s.scene);
   const format = useM((s) => s.format);
   const view = useM((s) => s.view);
@@ -72,13 +77,37 @@ export default function ModelCanvas() {
     let cancelled = false;
     let viewer: any = null;
     setGlError('');
-    import('../lib/model3d').then(({ createViewer }) => {
+    import('../lib/model3d').then((mod) => {
+      const { createViewer } = mod;
       if (cancelled || !host.current) return;
       try { viewer = createViewer(host.current, { autoRotate: false }); }
       catch (e) { setGlError(String((e as Error)?.message || e)); return; }
       viewer.onPick = (hit: any, shift: boolean) => {
         if (tcRef.current?.dragging) return;
         const st = mget();
+        if (st.editMode === 'mesh' && st.format !== 'scene3d') {
+          if (!hit || hit.nodeIndex == null || hit.primitiveIndex == null) {
+            if (!shift) mset({ meshFaceSel: [], meshVertexSel: [] });
+            return;
+          }
+          const active = st.posed || st.model;
+          const prim = (active?.primitives || []).find((p: any) => p.nodeIndex === hit.nodeIndex && p.primitiveIndex === hit.primitiveIndex);
+          if (!prim) return;
+          const targetChanged = st.meshTarget?.nodeIndex !== hit.nodeIndex || st.meshTarget?.primitiveIndex !== hit.primitiveIndex;
+          mset({ meshTarget: { nodeIndex: hit.nodeIndex, primitiveIndex: hit.primitiveIndex }, sel: [hit.nodeIndex] });
+          if (st.meshSelMode === 'vertex') {
+            const picked = mod.nearestVertexInFace(prim, hit.faceIndex ?? null, hit.point ?? null);
+            if (picked == null) return;
+            const cur = targetChanged ? [] : st.meshVertexSel || [];
+            modelSelectMeshVertices(shift ? (cur.includes(picked) ? cur.filter((x) => x !== picked) : [...cur, picked]) : [picked]);
+          } else {
+            const face = hit.faceIndex;
+            if (face == null || !Number.isInteger(face)) return;
+            const cur = targetChanged ? [] : st.meshFaceSel || [];
+            modelSelectMeshFaces(shift ? (cur.includes(face) ? cur.filter((x) => x !== face) : [...cur, face]) : [face]);
+          }
+          return;
+        }
         if (!hit || hit.nodeIndex == null) { if (!shift) mset({ sel: [] }); return; }
         const n = hit.nodeIndex as number;
         mset({ sel: shift ? (st.sel.includes(n) ? st.sel.filter((x) => x !== n) : [...st.sel, n]) : [n] });
@@ -136,7 +165,7 @@ export default function ModelCanvas() {
       };
       const onDown = () => {
         const st = mget();
-        if (!st.doc || !st.sel.length || !proxy) return;
+        if (!st.doc || st.editMode === 'mesh' || !st.sel.length || !proxy) return;
         const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
         const pts = st.sel
           .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
@@ -208,7 +237,7 @@ export default function ModelCanvas() {
     const st = mget();
     const mode = st.tool === 'select' ? null : st.tool === 'move' ? 'translate' : st.tool;
     const indices = (st.sel || []).filter((i) => st.doc?.nodes?.[i]);
-    if (!st.doc || !mode || !indices.length) { controls.detach(); return; }
+    if (!st.doc || st.editMode === 'mesh' || !mode || !indices.length) { controls.detach(); return; }
     const worlds = GL.computeWorldMatrices(st.doc).worlds as any[];
     const pts = indices
       .filter((i) => Number.isInteger(i) && i >= 0 && i < worlds.length && worlds[i])
@@ -225,7 +254,7 @@ export default function ModelCanvas() {
   };
   syncGizmoRef.current = syncGizmo;
 
-  useEffect(() => { syncGizmoRef.current(); }, [doc, tool, sel, ready, path]);
+  useEffect(() => { syncGizmoRef.current(); }, [doc, tool, sel, ready, path, editMode]);
 
   // Rebuild the three.js geometry whenever the document, pose or texture mode changes.
   useEffect(() => {
@@ -275,10 +304,21 @@ export default function ModelCanvas() {
     const viewer = viewerRef.current;
     const active = posed || model;
     if (!viewer || !active) return;
-    if (!sel.length) { viewer.setSelectionBox(null); return; }
+    if (editMode === 'mesh' || !sel.length) { viewer.setSelectionBox(null); return; }
     const b = MM.boundsForNodes(active, sel);
     viewer.setSelectionBox(b && Number.isFinite(b.min?.[0]) ? { min: b.min, max: b.max } : null);
-  }, [sel, model, posed, ready]);
+  }, [sel, model, posed, ready, editMode]);
+
+  // Selected faces and vertices are drawn over the primitive in Mesh/UV mode.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const active = posed || model;
+    if (editMode !== 'mesh' || format === 'scene3d' || !meshTarget || !active) { viewer.setMeshSelection(null); return; }
+    const prim = (active.primitives || []).find((p: any) => p.nodeIndex === meshTarget.nodeIndex && p.primitiveIndex === meshTarget.primitiveIndex);
+    if (!prim) { viewer.setMeshSelection(null); return; }
+    viewer.setMeshSelection({ positions: prim.positions, indices: prim.indices, faces: meshFaceSel, vertices: meshVertexSel });
+  }, [editMode, meshTarget, meshFaceSel, meshVertexSel, model, posed, ready, format]);
 
   if (error) {
     return (
@@ -319,6 +359,11 @@ export default function ModelCanvas() {
       <div className="model-stage" ref={host}>
         {!ready && <span className="model-hint">Loading 3D view…</span>}
       </div>
+      {editMode === 'mesh' && format !== 'scene3d' && (
+        <div className="model-hint model-mesh-hint">
+          {model?.primitives?.length ? 'Click a face or vertex to select it. Shift-click adds to the selection.' : 'Load a model with mesh geometry to edit it.'}
+        </div>
+      )}
       {sceneErrors.length > 0 && (
         <div className="model-scene-errors" role="alert">
           {sceneErrors.map((e, i) => <div key={i}><b className="mono">{e.code}</b> {e.message}</div>)}

@@ -20,7 +20,100 @@ const VIEW_DIRS: Record<Exclude<ViewName, 'persp'>, [number, number, number]> = 
 };
 const PERSP_DIR: [number, number, number] = [1.3, 0.9, 1.6];
 
-export interface PickHit { nodeIndex: number | null; primitiveIndex: number | null }
+export interface PickHit {
+  nodeIndex: number | null;
+  primitiveIndex: number | null;
+  faceIndex?: number | null;
+  point?: [number, number, number] | null;
+}
+
+export interface MeshSelectionHighlight {
+  /** World-space vertex positions, xyz per vertex. */
+  positions: ArrayLike<number>;
+  /** Triangle indices into positions. */
+  indices: ArrayLike<number>;
+  faces?: number[] | null;
+  vertices?: number[] | null;
+}
+
+/** Nearest vertex of a picked triangle to a world-space hit point (or the first corner). */
+export function nearestVertexInFace(primitive: { positions: ArrayLike<number>; indices: ArrayLike<number> } | null | undefined, faceIndex: number | null | undefined, point?: ArrayLike<number> | null): number | null {
+  if (!primitive || faceIndex == null || !Number.isInteger(faceIndex) || faceIndex < 0) return null;
+  const base = faceIndex * 3;
+  if (base + 2 >= primitive.indices.length) return null;
+  const corners = [primitive.indices[base], primitive.indices[base + 1], primitive.indices[base + 2]];
+  const vertexCount = Math.floor(primitive.positions.length / 3);
+  const valid = corners.filter((v) => Number.isInteger(v) && v >= 0 && v < vertexCount);
+  if (!valid.length) return null;
+  if (!point || point.length < 3) return valid[0];
+  let best = valid[0];
+  let bestDist = Infinity;
+  for (const v of valid) {
+    const dx = primitive.positions[v * 3] - Number(point[0]);
+    const dy = primitive.positions[v * 3 + 1] - Number(point[1]);
+    const dz = primitive.positions[v * 3 + 2] - Number(point[2]);
+    const d = dx * dx + dy * dy + dz * dz;
+    if (d < bestDist) { bestDist = d; best = v; }
+  }
+  return best;
+}
+
+/** Three.js overlay for selected mesh faces and vertices, drawn above the model. */
+export function createMeshSelectionObject(highlight: MeshSelectionHighlight | null | undefined): THREE.Group | null {
+  if (!highlight) return null;
+  const positions = highlight.positions || [];
+  const indices = highlight.indices || [];
+  const vertexCount = Math.floor(positions.length / 3);
+  const faces = (highlight.faces || []).filter((f) => Number.isInteger(f) && f >= 0 && f * 3 + 2 < indices.length);
+  const vertices = [...new Set((highlight.vertices || []).filter((v) => Number.isInteger(v) && v >= 0 && v < vertexCount))].sort((a, b) => a - b);
+  if (!faces.length && !vertices.length) return null;
+  const group = new THREE.Group();
+  group.name = 'mesh-selection';
+  if (faces.length) {
+    const tri: number[] = [];
+    const edges: number[] = [];
+    for (const f of faces) {
+      const a = indices[f * 3], b = indices[f * 3 + 1], c = indices[f * 3 + 2];
+      if (a < 0 || b < 0 || c < 0 || a >= vertexCount || b >= vertexCount || c >= vertexCount) continue;
+      const p = (v: number) => [positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]];
+      const pa = p(a), pb = p(b), pc = p(c);
+      tri.push(...pa, ...pb, ...pc);
+      edges.push(...pa, ...pb, ...pb, ...pc, ...pc, ...pa);
+    }
+    if (tri.length) {
+      const fillGeo = new THREE.BufferGeometry();
+      fillGeo.setAttribute('position', new THREE.Float32BufferAttribute(tri, 3));
+      const fillMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.45, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
+      const fill = new THREE.Mesh(fillGeo, fillMat);
+      fill.renderOrder = 950;
+      fill.frustumCulled = false;
+      group.add(fill);
+      const edgeGeo = new THREE.BufferGeometry();
+      edgeGeo.setAttribute('position', new THREE.Float32BufferAttribute(edges, 3));
+      const edgeMat = new THREE.LineBasicMaterial({ color: 0xffd60a, depthTest: false, depthWrite: false, transparent: true });
+      const lines = new THREE.LineSegments(edgeGeo, edgeMat);
+      lines.renderOrder = 951;
+      lines.frustumCulled = false;
+      group.add(lines);
+    }
+  }
+  if (vertices.length) {
+    const pts: number[] = [];
+    for (const v of vertices) pts.push(positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]);
+    const addPoints = (color: number, size: number, order: number) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+      const mat = new THREE.PointsMaterial({ color, size, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true });
+      const obj = new THREE.Points(geo, mat);
+      obj.renderOrder = order;
+      obj.frustumCulled = false;
+      group.add(obj);
+    };
+    addPoints(0x0b1220, 11, 952);
+    addPoints(0x22d3ee, 7, 953);
+  }
+  return group.children.length ? group : null;
+}
 
 export interface BoneOverlay {
   /** Flat xyz pairs for LineSegments: parent joint to child joint. */
@@ -114,6 +207,7 @@ export interface Viewer {
   setAxes(on: boolean): void;
   setBones(rig: any, pose: any): void;
   setSelectionBox(bounds: { min: number[]; max: number[] } | null): void;
+  setMeshSelection(highlight: MeshSelectionHighlight | null): void;
   frame(): void;
   dispose(): void;
 }
@@ -169,6 +263,7 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
   let grid: THREE.GridHelper | null = null;
   let axes: THREE.AxesHelper | null = null;
   let selection: THREE.Box3Helper | null = null;
+  let meshSelection: THREE.Group | null = null;
   let bones: THREE.Group | null = null;
   let content: THREE.Object3D | null = null;
   let raf = 0;
@@ -228,6 +323,13 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       selection.renderOrder = 5;
       scene.add(selection);
     },
+    setMeshSelection(highlight) {
+      if (meshSelection) { scene.remove(meshSelection); disposeObject(meshSelection); meshSelection = null; }
+      const overlay = createMeshSelectionObject(highlight);
+      if (!overlay) return;
+      meshSelection = overlay;
+      scene.add(meshSelection);
+    },
     frame() {
       if (!bounds) return;
       box = toBox(bounds);
@@ -257,6 +359,7 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
       if (grid) { scene.remove(grid); grid.geometry.dispose(); (grid.material as any).dispose?.(); grid = null; }
       if (axes) { scene.remove(axes); axes.geometry.dispose(); (axes.material as any).dispose?.(); axes = null; }
       if (selection) { scene.remove(selection); selection.geometry.dispose(); (selection.material as any).dispose(); selection = null; }
+      if (meshSelection) { scene.remove(meshSelection); disposeObject(meshSelection); meshSelection = null; }
       if (bones) { scene.remove(bones); disposeObject(bones); bones = null; }
       controls.dispose();
       renderer.dispose();
@@ -305,7 +408,13 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
     const hit = hits.find((h: any) => h.object?.userData?.nodeIndex != null) || hits[0];
     if (!hit) { viewer.onPick(null, e.shiftKey); return; }
     const ud = (hit.object as any).userData || {};
-    viewer.onPick({ nodeIndex: ud.nodeIndex ?? null, primitiveIndex: ud.primitiveIndex ?? null }, e.shiftKey);
+    const point = hit.point ? [hit.point.x, hit.point.y, hit.point.z] as [number, number, number] : null;
+    viewer.onPick({
+      nodeIndex: ud.nodeIndex ?? null,
+      primitiveIndex: ud.primitiveIndex ?? null,
+      faceIndex: hit.faceIndex ?? null,
+      point,
+    }, e.shiftKey);
   };
   renderer.domElement.addEventListener('pointerdown', onDown);
   renderer.domElement.addEventListener('pointerup', onUp);

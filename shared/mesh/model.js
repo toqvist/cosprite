@@ -3,7 +3,7 @@ import {
   MeshError, parseMesh, resolveBuffers, resolveImages, readAccessor, computeWorldMatrices, nodePaths,
   rootNodes, extractMaterials, linkMaterialTextures, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
   decomposeTRS, transformPoint, normalMatrix, transformNormalPreserveLength, serializeGLB, stringifyGLTF,
-  identityMat4, invertMat4, toBytes, imageDataUri,
+  identityMat4, invertMat4, toBytes, imageDataUri, accessorComponentCount, encodeAccessorValues, appendAccessors,
 } from './gltf.js';
 import { decodeDracoPrimitive, DRACO_EXT, KTX2_EXT } from './extensions.js';
 
@@ -1001,4 +1001,561 @@ export function writeMesh(input, { format = 'glb', bin = null } = {}) {
   if (!bytes && model?.buffers?.length === 1) bytes = model.buffers[0];
   if (bytes && doc.buffers?.length === 1) delete doc.buffers[0].uri;
   return serializeGLB(doc, bytes);
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Mesh and UV editing (primitive local space).
+//
+// Every mutation accepts a glTF document, a loaded model (`{ json, primitives, ... }`) or a
+// `{ json, bin }` pair, plus optional `{ bin, buffers, readUri }`. It returns
+// `{ doc, bin, buffers }` like `addPrimitiveNode`, leaving the input document untouched.
+// Primitives are addressed by `{ nodeIndex, primitiveIndex }` or `{ meshIndex, primitiveIndex }`.
+
+function resolveEditInput(input, options = {}) {
+  if (!input || typeof input !== 'object') throw new MeshError('bad-input', 'mesh edit expects a glTF document or loaded model');
+  const settings = options || {};
+  let doc;
+  const defaults = {};
+  if (input.json && typeof input.json === 'object' && !('asset' in input)) {
+    doc = input.json;
+    defaults.bin = input.bin !== undefined ? input.bin : null;
+    defaults.buffers = input.buffers !== undefined ? input.buffers : (input.bin ? [input.bin] : null);
+  } else {
+    doc = input;
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new MeshError('bad-input', 'mesh edit expects a glTF document or loaded model');
+  return {
+    doc,
+    opts: {
+      bin: settings.bin !== undefined ? settings.bin : defaults.bin,
+      buffers: settings.buffers !== undefined ? settings.buffers : defaults.buffers,
+      readUri: settings.readUri,
+    },
+  };
+}
+
+function resolvePrimitiveTarget(json, target) {
+  if (!target || typeof target !== 'object') {
+    throw new MeshError('bad-primitive', 'primitive target needs nodeIndex or meshIndex');
+  }
+  let meshIndex;
+  const primitiveIndex = target.primitiveIndex ?? 0;
+  if (target.nodeIndex != null) {
+    const nodes = json.nodes || [];
+    const nodeIndex = target.nodeIndex;
+    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodes.length) {
+      throw new MeshError('bad-node', `node ${nodeIndex} does not exist`);
+    }
+    const node = nodes[nodeIndex];
+    if (node.mesh == null) throw new MeshError('bad-node', `node ${nodeIndex} has no mesh`);
+    meshIndex = node.mesh;
+  } else if (target.meshIndex != null) {
+    meshIndex = target.meshIndex;
+  } else {
+    throw new MeshError('bad-primitive', 'primitive target needs nodeIndex or meshIndex');
+  }
+  const meshes = json.meshes || [];
+  if (!Number.isInteger(meshIndex) || meshIndex < 0 || meshIndex >= meshes.length) {
+    throw new MeshError('invalid-mesh', `mesh ${meshIndex} does not exist`);
+  }
+  const mesh = meshes[meshIndex];
+  const primitives = mesh?.primitives || [];
+  if (!Number.isInteger(primitiveIndex) || primitiveIndex < 0 || primitiveIndex >= primitives.length) {
+    throw new MeshError('bad-primitive', `primitive ${primitiveIndex} does not exist on mesh ${meshIndex}`);
+  }
+  return { meshIndex, primitiveIndex, mesh, prim: primitives[primitiveIndex] };
+}
+
+function readPrimitiveGeometry(json, target, opts) {
+  const loc = resolvePrimitiveTarget(json, target);
+  const prim = loc.prim;
+  if ((prim.mode ?? 4) !== 4) {
+    throw new MeshError('unsupported-mode', `primitive uses mode ${prim.mode}; only TRIANGLES (4) can be edited`);
+  }
+  if (prim.extensions?.KHR_draco_mesh_compression) {
+    throw new MeshError('compressed-primitive', 'Draco-compressed primitives cannot be edited directly');
+  }
+  const buffers = resolveBuffers(json, { bin: opts.bin, buffers: opts.buffers, readUri: opts.readUri });
+  const attributes = prim.attributes || {};
+  if (attributes.POSITION == null) throw new MeshError('missing-position', `primitive ${loc.primitiveIndex} has no POSITION attribute`);
+  const attrs = [];
+  let vertexCount = null;
+  for (const semantic of Object.keys(attributes)) {
+    const accessorIndex = attributes[semantic];
+    const acc = (json.accessors || [])[accessorIndex];
+    if (!acc) throw new MeshError('bad-accessor', `accessor ${accessorIndex} does not exist`);
+    const comps = accessorComponentCount(acc.type);
+    if (semantic === 'POSITION' && comps !== 3) throw new MeshError('bad-accessor', 'POSITION accessor must be VEC3');
+    const values = readAccessor(json, accessorIndex, buffers);
+    if (semantic === 'POSITION') vertexCount = acc.count;
+    attrs.push({ semantic, accessorIndex, acc, comps, values });
+  }
+  if (vertexCount == null) throw new MeshError('missing-position', 'primitive has no POSITION attribute');
+  for (const attr of attrs) {
+    const needed = vertexCount * attr.comps;
+    if (attr.values.length < needed) {
+      throw new MeshError('bad-accessor', `attribute ${attr.semantic} has too few values for ${vertexCount} vertices`);
+    }
+    if (attr.values.length > needed) attr.values = attr.values.slice(0, needed);
+  }
+  let indices;
+  if (prim.indices != null) {
+    const raw = readAccessor(json, prim.indices, buffers);
+    if (raw.length % 3 !== 0) throw new MeshError('bad-topology', `index count ${raw.length} is not a multiple of 3`);
+    indices = new Uint32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const v = raw[i];
+      if (!Number.isInteger(v) || v < 0 || v >= vertexCount) {
+        throw new MeshError('bad-topology', `index ${v} is outside 0..${vertexCount - 1}`);
+      }
+      indices[i] = v;
+    }
+  } else {
+    if (vertexCount % 3 !== 0) throw new MeshError('bad-topology', `non-indexed primitive has ${vertexCount} vertices, not a multiple of 3`);
+    indices = new Uint32Array(vertexCount);
+    for (let i = 0; i < vertexCount; i++) indices[i] = i;
+  }
+  const byName = new Map(attrs.map((attr) => [attr.semantic, attr]));
+  return { loc, prim, attrs, byName, vertexCount, indices };
+}
+
+function normalizeSelection(indices, limit, label) {
+  let list;
+  if (Number.isInteger(indices)) list = [indices];
+  else if (Array.isArray(indices) || ArrayBuffer.isView(indices)) list = Array.from(indices);
+  else throw new MeshError('bad-index', `${label} selection must be an integer or an array of integers`);
+  const seen = new Set();
+  const out = [];
+  for (const value of list) {
+    if (!Number.isInteger(value) || value < 0 || value >= limit) {
+      throw new MeshError('bad-index', `${label} index ${value} is outside 0..${limit - 1}`);
+    }
+    if (!seen.has(value)) {
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  out.sort((a, b) => a - b);
+  return out;
+}
+
+function numberPair(value, name) {
+  if (!Array.isArray(value) || value.length !== 2 || value.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+    throw new MeshError('bad-transform', `${name} must be two finite numbers`);
+  }
+  return [value[0], value[1]];
+}
+
+function finiteVector(value, name) {
+  const vec = vec3Option(value, name, [0, 0, 0]);
+  if (vec.some((v) => !Number.isFinite(v))) throw new MeshError('bad-transform', `${name} must be three finite numbers`);
+  return vec;
+}
+
+function rejectMorphTargets(prim) {
+  if (Array.isArray(prim.targets) && prim.targets.length) {
+    throw new MeshError('unsupported-targets', 'mesh editing does not support primitives with morph targets');
+  }
+}
+
+function cloneVertexValues(geom, oldVertices) {
+  const map = new Map();
+  let next = geom.vertexCount;
+  for (const old of oldVertices) {
+    if (!map.has(old)) map.set(old, next++);
+  }
+  if (!map.size) return map;
+  const oldCount = geom.vertexCount;
+  const newCount = next;
+  for (const attr of geom.attrs) {
+    const comps = attr.comps;
+    const nextValues = new Float64Array(newCount * comps);
+    nextValues.set(attr.values.subarray(0, oldCount * comps), 0);
+    for (const [old, copied] of map) {
+      for (let c = 0; c < comps; c++) nextValues[copied * comps + c] = attr.values[old * comps + c];
+    }
+    attr.values = nextValues;
+  }
+  geom.vertexCount = newCount;
+  return map;
+}
+
+function selectedVerticesOf(geom, faces) {
+  const set = new Set();
+  for (const face of faces) {
+    set.add(geom.indices[face * 3]);
+    set.add(geom.indices[face * 3 + 1]);
+    set.add(geom.indices[face * 3 + 2]);
+  }
+  return set;
+}
+
+function isolateFaces(geom, faces) {
+  const selected = new Set(faces);
+  const faceCount = geom.indices.length / 3;
+  const selectedVerts = new Set();
+  const otherVerts = new Set();
+  for (let f = 0; f < faceCount; f++) {
+    const target = selected.has(f) ? selectedVerts : otherVerts;
+    target.add(geom.indices[f * 3]);
+    target.add(geom.indices[f * 3 + 1]);
+    target.add(geom.indices[f * 3 + 2]);
+  }
+  const shared = [...selectedVerts].filter((v) => otherVerts.has(v));
+  if (!shared.length) return;
+  const clones = cloneVertexValues(geom, shared);
+  for (const face of faces) {
+    for (let k = 0; k < 3; k++) {
+      const mapped = clones.get(geom.indices[face * 3 + k]);
+      if (mapped !== undefined) geom.indices[face * 3 + k] = mapped;
+    }
+  }
+}
+
+function recomputeNormals(geom, movedVertices) {
+  const posAttr = geom.byName.get('POSITION');
+  const normAttr = geom.byName.get('NORMAL');
+  if (!posAttr || !normAttr || !movedVertices.size) return;
+  const pos = posAttr.values;
+  const normals = normAttr.values;
+  const indices = geom.indices;
+  const triangleCount = indices.length / 3;
+  const affected = new Set(movedVertices);
+  for (let f = 0; f < triangleCount; f++) {
+    const a = indices[f * 3], b = indices[f * 3 + 1], c = indices[f * 3 + 2];
+    if (movedVertices.has(a) || movedVertices.has(b) || movedVertices.has(c)) {
+      affected.add(a); affected.add(b); affected.add(c);
+    }
+  }
+  const incident = new Map();
+  for (let f = 0; f < triangleCount; f++) {
+    for (let k = 0; k < 3; k++) {
+      const v = indices[f * 3 + k];
+      if (!affected.has(v)) continue;
+      let list = incident.get(v);
+      if (!list) { list = []; incident.set(v, list); }
+      list.push(f);
+    }
+  }
+  for (const v of affected) {
+    const faces = incident.get(v);
+    if (!faces || !faces.length) continue;
+    let nx = 0, ny = 0, nz = 0;
+    for (const f of faces) {
+      const a = indices[f * 3], b = indices[f * 3 + 1], c = indices[f * 3 + 2];
+      const ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
+      const ux = pos[b * 3] - ax, uy = pos[b * 3 + 1] - ay, uz = pos[b * 3 + 2] - az;
+      const vx = pos[c * 3] - ax, vy = pos[c * 3 + 1] - ay, vz = pos[c * 3 + 2] - az;
+      nx += uy * vz - uz * vy;
+      ny += uz * vx - ux * vz;
+      nz += ux * vy - uy * vx;
+    }
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-12) {
+      normals[v * 3] = nx / len;
+      normals[v * 3 + 1] = ny / len;
+      normals[v * 3 + 2] = nz / len;
+    }
+  }
+}
+
+function writePrimitiveGeometry(json, opts, geom) {
+  const specs = [];
+  for (const attr of geom.attrs) {
+    const count = Math.floor(attr.values.length / attr.comps);
+    let data;
+    let componentType;
+    let normalized = false;
+    if (attr.semantic === 'POSITION' || attr.semantic === 'NORMAL' || attr.semantic === 'TEXCOORD_0') {
+      data = Float32Array.from(attr.values);
+      componentType = 5126;
+    } else {
+      data = encodeAccessorValues(attr.acc, attr.values);
+      componentType = attr.acc.componentType;
+      normalized = !!attr.acc.normalized;
+    }
+    const spec = { data, type: attr.acc.type, componentType, count, target: 34962 };
+    if (normalized) spec.normalized = true;
+    if (attr.semantic === 'POSITION') {
+      const min = [Infinity, Infinity, Infinity];
+      const max = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < data.length; i += 3) {
+        for (let c = 0; c < 3; c++) {
+          const v = data[i + c];
+          if (v < min[c]) min[c] = v;
+          if (v > max[c]) max[c] = v;
+        }
+      }
+      spec.min = count ? min : [0, 0, 0];
+      spec.max = count ? max : [0, 0, 0];
+    }
+    specs.push(spec);
+  }
+  let maxIndex = 0;
+  for (const v of geom.indices) if (v > maxIndex) maxIndex = v;
+  const use32 = maxIndex > 65535;
+  const indexData = use32 ? Uint32Array.from(geom.indices) : Uint16Array.from(geom.indices);
+  specs.push({ data: indexData, type: 'SCALAR', componentType: use32 ? 5125 : 5123, count: geom.indices.length, target: 34963 });
+  const appended = appendAccessors(json, specs, { bin: opts.bin, buffers: opts.buffers, readUri: opts.readUri });
+  const attributes = {};
+  geom.attrs.forEach((attr, i) => { attributes[attr.semantic] = appended.accessors[i]; });
+  const indexAccessor = appended.accessors[specs.length - 1];
+  const meshes = (json.meshes || []).map((mesh, mi) => {
+    if (mi !== geom.loc.meshIndex) return mesh;
+    const primitives = (mesh.primitives || []).map((prim, pi) => {
+      if (pi !== geom.loc.primitiveIndex) return prim;
+      return { ...prim, attributes, indices: indexAccessor };
+    });
+    return { ...mesh, primitives };
+  });
+  return { doc: { ...appended.doc, meshes }, bin: appended.bin, buffers: appended.buffers };
+}
+
+function unchangedResult(doc, opts, extra = {}) {
+  return { doc, bin: opts.bin ?? null, buffers: opts.buffers ?? null, ...extra };
+}
+
+/**
+ * Move the selected vertices of a primitive by a local-space delta. Bounds (POSITION min/max)
+ * and the normals of every face touching a moved vertex are recomputed.
+ */
+export function moveVertices(input, target, vertexIndices, delta, options = {}) {
+  const { doc, opts } = resolveEditInput(input, options);
+  const geom = readPrimitiveGeometry(doc, target, opts);
+  const selected = normalizeSelection(vertexIndices, geom.vertexCount, 'vertex');
+  const shift = finiteVector(delta, 'delta');
+  if (!selected.length) return unchangedResult(doc, opts);
+  const pos = geom.byName.get('POSITION').values;
+  for (const v of selected) {
+    pos[v * 3] += shift[0];
+    pos[v * 3 + 1] += shift[1];
+    pos[v * 3 + 2] += shift[2];
+  }
+  recomputeNormals(geom, new Set(selected));
+  return writePrimitiveGeometry(doc, opts, geom);
+}
+
+/**
+ * Delete the selected faces of a primitive, compacting unused vertices and all vertex
+ * attributes so indices, normals, UVs and bounds describe only the remaining geometry.
+ */
+export function deleteFaces(input, target, faceIndices, options = {}) {
+  const { doc, opts } = resolveEditInput(input, options);
+  const geom = readPrimitiveGeometry(doc, target, opts);
+  rejectMorphTargets(geom.prim);
+  const faces = normalizeSelection(faceIndices, geom.indices.length / 3, 'face');
+  if (!faces.length) return unchangedResult(doc, opts);
+  const removed = new Set(faces);
+  const keptIndices = [];
+  const faceCount = geom.indices.length / 3;
+  for (let f = 0; f < faceCount; f++) {
+    if (removed.has(f)) continue;
+    keptIndices.push(geom.indices[f * 3], geom.indices[f * 3 + 1], geom.indices[f * 3 + 2]);
+  }
+  const used = new Set(keptIndices);
+  const remap = new Int32Array(geom.vertexCount).fill(-1);
+  let next = 0;
+  for (let v = 0; v < geom.vertexCount; v++) if (used.has(v)) remap[v] = next++;
+  for (const attr of geom.attrs) {
+    const comps = attr.comps;
+    const values = new Float64Array(next * comps);
+    for (let v = 0; v < geom.vertexCount; v++) {
+      const to = remap[v];
+      if (to < 0) continue;
+      for (let c = 0; c < comps; c++) values[to * comps + c] = attr.values[v * comps + c];
+    }
+    attr.values = values;
+  }
+  const indices = new Uint32Array(keptIndices.length);
+  for (let i = 0; i < keptIndices.length; i++) indices[i] = remap[keptIndices[i]];
+  geom.vertexCount = next;
+  geom.indices = indices;
+  return writePrimitiveGeometry(doc, opts, geom);
+}
+
+/**
+ * Duplicate selected faces into new vertices appended to the primitive, optionally offset in
+ * local space. Returns the new face and vertex indices alongside the document.
+ */
+export function duplicateFaces(input, target, faceIndices, options = {}, extra = {}) {
+  const base = (Array.isArray(options) ? { ...extra, offset: options } : (options || {}));
+  const settings = base.offset === undefined && base.translate !== undefined ? { ...base, offset: base.translate } : base;
+  const { doc, opts } = resolveEditInput(input, settings);
+  const geom = readPrimitiveGeometry(doc, target, opts);
+  rejectMorphTargets(geom.prim);
+  const faces = normalizeSelection(faceIndices, geom.indices.length / 3, 'face');
+  const offset = settings.offset === undefined ? [0, 0, 0] : finiteVector(settings.offset, 'offset');
+  if (!faces.length) return unchangedResult(doc, opts, { faceIndices: [], vertexIndices: [] });
+  const oldVertices = [...selectedVerticesOf(geom, faces)].sort((a, b) => a - b);
+  const clones = cloneVertexValues(geom, oldVertices);
+  const pos = geom.byName.get('POSITION').values;
+  for (const copied of clones.values()) {
+    pos[copied * 3] += offset[0];
+    pos[copied * 3 + 1] += offset[1];
+    pos[copied * 3 + 2] += offset[2];
+  }
+  const nextIndices = Array.from(geom.indices);
+  const addedFaces = [];
+  for (const face of faces) {
+    addedFaces.push(nextIndices.length / 3);
+    for (let k = 0; k < 3; k++) nextIndices.push(clones.get(geom.indices[face * 3 + k]));
+  }
+  geom.indices = Uint32Array.from(nextIndices);
+  const written = writePrimitiveGeometry(doc, opts, geom);
+  return { ...written, faceIndices: addedFaces, vertexIndices: [...clones.values()] };
+}
+
+function axisIndex(axis) {
+  if (typeof axis === 'string') {
+    const k = axis.toLowerCase();
+    if (k === 'x') return 0;
+    if (k === 'y') return 1;
+    if (k === 'z') return 2;
+  }
+  if (axis === 0 || axis === 1 || axis === 2) return axis;
+  throw new MeshError('bad-axis', 'mirror axis must be x, y, z or 0, 1, 2');
+}
+
+/**
+ * Mirror selected faces across a plane perpendicular to an axis (`axis`, `plane` coordinate in
+ * local space). By default a mirrored copy is appended and selected; `keepOriginal: false`
+ * reflects the selected faces in place. Winding and normals are flipped so faces stay outward.
+ */
+export function mirrorFaces(input, target, faceIndices, options = {}, extra = {}) {
+  const settings = typeof options === 'string' || typeof options === 'number'
+    ? { ...extra, axis: options }
+    : (options || {});
+  const { doc, opts } = resolveEditInput(input, settings);
+  const geom = readPrimitiveGeometry(doc, target, opts);
+  rejectMorphTargets(geom.prim);
+  const faces = normalizeSelection(faceIndices, geom.indices.length / 3, 'face');
+  const axis = axisIndex(settings.axis ?? 'x');
+  const plane = settings.plane === undefined ? 0 : Number(settings.plane);
+  if (!Number.isFinite(plane)) throw new MeshError('bad-transform', 'mirror plane must be a finite number');
+  const keepOriginal = settings.keepOriginal !== false;
+  if (!faces.length) return unchangedResult(doc, opts, { faceIndices: [], vertexIndices: [] });
+  const reflectPositions = (values, vertices) => {
+    for (const v of vertices) {
+      values[v * 3 + axis] = 2 * plane - values[v * 3 + axis];
+    }
+  };
+  const flipNormals = (values, vertices) => {
+    for (const v of vertices) {
+      values[v * 3 + axis] = -values[v * 3 + axis];
+    }
+  };
+  if (keepOriginal) {
+    const oldVertices = [...selectedVerticesOf(geom, faces)].sort((a, b) => a - b);
+    const clones = cloneVertexValues(geom, oldVertices);
+    const copiedVerts = [...clones.values()];
+    reflectPositions(geom.byName.get('POSITION').values, copiedVerts);
+    const norm = geom.byName.get('NORMAL')?.values;
+    if (norm) flipNormals(norm, copiedVerts);
+    const nextIndices = Array.from(geom.indices);
+    const addedFaces = [];
+    for (const face of faces) {
+      addedFaces.push(nextIndices.length / 3);
+      const a = clones.get(geom.indices[face * 3]);
+      const b = clones.get(geom.indices[face * 3 + 1]);
+      const c = clones.get(geom.indices[face * 3 + 2]);
+      nextIndices.push(a, c, b);
+    }
+    geom.indices = Uint32Array.from(nextIndices);
+    const written = writePrimitiveGeometry(doc, opts, geom);
+    return { ...written, faceIndices: addedFaces, vertexIndices: copiedVerts };
+  }
+  isolateFaces(geom, faces);
+  const selectedVerts = [...selectedVerticesOf(geom, faces)].sort((a, b) => a - b);
+  reflectPositions(geom.byName.get('POSITION').values, selectedVerts);
+  const norm = geom.byName.get('NORMAL')?.values;
+  if (norm) flipNormals(norm, selectedVerts);
+  for (const face of faces) {
+    const a = geom.indices[face * 3];
+    const b = geom.indices[face * 3 + 1];
+    const c = geom.indices[face * 3 + 2];
+    geom.indices[face * 3] = a;
+    geom.indices[face * 3 + 1] = c;
+    geom.indices[face * 3 + 2] = b;
+  }
+  const written = writePrimitiveGeometry(doc, opts, geom);
+  return { ...written, faceIndices: faces, vertexIndices: selectedVerts };
+}
+
+/**
+ * Transform the UVs of selected faces. `transform` may contain `offset` (two numbers), `scale`
+ * (number or two numbers), `rotate` (degrees) and `pivot` (two UVs, default: selection centroid).
+ * Scale and rotation are applied about the pivot, then the offset. Vertices shared with
+ * unselected faces are split so only the selected faces move.
+ */
+export function transformUVs(input, target, faceIndices, transform = {}, options = {}) {
+  const { doc, opts } = resolveEditInput(input, options);
+  const geom = readPrimitiveGeometry(doc, target, opts);
+  const uvAttr = geom.byName.get('TEXCOORD_0');
+  if (!uvAttr) throw new MeshError('missing-uvs', 'primitive has no TEXCOORD_0 attribute to edit');
+  rejectMorphTargets(geom.prim);
+  const faces = normalizeSelection(faceIndices, geom.indices.length / 3, 'face');
+  const settings = transform || {};
+  const offset = settings.offset === undefined ? [0, 0] : numberPair(settings.offset, 'UV offset');
+  let scale = [1, 1];
+  if (settings.scale !== undefined) {
+    if (typeof settings.scale === 'number') {
+      if (!Number.isFinite(settings.scale)) throw new MeshError('bad-transform', 'UV scale must be finite');
+      scale = [settings.scale, settings.scale];
+    } else {
+      scale = numberPair(settings.scale, 'UV scale');
+    }
+  }
+  let rotate = 0;
+  if (settings.rotate !== undefined) {
+    rotate = Number(settings.rotate);
+    if (!Number.isFinite(rotate)) throw new MeshError('bad-transform', 'UV rotation must be a finite angle in degrees');
+  }
+  const pivotSetting = settings.pivot === undefined ? null : numberPair(settings.pivot, 'UV pivot');
+  if (!faces.length) return unchangedResult(doc, opts);
+  if (offset[0] === 0 && offset[1] === 0 && scale[0] === 1 && scale[1] === 1 && rotate === 0) {
+    return unchangedResult(doc, opts);
+  }
+  isolateFaces(geom, faces);
+  const selectedVerts = [...selectedVerticesOf(geom, faces)].sort((a, b) => a - b);
+  const uv = geom.byName.get('TEXCOORD_0').values;
+  let pivot = pivotSetting;
+  if (!pivot) {
+    let su = 0, sv = 0;
+    for (const v of selectedVerts) { su += uv[v * 2]; sv += uv[v * 2 + 1]; }
+    pivot = selectedVerts.length ? [su / selectedVerts.length, sv / selectedVerts.length] : [0, 0];
+  }
+  const rad = (rotate * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const temp = [];
+  for (const v of selectedVerts) {
+    const a = (uv[v * 2] - pivot[0]) * scale[0];
+    const b = (uv[v * 2 + 1] - pivot[1]) * scale[1];
+    temp.push(pivot[0] + a * cos - b * sin + offset[0], pivot[1] + a * sin + b * cos + offset[1]);
+  }
+  selectedVerts.forEach((v, i) => {
+    uv[v * 2] = temp[i * 2];
+    uv[v * 2 + 1] = temp[i * 2 + 1];
+  });
+  return writePrimitiveGeometry(doc, opts, geom);
+}
+
+/** Add an offset to the UVs of selected faces. */
+export function offsetUVs(input, target, faceIndices, offset, options = {}) {
+  return transformUVs(input, target, faceIndices, { offset }, options);
+}
+
+/** Scale the UVs of selected faces around `options.pivot` (default: their UV centroid). */
+export function scaleUVs(input, target, faceIndices, scale, options = {}) {
+  const transform = { scale };
+  if (options.pivot !== undefined) transform.pivot = options.pivot;
+  return transformUVs(input, target, faceIndices, transform, options);
+}
+
+/** Rotate the UVs of selected faces by degrees around `options.pivot` (default: their centroid). */
+export function rotateUVs(input, target, faceIndices, degrees, options = {}) {
+  const transform = { rotate: degrees };
+  if (options.pivot !== undefined) transform.pivot = options.pivot;
+  return transformUVs(input, target, faceIndices, transform, options);
 }

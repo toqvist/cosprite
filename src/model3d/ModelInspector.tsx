@@ -2,7 +2,14 @@
 // degrees, scale), material fields (name, base colour, alpha mode, double-sided flag, base-colour
 // texture), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, mtoast, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels, rigParamRows, setRigParam, resetRigParams } from './mstore';
+import {
+  useM, mset, mtoast, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelUndo, modelRedo,
+  modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels,
+  rigParamRows, setRigParam, resetRigParams,
+  modelSetMeshTarget, modelSetMeshSelMode, modelClearMeshSelection, modelMoveSelectedVertices,
+  modelDeleteSelectedFaces, modelDuplicateSelectedFaces, modelMirrorSelectedFaces,
+  modelOffsetSelectedUVs, modelScaleSelectedUVs, modelRotateSelectedUVs,
+} from './mstore';
 import { GL, MM, MV, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { useStore, flatten } from '../store';
@@ -62,6 +69,7 @@ function GltfModelInspector() {
   const doc = useM((s) => s.doc);
   const model = useM((s) => s.model) as MeshModel | null;
   const sel = useM((s) => s.sel);
+  const editMode = useM((s) => s.editMode);
   const rig = useM((s) => s.rig);
   const selJoint = useM((s) => s.selJoint);
   const past = useM((s) => s.past.length), future = useM((s) => s.future.length);
@@ -74,6 +82,10 @@ function GltfModelInspector() {
   const toggle = (index: number, shift: boolean) => {
     if (shift) mset({ sel: sel.includes(index) ? sel.filter((x) => x !== index) : [...sel, index] });
     else mset({ sel: [index] });
+    if (editMode === 'mesh') {
+      const prim = (model?.primitives || []).find((p: any) => p.nodeIndex === index);
+      if (prim) mset({ meshTarget: { nodeIndex: prim.nodeIndex, primitiveIndex: prim.primitiveIndex }, meshVertexSel: [], meshFaceSel: [] });
+    }
   };
   return (
     <div className="side mside">
@@ -106,11 +118,130 @@ function GltfModelInspector() {
         <div className="card-h">{one ? one.name : sel.length > 1 ? `${sel.length} selected` : selJoint ? 'Joint' : 'Model'}</div>
         <div className="scroll">
           {selJoint && rig && doc && <JointPoseSection key={selJoint} jointId={selJoint} rig={rig} doc={doc} />}
+          {editMode === 'mesh' && model && doc && <MeshSection model={model} />}
           {one && doc && <TransformSection key={one.index} node={one} doc={doc} />}
           {one && model && <MaterialsSection key={'mat-' + one.index} node={one} model={model} />}
           {validation && <StatsSection model={model!} validation={validation} />}
         </div>
       </div>
+    </div>
+  );
+}
+
+function MeshSection({ model }: { model: MeshModel }) {
+  const target = useM((s) => s.meshTarget);
+  const selMode = useM((s) => s.meshSelMode);
+  const faceSel = useM((s) => s.meshFaceSel);
+  const vertexSel = useM((s) => s.meshVertexSel);
+  const primitives = (model.primitives || []) as any[];
+  const prim = target ? primitives.find((p) => p.nodeIndex === target.nodeIndex && p.primitiveIndex === target.primitiveIndex) || null : null;
+  const vertexCount = Math.floor((prim?.positions?.length || 0) / 3);
+  const faceCount = Math.floor((prim?.indices?.length || 0) / 3);
+  const hasUVs = !!prim?.uvs;
+  const hasFaces = faceSel.length > 0;
+  return (
+    <div className="section mesh-section">
+      <div className="section-t">Mesh &amp; UV<span className="grow" /><span className="faint mono">{prim ? `primitive ${prim.primitiveIndex}` : 'no primitive'}</span></div>
+      {!primitives.length && <p className="faint vnote">This model has no triangle geometry.</p>}
+      {primitives.length > 0 && (
+        <>
+          {primitives.length > 1 && (
+            <div className="row">
+              <label>Primitive</label>
+              <div className="field">
+                <select
+                  value={prim ? `${prim.nodeIndex}:${prim.primitiveIndex}` : ''}
+                  onChange={(e) => {
+                    const [nodeIndex, primitiveIndex] = e.target.value.split(':').map(Number);
+                    if (Number.isInteger(nodeIndex) && Number.isInteger(primitiveIndex)) modelSetMeshTarget(nodeIndex, primitiveIndex);
+                  }}
+                >
+                  {primitives.map((p) => (
+                    <option key={`${p.nodeIndex}:${p.primitiveIndex}`} value={`${p.nodeIndex}:${p.primitiveIndex}`}>
+                      {p.nodeName || `node ${p.nodeIndex}`}{p.primitiveIndex ? ` · primitive ${p.primitiveIndex}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+          <div className="row">
+            <label>Select</label>
+            <div className="seg" style={{ flex: 1 }} role="group" aria-label="Mesh selection mode">
+              <button className={selMode === 'vertex' ? 'on' : ''} onClick={() => modelSetMeshSelMode('vertex')} title="Select vertices" aria-pressed={selMode === 'vertex'}>Vertices</button>
+              <button className={selMode === 'face' ? 'on' : ''} onClick={() => modelSetMeshSelMode('face')} title="Select faces" aria-pressed={selMode === 'face'}>Faces</button>
+            </div>
+          </div>
+          <div className="row">
+            <span className="faint vnote" style={{ margin: 0, flex: 1 }}>
+              {selMode === 'vertex' ? `${vertexSel.length} of ${vertexCount} vertices selected` : `${faceSel.length} of ${faceCount} faces selected`}
+            </span>
+            <button className="btn ghost small" disabled={!faceSel.length && !vertexSel.length} onClick={() => modelClearMeshSelection()} title="Clear the mesh selection">Clear</button>
+          </div>
+          <ApplyRow label="Move" fields={['X', 'Y', 'Z']} initial={[0, 0, 0]} step={0.05} disabled={!vertexSel.length} applyLabel="Move"
+            title="Move the selected vertices" onApply={(v) => modelMoveSelectedVertices(v)} />
+          <div className="row">
+            <label>Faces</label>
+            <button className="btn small" disabled={!hasFaces} onClick={() => modelDuplicateSelectedFaces()} title="Duplicate the selected faces">Duplicate</button>
+            <button className="btn small" disabled={!hasFaces} onClick={() => modelDeleteSelectedFaces()} title="Delete the selected faces">Delete</button>
+          </div>
+          <div className="row">
+            <label>Mirror</label>
+            <button className="btn small" disabled={!hasFaces} onClick={() => modelMirrorSelectedFaces('x')} title="Add a mirrored copy across the X axis">X</button>
+            <button className="btn small" disabled={!hasFaces} onClick={() => modelMirrorSelectedFaces('y')} title="Add a mirrored copy across the Y axis">Y</button>
+            <button className="btn small" disabled={!hasFaces} onClick={() => modelMirrorSelectedFaces('z')} title="Add a mirrored copy across the Z axis">Z</button>
+          </div>
+          {hasUVs ? (
+            <>
+              <ApplyRow label="UV move" fields={['U', 'V']} initial={[0, 0]} step={0.05} disabled={!hasFaces} applyLabel="Offset"
+                title="Offset the UVs of the selected faces" onApply={(v) => modelOffsetSelectedUVs(v)} />
+              <ApplyRow label="UV scale" fields={['U', 'V']} initial={[1, 1]} step={0.05} disabled={!hasFaces} applyLabel="Scale"
+                title="Scale the UVs of the selected faces around their centre" onApply={(v) => modelScaleSelectedUVs([v[0], v[1]])} />
+              <ApplyRow label="UV turn" fields={['°']} initial={[0]} step={5} disabled={!hasFaces} applyLabel="Rotate"
+                title="Rotate the UVs of the selected faces in degrees around their centre" onApply={(v) => modelRotateSelectedUVs(v[0])} />
+            </>
+          ) : (
+            <p className="faint vnote">This primitive has no UVs to edit.</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ApplyRow({ label, fields, initial, step = 0.1, disabled, applyLabel, title, onApply }: {
+  label: string;
+  fields: string[];
+  initial: number[];
+  step?: number;
+  disabled?: boolean;
+  applyLabel: string;
+  title?: string;
+  onApply: (values: number[]) => boolean | void;
+}) {
+  const [text, setText] = useState<string[]>(() => initial.map(fmt));
+  const apply = () => {
+    const values = text.map((t) => Number(t));
+    if (values.some((v) => !Number.isFinite(v))) { setText(initial.map(fmt)); return; }
+    const ok = onApply(values);
+    if (ok === true) setText(initial.map(fmt));
+  };
+  return (
+    <div className="row mrow">
+      <label>{label}</label>
+      {fields.map((k, i) => (
+        <div className="field num-field" key={k}>
+          <span className="k">{k}</span>
+          <input type="number" step={step} value={text[i] ?? ''} disabled={disabled}
+            onChange={(e) => { const v = e.target.value; setText((t) => t.map((x, j) => (j === i ? v : x))); }}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') apply();
+              if (e.key === 'Escape') setText(initial.map(fmt));
+            }} />
+        </div>
+      ))}
+      <button className="btn small" disabled={disabled} onClick={apply} title={title}>{applyLabel}</button>
     </div>
   );
 }

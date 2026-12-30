@@ -15,6 +15,10 @@ import {
   modelAddPrimitive, modelDuplicateSelection, modelDeleteSelection, modelSetTool, modelTransformSelection,
   beginModelGesture, endModelGesture, setSceneViewDistance,
   evaluateModelPose, rigParamRows, rigParamChannels, setRigParam, resetRigParams,
+  modelSetEditMode, modelSetMeshSelMode, modelSetMeshTarget, modelSelectMeshVertices, modelSelectMeshFaces,
+  modelClearMeshSelection, modelMoveSelectedVertices, modelDeleteSelectedFaces, modelDuplicateSelectedFaces,
+  modelMirrorSelectedFaces, modelOffsetSelectedUVs, modelScaleSelectedUVs, modelRotateSelectedUVs,
+  modelMoveVertices, modelDeleteFaces, modelDuplicateFaces, modelMirrorFaces, modelOffsetUVs,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
 import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
@@ -24,7 +28,7 @@ import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evalu
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
-import { boneOverlaySegments, createBoneOverlayObject } from '../src/lib/model3d.ts';
+import { boneOverlaySegments, createBoneOverlayObject, createMeshSelectionObject, nearestVertexInFace } from '../src/lib/model3d.ts';
 import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
 import {
   buildModelRequest, isModelRefImage, normalizeFaceLimit, modelReferenceAssets,
@@ -68,7 +72,8 @@ beforeEach(() => {
   mset({
     path: null, format: null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
     past: [], future: [], savedText: '', savedBuffers: [], saveState: 'saved', error: null,
-    sel: [], selJoint: null, tool: 'select', view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
+    sel: [], selJoint: null, tool: 'select', editMode: 'object', meshSelMode: 'face', meshTarget: null, meshVertexSel: [], meshFaceSel: [],
+    view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
     animPath: null, anim: null, animSaved: '', animError: null,
     posed: null, clipId: null, frame: 0, playing: false, params: {},
@@ -775,6 +780,224 @@ describe('3D material and texture editing', () => {
     } finally {
       setModelToast(() => {});
     }
+  });
+});
+
+describe('3D mesh and UV editing', () => {
+  const primTarget = { nodeIndex: 0, primitiveIndex: 0 };
+
+  it('moves vertices and edits UVs through Mesh mode, saves, reloads identical geometry and UVs, and undoes or redoes', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    expect(mget().editMode).toBe('object');
+    modelSetEditMode('mesh');
+    let s = mget();
+    expect(s.editMode).toBe('mesh');
+    expect(s.meshTarget).toEqual(primTarget);
+
+    modelSetMeshSelMode('vertex');
+    expect(mget().meshSelMode).toBe('vertex');
+    modelSelectMeshVertices([0, 1, 2, 3]);
+    expect(mget().meshVertexSel).toEqual([0, 1, 2, 3]);
+    expect(mget().meshFaceSel).toEqual([]);
+    expect(modelMoveSelectedVertices([0, 1, 0])).toBe(true);
+    s = mget();
+    expect(s.saveState).toBe('dirty');
+    expect(s.past.length).toBe(1);
+    expect(s.model.bounds.max[1]).toBeCloseTo(2, 6);
+    expect(s.model.bounds.min[1]).toBeCloseTo(0, 6);
+    expect(validateMesh(s.model).errors).toEqual([]);
+
+    // Undo restores the original bounds and redo puts the moved vertices back.
+    modelUndo();
+    expect(mget().model.bounds.max[1]).toBeCloseTo(1, 6);
+    expect(mget().meshVertexSel).toEqual([0, 1, 2, 3]);
+    modelRedo();
+    expect(mget().model.bounds.max[1]).toBeCloseTo(2, 6);
+
+    modelSetMeshSelMode('face');
+    modelSelectMeshFaces([0, 1]);
+    expect(mget().meshFaceSel).toEqual([0, 1]);
+    expect(mget().meshVertexSel).toEqual([]);
+    expect(modelOffsetSelectedUVs([0.05, 0.05])).toBe(true);
+    expect(modelScaleSelectedUVs([0.5, 0.5])).toBe(true);
+    expect(modelRotateSelectedUVs(90)).toBe(true);
+    s = mget();
+    expect(s.past.length).toBe(4);
+    expect(s.meshFaceSel).toEqual([0, 1]);
+    expect(validateMesh(s.model).errors).toEqual([]);
+    const editedPositions = Array.from(s.model.primitives[0].positions);
+    const editedUVs = Array.from(s.model.primitives[0].uvs);
+    expect(editedUVs[0]).toBeCloseTo(0.8, 5);
+
+    // The last UV edit undoes and redoes as one step.
+    modelUndo();
+    expect(Array.from(mget().model.primitives[0].uvs)).not.toEqual(editedUVs);
+    modelRedo();
+    expect(Array.from(mget().model.primitives[0].uvs)).toEqual(editedUVs);
+
+    await saveModel();
+    expect(writes.at(-1).path).toBe('models/cube.glb');
+    expect(mget().saveState).toBe('saved');
+    const saved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(Array.from(saved.primitives[0].positions)).toEqual(editedPositions);
+    expect(Array.from(saved.primitives[0].uvs)).toEqual(editedUVs);
+    expect(saved.bounds.max[1]).toBeCloseTo(2, 6);
+    expect(validateMesh(saved).errors).toEqual([]);
+
+    // Reopening the saved file shows the same geometry and UVs.
+    expect(await openModel('models/cube.glb')).toBe(true);
+    s = mget();
+    expect(s.editMode).toBe('object');
+    expect(Array.from(s.model.primitives[0].positions)).toEqual(editedPositions);
+    expect(Array.from(s.model.primitives[0].uvs)).toEqual(editedUVs);
+  });
+
+  it('duplicates, mirrors and deletes selected faces as undoable saves', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    modelSetEditMode('mesh');
+    modelSelectMeshFaces([0, 1]);
+
+    expect(modelDuplicateSelectedFaces({ offset: [0, 0, 1] })).toBe(true);
+    let s = mget();
+    expect(s.meshFaceSel).toEqual([12, 13]);
+    expect(s.model.stats.triangles).toBe(14);
+    expect(s.model.bounds.max[2]).toBeCloseTo(1.5, 6);
+    expect(s.past.length).toBe(1);
+    await saveModel();
+    let saved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(saved.stats.triangles).toBe(14);
+    expect(saved.bounds.max[2]).toBeCloseTo(1.5, 6);
+
+    expect(modelDeleteSelectedFaces()).toBe(true);
+    s = mget();
+    expect(s.model.stats.triangles).toBe(12);
+    expect(s.meshFaceSel).toEqual([]);
+    expect(s.past.length).toBe(2);
+    modelUndo();
+    expect(mget().model.stats.triangles).toBe(14);
+    modelRedo();
+    expect(mget().model.stats.triangles).toBe(12);
+    modelUndo();
+
+    // Mirror the +X face across x = 1: the copy lands at x = 1.5 and is selected.
+    modelSelectMeshFaces([4, 5]);
+    expect(modelMirrorSelectedFaces('x', { plane: 1 })).toBe(true);
+    s = mget();
+    expect(s.meshFaceSel).toEqual([14, 15]);
+    expect(s.model.stats.triangles).toBe(16);
+    expect(s.model.bounds.max[0]).toBeCloseTo(1.5, 6);
+    expect(s.model.primitives[0].normals[28 * 3]).toBeCloseTo(-1, 6);
+    await saveModel();
+    saved = loadMesh(new Uint8Array(Buffer.from(writes.at(-1).base64, 'base64')));
+    expect(saved.stats.triangles).toBe(16);
+    expect(saved.bounds.max[0]).toBeCloseTo(1.5, 6);
+
+    modelUndo();
+    expect(mget().model.stats.triangles).toBe(14);
+    expect(mget().model.bounds.max[0]).toBeCloseTo(0.5, 6);
+    expect(mget().meshFaceSel).toEqual([]);
+    modelRedo();
+    s = mget();
+    expect(s.model.stats.triangles).toBe(16);
+    expect(s.model.bounds.max[0]).toBeCloseTo(1.5, 6);
+    expect(s.meshFaceSel).toEqual([]);
+  });
+
+  it('prunes stale selections and rejects invalid indices without committing', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    modelSetEditMode('mesh');
+    expect(modelSetMeshTarget(0, 3)).toBe(false);
+    expect(modelSetMeshTarget(9, 0)).toBe(false);
+    modelSelectMeshFaces([0, 99, -1, 1]);
+    expect(mget().meshFaceSel).toEqual([0, 1]);
+    modelClearMeshSelection();
+    expect(mget().meshFaceSel).toEqual([]);
+    modelSelectMeshFaces([0, 1]);
+    modelDeleteSelectedFaces();
+    const pastAfterDelete = mget().past.length;
+    // Invalid face indices sent straight to the store are rejected without a commit.
+    mset({ meshFaceSel: [99] });
+    const before = mget().doc;
+    expect(modelDeleteSelectedFaces()).toBe(false);
+    expect(mget().doc).toBe(before);
+    expect(mget().past.length).toBe(pastAfterDelete);
+    expect(modelMoveSelectedVertices([1, 0, 0])).toBe(false);
+  });
+
+  it('saves mesh edits to an external .gltf buffer and reloads them', async () => {
+    const { gltf, bin } = cubeExternalGLTF();
+    served.set('assets/robot.gltf', { text: gltf });
+    served.set('assets/cube.bin', { bytes: new Uint8Array(bin) });
+    expect(await openModel('assets/robot.gltf')).toBe(true);
+    modelSetEditMode('mesh');
+    modelSelectMeshVertices([0, 1, 2, 3]);
+    expect(modelMoveSelectedVertices([1, 0, 0])).toBe(true);
+    await saveModel();
+    const gltfWrite = writes.filter((w) => w.path === 'assets/robot.gltf').at(-1);
+    const binWrite = writes.filter((w) => w.path === 'assets/cube.bin').at(-1);
+    expect(gltfWrite).toBeTruthy();
+    expect(binWrite).toBeTruthy();
+    const savedBin = new Uint8Array(Buffer.from(binWrite.base64, 'base64'));
+    const reloaded = loadMesh(gltfWrite.content, { buffers: [savedBin] });
+    expect(reloaded.bounds.max[0]).toBeCloseTo(1.5, 6);
+    expect(validateMesh(reloaded).errors).toEqual([]);
+    expect(await openModel('assets/robot.gltf')).toBe(true);
+    expect(mget().model.bounds.max[0]).toBeCloseTo(1.5, 6);
+  });
+
+  it('highlights selected faces and vertices and picks the nearest vertex of a hit triangle', () => {
+    const model = loadMesh(cubeGLB());
+    const prim = model.primitives[0];
+    // Triangle 0 of the cube uses vertices 0, 1, 2 at (-0.5,0,0.5), (0.5,0,0.5), (0.5,1,0.5).
+    expect(nearestVertexInFace(prim, 0, [0.4, 0.1, 0.5])).toBe(1);
+    expect(nearestVertexInFace(prim, 0, [-0.4, 0.1, 0.5])).toBe(0);
+    expect(nearestVertexInFace(prim, 99, [0, 0, 0])).toBeNull();
+    expect(nearestVertexInFace(prim, null, [0, 0, 0])).toBeNull();
+
+    const overlay = createMeshSelectionObject({ positions: prim.positions, indices: prim.indices, faces: [0], vertices: [1, 2] });
+    expect(overlay).toBeTruthy();
+    expect(overlay.children.some((c) => c.isMesh)).toBe(true);
+    expect(overlay.children.some((c) => c.isLineSegments)).toBe(true);
+    expect(overlay.children.filter((c) => c.isPoints).length).toBe(2);
+    const fill = overlay.children.find((c) => c.isMesh);
+    expect(fill.material.color.getHex()).toBe(0xf59e0b);
+    expect(createMeshSelectionObject({ positions: prim.positions, indices: prim.indices, faces: [], vertices: [] })).toBeNull();
+  });
+
+  it('routes duplicate, delete and escape shortcuts to the mesh selection in Mesh mode', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    modelSetEditMode('mesh');
+    modelSetMeshSelMode('face');
+    modelSelectMeshFaces([0, 1]);
+    const key = (k, extra = {}) => ({ key: k, ...extra });
+
+    expect(handleModelKey(key('d'))).toEqual({ kind: 'duplicate' });
+    expect(mget().model.stats.triangles).toBe(14);
+    expect(mget().meshFaceSel).toEqual([12, 13]);
+    expect(handleModelKey(key('Delete'))).toEqual({ kind: 'delete' });
+    expect(mget().model.stats.triangles).toBe(12);
+    expect(mget().editMode).toBe('mesh');
+
+    modelSelectMeshFaces([0, 1]);
+    expect(handleModelKey(key('Escape'))).toEqual({ kind: 'escape' });
+    expect(mget().meshFaceSel).toEqual([]);
+    expect(mget().editMode).toBe('mesh');
+    expect(mget().sel).toEqual([0]);
+
+    handleModelKey(key('w'));
+    expect(mget().tool).toBe('select');
+  });
+
+  it('exposes the mesh library aliases from the store', () => {
+    expect(modelMoveVertices).toBe(modelMoveSelectedVertices);
+    expect(modelDeleteFaces).toBe(modelDeleteSelectedFaces);
+    expect(modelDuplicateFaces).toBe(modelDuplicateSelectedFaces);
+    expect(modelMirrorFaces).toBe(modelMirrorSelectedFaces);
+    expect(modelOffsetUVs).toBe(modelOffsetSelectedUVs);
   });
 });
 

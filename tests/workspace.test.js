@@ -158,6 +158,18 @@ describe('sample project', () => {
       expect(result.warnings, f).toEqual([]);
     }
   });
+  it('maps an embedded palette texture onto the ledge ninja', () => {
+    const ninja = loadMeshFromFile(path.join(appDir, 'samples', 'neon-rooftop', 'models', 'ledge-ninja.glb'));
+    expect(ninja.images).toHaveLength(1);
+    expect(ninja.images[0].mimeType).toBe('image/png');
+    expect(ninja.images[0].bytes.length).toBeGreaterThan(0);
+    expect(ninja.primitives.length).toBeGreaterThan(0);
+    for (const prim of ninja.primitives) {
+      expect(prim.material?.textured).toBe(true);
+      expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
+      expect(prim.uvs?.length).toBeGreaterThan(0);
+    }
+  });
   it('every scene object points at a sprite that exists, with a real animation tag', async () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');
     for (const f of fs.readdirSync(path.join(dir, 'scenes'))) {

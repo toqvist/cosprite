@@ -417,6 +417,12 @@ export async function importModelFile(file: File) {
   toast(`Imported ${rel}`);
 }
 
+export async function openGeneratedModel(path: string) {
+  if (!/\.(glb|gltf)$/i.test(path)) return;
+  await refreshTree();
+  await openPath(path);
+}
+
 // ---------------------------------------------------------------------------------------
 // View helpers
 

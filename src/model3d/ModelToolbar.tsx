@@ -10,6 +10,7 @@ import { I } from '../components/Icons';
 import { showDialog } from '../components/Menu';
 import { set as setApp } from '../store';
 import { api, isScene3dPath } from '../lib/api';
+import { generateModelDialog } from './GenerateModel';
 
 const VIEWS: { id: ModelView; label: string; title: string }[] = [
   { id: 'persp', label: 'Persp', title: 'Three-quarter view' },
@@ -115,6 +116,7 @@ export function ModelToolbar() {
       <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show bones' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
       <span className="tbar-sep" />
       <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view" aria-label="Fit to view"><I.fit size={16} /></button>
+      <button className="tbar-btn tbar-txt" onClick={() => generateModelDialog()} title="Generate a 3D model from a prompt or project image"><I.sparkle size={15} />Generate</button>
       <button className="tbar-ai" onClick={ask} title="Ask the agent to edit or inspect this model (⌘K)"><I.sparkle size={15} />Ask</button>
     </div>
   );

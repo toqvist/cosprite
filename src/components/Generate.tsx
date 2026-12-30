@@ -1,11 +1,11 @@
 // AI generation in the app. Generating happens in the chat: the agent runs `sprite gen …`, with the
 // sprite settings picked here. This file also holds the provider keys dialog and sheet/video import,
 // which run on the local server with progress on the event socket.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { showDialog } from './Menu';
 import { get, set, refreshTree, openSprite, toast } from '../store';
-import { api, onEvent } from '../lib/api';
+import { api, onEvent, type ModelProviderInfo } from '../lib/api';
 import { uid } from '../../shared/spritefmt.js';
 import { I } from './Icons';
 import { MODES, useSpriteSettings, setSpriteSettings, type GenMode, type SpriteSettings } from '../spriteSettings';
@@ -13,10 +13,8 @@ export { useSpriteSettings, setSpriteSettings, spriteSettingsContext, spriteSett
 
 interface ProviderRow { cli?: boolean; id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; models: { image: string; edit: string; video: string | null } }
 interface ProviderInfo { providers: ProviderRow[]; defaults: { image: string | null; video: string | null }; configFile: string; ffmpeg: boolean }
-interface ModelProviderRow { id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; model: string }
-interface ModelProviderInfo { providers: ModelProviderRow[]; defaults: { model: string | null }; configFile: string }
 const loadProviders = () => fetch('/api/gen/providers').then((r) => r.json() as Promise<ProviderInfo>);
-const loadModelProviders = () => fetch('/api/gen/model-providers').then((r) => r.json() as Promise<ModelProviderInfo>);
+const loadModelProviders = () => api.modelProviders();
 
 // ---------------------------------------------------------------------------------------
 // Jobs: generations take from seconds to minutes, so they run in the background with a status pill.
@@ -152,19 +150,27 @@ function SettingsBody({ info, close }: { info: ProviderInfo | null; close: () =>
 // ---------------------------------------------------------------------------------------
 // Providers
 
-export function providersDialog(message = '') {
-  return showDialog((close) => <Providers message={message} close={close} />);
+export function providersDialog(message = '', opts: { section?: 'model3d' } = {}) {
+  return showDialog((close) => <Providers message={message} close={close} focus3d={opts.section === 'model3d'} />);
 }
 
-function Providers({ message, close }: { message: string; close: () => void }) {
+export function modelProvidersDialog(message = '') {
+  return providersDialog(message, { section: 'model3d' });
+}
+
+function Providers({ message, close, focus3d }: { message: string; close: () => void; focus3d?: boolean }) {
   const [info, setInfo] = useState<ProviderInfo | null>(null);
   const [mInfo, setMInfo] = useState<ModelProviderInfo | null>(null);
   const [edit, setEdit] = useState<Record<string, { key?: string; image?: string; edit?: string; video?: string }>>({});
   const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string }>>({});
+  const ref3d = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     loadProviders().then(setInfo).catch((e) => toast(e.message));
     loadModelProviders().then(setMInfo).catch((e) => toast(e.message));
   }, []);
+  useEffect(() => {
+    if (focus3d && mInfo) ref3d.current?.scrollIntoView({ block: 'start' });
+  }, [focus3d, mInfo]);
   if (!info || !mInfo) return <div><h2>Image, video & 3D providers</h2><p className="muted">Loading…</p></div>;
   const field = (id: string, k: 'key' | 'image' | 'edit' | 'video', v: string) => setEdit({ ...edit, [id]: { ...edit[id], [k]: v } });
   const mField = (id: string, k: 'key' | 'model', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
@@ -211,7 +217,7 @@ function Providers({ message, close }: { message: string; close: () => void }) {
           </div>}
         </div>
       ))}
-      <h2>3D model providers</h2>
+      <h2 ref={ref3d}>3D model providers</h2>
       <p className="faint">Text or image to a GLB through your own Tripo key. Each generation spends your Tripo credits (about 30–40 for the default H3.5 model).</p>
       {mInfo.providers.map((p) => (
         <div key={p.id} className={'prov ' + (p.configured ? 'on' : '')}>

@@ -36,6 +36,21 @@ export interface TreeNode { name: string; path: string; type: 'dir' | 'file'; ki
 export interface EngineDef { name: string; blurb: string; folders: Record<string, string>; extra: string[]; notes: string }
 export interface ProjectInfo { path: string; name: string; engine: string; layout?: EngineDef }
 export interface ProviderInfo { id: string; name: string; path: string | null; version: string | null; available: boolean }
+export interface ModelProviderRow { id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; model: string }
+export interface ModelProviderInfo { providers: ModelProviderRow[]; defaults: { model: string | null }; configFile: string }
+export interface ModelCheckIssue { code?: string; path?: string; message?: string; count?: number }
+export interface ModelGenResult {
+  path: string;
+  source?: string;
+  raw?: string;
+  provider?: string;
+  model?: string;
+  size?: number;
+  triangles?: number;
+  bounds?: { min: number[]; max: number[]; size: number[] };
+  checks?: { ok: boolean; errors?: Array<string | ModelCheckIssue>; warnings?: Array<string | ModelCheckIssue> };
+  [key: string]: any;
+}
 
 async function j<T>(res: Response): Promise<T> {
   if (!res.ok) { let m = res.statusText; try { m = (await res.json()).error || m; } catch {} throw new Error(m); }
@@ -46,6 +61,8 @@ export const api = {
   info: () => fetch('/api/info').then((r) => j<{ workspace: string; workspaceName: string; project: ProjectInfo; appDir: string; pty: boolean; host: { platform: string } }>(r)),
   projects: () => fetch('/api/projects').then((r) => j<{ current: ProjectInfo; projects: ProjectInfo[]; engines: Record<string, EngineDef>; defaultParent: string; home: string }>(r)),
   post: <T = any>(url: string, body: object) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => j<T>(r)),
+  modelProviders: () => fetch('/api/gen/model-providers').then((r) => j<ModelProviderInfo>(r)),
+  generateModel: (body: object) => fetch('/api/gen/model', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => j<ModelGenResult>(r)),
   agents: (refresh = false) => fetch('/api/agents' + (refresh ? '?refresh=1' : '')).then((r) => j<Record<string, ProviderInfo>>(r)),
   history: () => fetch('/api/history').then((r) => j<{ id: string; title: string; turns: number; updatedAt: number }[]>(r)),
   session: (id: string) => fetch('/api/history/' + encodeURIComponent(id)).then((r) => j<{ id: string; items: any[] }>(r)),

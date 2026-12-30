@@ -8,11 +8,11 @@ import {
 } from '../mesh/gltf.js';
 import { meshBounds } from '../mesh/model.js';
 import { parseRig3d, jointBind, Rig3dError } from './model.js';
-import { sampleClip, findClip, parseJointTarget, JOINT_PROPS } from './clips.js';
+import { sampleClip, findClip, parseJointTarget, parseTarget, applyDrivers, JOINT_PROPS } from './clips.js';
 import {
   quatMul, quatConj, quatNormalize, quatFromUnitVectors, quatSlerp, quatRotate,
-  quatFromEulerDeg, eulerDegFromQuat, dot3, sub3, len3, normalize3, dist3,
-  add3, scale3, clean,
+  quatFromEulerDeg, eulerDegFromQuat, dot3, sub3, len3, normalize3, dist3, cross3,
+  add3, scale3, clean, DEG,
 } from './math.js';
 
 const identityQuat = () => [0, 0, 0, 1];
@@ -94,6 +94,194 @@ function recomputeFK(ctx, locals) {
 }
 
 const worldPos = (world, id) => [world[id][12], world[id][13], world[id][14]];
+
+function quatFromAxisAngleDeg(axis, deg) {
+  const half = (deg * Math.PI / 180) / 2, s = Math.sin(half);
+  return quatNormalize([axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(half)]);
+}
+
+/** World-space axis-angle difference (degrees vector) that turns `from` into `to`. */
+function quatErrorDeg(from, to) {
+  let rel = quatMul(to, quatConj(from));
+  if (rel[3] < 0) rel = [-rel[0], -rel[1], -rel[2], -rel[3]];
+  const w = clamp(rel[3], -1, 1);
+  const s = Math.sqrt(Math.max(0, 1 - w * w));
+  if (s < 1e-9) return [0, 0, 0];
+  const deg = 2 * Math.acos(w) * 180 / Math.PI;
+  return [rel[0] / s * deg, rel[1] / s * deg, rel[2] / s * deg];
+}
+
+/** Fresh spring simulation state; pass the same object frame after frame. */
+export function createPhysicsState() { return { joints: {}, fresh: true }; }
+
+/**
+ * Advance 3D joint springs by one frame. Each joint's world orientation chases the animated
+ * target (parent world orientation * local target) with a damped angular spring, pushed by the
+ * pivot's linear acceleration (inertia) and world gravity. Fixed substeps keep it deterministic.
+ */
+export function stepSprings(ctx, locals, worldIn, worldQuatIn, state, dt, recompute) {
+  let world = worldIn, worldQuat = worldQuatIn;
+  const springs = Array.isArray(ctx.rig.springs) ? ctx.rig.springs : [];
+  if (!springs.length) return { world, worldQuat };
+  if (!state || typeof state !== 'object') state = createPhysicsState();
+  if (!state.joints) state.joints = {};
+  const fresh = !!state.fresh;
+  const substeps = 4;
+  const h = (dt > 1e-9 ? dt : 1 / 24) / substeps;
+  for (const sp of springs) {
+    if (!sp || !sp.id) continue;
+    const jointIds = sp.joints ?? sp.bones ?? [];
+    if (!Array.isArray(jointIds) || !jointIds.length) continue;
+    const k = sp.stiffness ?? 150, c = sp.damping ?? 10, g = sp.gravity ?? 0;
+    const inert = sp.inertia ?? 1, mix = sp.mix ?? 1, limit = sp.limit ?? 80;
+    if (!(mix > 0)) continue;
+    for (const id of jointIds) {
+      if (!ctx.byId.has(id) || !locals[id] || !world[id]) continue;
+      const parentId = ctx.byId.get(id).parent;
+      const parentQ = parentId && worldQuat[parentId] ? worldQuat[parentId] : identityQuat();
+      const targetLocal = locals[id].r;
+      const qT = quatNormalize(quatMul(parentQ, targetLocal));
+      const pivot = worldPos(world, id);
+      let st = state.joints[id];
+      if (!st) st = state.joints[id] = { q: qT.slice(), omega: [0, 0, 0], pivot: pivot.slice(), vel: [0, 0, 0] };
+      const safeDt = dt > 1e-9 ? dt : 1 / 24;
+      const vel = [(pivot[0] - st.pivot[0]) / safeDt, (pivot[1] - st.pivot[1]) / safeDt, (pivot[2] - st.pivot[2]) / safeDt];
+      const acc = fresh ? [0, 0, 0] : [(vel[0] - st.vel[0]) / safeDt, (vel[1] - st.vel[1]) / safeDt, (vel[2] - st.vel[2]) / safeDt];
+      st.pivot = pivot.slice();
+      st.vel = vel;
+      if (fresh) { st.q = qT.slice(); st.omega = [0, 0, 0]; }
+      const worldQ = worldQuat[id] || qT;
+      const dir = quatRotate(worldQ, [0, 1, 0]);
+      const len = Math.max(0.05, (ctx.byId.get(id).length ?? 0.2) * 0.5);
+      const r = scale3(dir, len);
+      const gVec = [0, -g, 0];
+      for (let s = 0; s < substeps; s++) {
+        const err = quatErrorDeg(st.q, qT);
+        const alpha = [k * err[0] - c * st.omega[0], k * err[1] - c * st.omega[1], k * err[2] - c * st.omega[2]];
+        if (inert && (acc[0] || acc[1] || acc[2])) {
+          const cr = cross3(r, acc);
+          const f = -inert / (len * len * DEG);
+          alpha[0] += cr[0] * f; alpha[1] += cr[1] * f; alpha[2] += cr[2] * f;
+        }
+        if (g) {
+          const cr = cross3(r, gVec);
+          const f = 1 / (len * len * DEG);
+          alpha[0] += cr[0] * f; alpha[1] += cr[1] * f; alpha[2] += cr[2] * f;
+        }
+        st.omega = [st.omega[0] + alpha[0] * h, st.omega[1] + alpha[1] * h, st.omega[2] + alpha[2] * h];
+        const delta = scale3(st.omega, h);
+        const mag = len3(delta);
+        if (mag > 1e-12) st.q = quatNormalize(quatMul(quatFromAxisAngleDeg(scale3(delta, 1 / mag), mag), st.q));
+        const lag = quatErrorDeg(st.q, qT);
+        const lagMag = len3(lag);
+        if (limit > 0 && lagMag > limit) {
+          st.q = quatNormalize(quatMul(quatFromAxisAngleDeg(scale3(lag, 1 / lagMag), lagMag - limit), st.q));
+          st.omega = st.omega.map((v) => v * 0.3);
+        }
+      }
+      const localSim = quatNormalize(quatMul(quatConj(parentQ), st.q));
+      locals[id].r = mix >= 1 ? localSim : quatSlerp(targetLocal, localSim, mix);
+      const latest = recompute();
+      world = latest.world; worldQuat = latest.worldQuat;
+    }
+  }
+  state.fresh = false;
+  return { world, worldQuat };
+}
+
+function resolveNodeToken(model, ref) {
+  if (Number.isInteger(ref)) return ref;
+  const s = String(ref ?? '');
+  const nodes = model?.nodes || [];
+  if (/^\d+$/.test(s)) { const i = Number(s); if (i >= 0 && i < nodes.length) return i; }
+  const byName = nodes.findIndex((n) => n && n.name === s);
+  return byName;
+}
+
+function resolveShapeWeights(ctx, channels) {
+  const defs = Array.isArray(ctx.rig.shapes) ? ctx.rig.shapes : [];
+  const weights = new Map();
+  if (!defs.length) return [];
+  for (const [target, v] of Object.entries(channels)) {
+    if (typeof v !== 'number') continue;
+    const t = parseTarget(target);
+    if (!t || t.kind !== 'shape') continue;
+    const nodeIndex = resolveNodeToken(ctx.model, t.node);
+    const di = defs.findIndex((s) => s && s.name === t.name && (
+      (nodeIndex >= 0 && resolveNodeToken(ctx.model, s.node) === nodeIndex) || String(s.node) === String(t.node)
+    ));
+    if (di >= 0) weights.set(di, (weights.get(di) || 0) + v);
+  }
+  return [...weights.entries()].map(([index, weight]) => ({ def: defs[index], weight }));
+}
+
+function nodeSubtree(ctx, root) {
+  const out = new Set([root]);
+  const nodes = ctx.model?.nodes || [];
+  const rawNodes = ctx.model?.json?.nodes || [];
+  const stack = [root];
+  while (stack.length) {
+    const i = stack.pop();
+    const raw = rawNodes[i];
+    const kids = raw?.children || nodes.filter((n) => n.parent === i).map((n) => n.index);
+    for (const k of kids) {
+      if (!out.has(k)) { out.add(k); stack.push(k); }
+    }
+  }
+  return out;
+}
+
+function resolveSwitchState(ctx, channels) {
+  const summary = {}, hidden = new Set();
+  const sws = Array.isArray(ctx.rig.switches) ? ctx.rig.switches : [];
+  if (!sws.length) return { summary, hidden };
+  const raw = {};
+  for (const [target, v] of Object.entries(channels)) {
+    const t = parseTarget(target);
+    if (t && t.kind === 'switch') raw[t.id] = v;
+  }
+  const nodes = ctx.model?.nodes || [];
+  const rawNodes = ctx.model?.json?.nodes || [];
+  for (const sw of sws) {
+    if (!sw || !sw.id) continue;
+    const nodeIndex = resolveNodeToken(ctx.model, sw.node);
+    const variants = {};
+    if (sw.variants && typeof sw.variants === 'object' && !Array.isArray(sw.variants)) {
+      for (const [name, ref] of Object.entries(sw.variants)) {
+        const vi = resolveNodeToken(ctx.model, ref);
+        if (vi >= 0) variants[name] = vi;
+      }
+    } else if (nodeIndex >= 0) {
+      const rawKids = rawNodes[nodeIndex]?.children;
+      const childIdxs = Array.isArray(rawKids) ? rawKids : nodes.filter((n) => n.parent === nodeIndex).map((n) => n.index);
+      childIdxs.forEach((ci, idx) => {
+        const name = nodes[ci]?.name || rawNodes[ci]?.name || `variant_${idx}`;
+        variants[name] = ci;
+      });
+    }
+    const names = Object.keys(variants);
+    if (!names.length) continue;
+    let active;
+    if (raw[sw.id] !== undefined) active = raw[sw.id];
+    else {
+      for (const [k, v] of Object.entries(raw)) {
+        if (k === String(sw.node) || (nodeIndex >= 0 && nodes[nodeIndex]?.name === k)) { active = v; break; }
+      }
+    }
+    if (active === undefined) active = sw.active ?? names[0];
+    if (typeof active === 'number' && names[active] !== undefined) active = names[active];
+    const activeName = String(active);
+    if (!names.includes(activeName)) {
+      const fallback = typeof sw.active === 'string' && names.includes(sw.active) ? sw.active : names[0];
+      summary[sw.id] = fallback;
+      for (const [name, vi] of Object.entries(variants)) if (name !== fallback) for (const h of nodeSubtree(ctx, vi)) hidden.add(h);
+      continue;
+    }
+    summary[sw.id] = activeName;
+    for (const [name, vi] of Object.entries(variants)) if (name !== activeName) for (const h of nodeSubtree(ctx, vi)) hidden.add(h);
+  }
+  return { summary, hidden };
+}
 
 function tipPoint(ctx, world, ik) {
   const bones = ik.joints || ik.bones;
@@ -447,10 +635,12 @@ function applyTransform(ctx, locals, pose, c, recompute) {
 }
 
 /** Pose the model's primitives from prepared joint locals and world matrices. */
-export function poseModel(ctx, world) {
+export function poseModel(ctx, world, poseOpts = {}) {
   const model = ctx.model;
   const nodes = model.nodes || [];
   const rawNodes = model.json?.nodes || [];
+  const hiddenNodes = poseOpts.hiddenNodes || new Set();
+  const activeShapes = poseOpts.shapeWeights || [];
   const nodeWorlds = new Array(nodes.length).fill(null);
   const visiting = new Set();
   const nodeWorld = (i) => {
@@ -470,10 +660,50 @@ export function poseModel(ctx, world) {
   };
   for (let i = 0; i < nodes.length; i++) nodeWorld(i);
 
-  const primitives = (model.primitives || []).map((prim) => {
-    const localPos = prim.localPositions || prim.positions;
+  const deltaByNode = new Map();
+  for (const { def, weight } of activeShapes) {
+    if (!def || !weight) continue;
+    const nodeIndex = resolveNodeToken(model, def.node);
+    if (nodeIndex < 0) continue;
+    let map = deltaByNode.get(nodeIndex);
+    if (!map) { map = new Map(); deltaByNode.set(nodeIndex, map); }
+    for (const d of def.deltas || []) {
+      if (!Array.isArray(d) || d.length < 4 || !Number.isInteger(d[0]) || d[0] < 0) continue;
+      const cur = map.get(d[0]) || [0, 0, 0];
+      cur[0] += d[1] * weight; cur[1] += d[2] * weight; cur[2] += d[3] * weight;
+      map.set(d[0], cur);
+    }
+  }
+  const nodeVertexCursor = new Map();
+  const primOffsets = (model.primitives || []).map((prim) => {
+    const offset = nodeVertexCursor.get(prim.nodeIndex) || 0;
+    const count = Math.floor((prim.localPositions || prim.positions || []).length / 3);
+    nodeVertexCursor.set(prim.nodeIndex, offset + count);
+    return { offset, count };
+  });
+  const rawPrims = model.primitives || [];
+  const primitives = [];
+  for (let pi = 0; pi < rawPrims.length; pi++) {
+    const prim = rawPrims[pi];
+    if (hiddenNodes.has(prim.nodeIndex)) continue;
+    const localBase = prim.localPositions || prim.positions;
     const localNrm = prim.localNormals || prim.normals || null;
-    const count = Math.floor(localPos.length / 3);
+    const count = Math.floor(localBase.length / 3);
+    let localPos = localBase;
+    const deltaMap = deltaByNode.get(prim.nodeIndex);
+    if (deltaMap && deltaMap.size) {
+      const { offset: vbase } = primOffsets[pi];
+      let touched = false;
+      for (const vi of deltaMap.keys()) if (vi >= vbase && vi < vbase + count) { touched = true; break; }
+      if (touched) {
+        localPos = new Float64Array(localBase);
+        for (const [vi, d] of deltaMap) {
+          if (vi < vbase || vi >= vbase + count) continue;
+          const k = (vi - vbase) * 3;
+          localPos[k] += d[0]; localPos[k + 1] += d[1]; localPos[k + 2] += d[2];
+        }
+      }
+    }
     const positions = new Float64Array(count * 3);
     const normals = localNrm ? new Float64Array(count * 3) : null;
     if (prim.skinned && prim.skin) {
@@ -519,13 +749,14 @@ export function poseModel(ctx, world) {
         }
       }
     }
-    return { ...prim, positions, normals };
-  });
+    primitives.push({ ...prim, positions, normals });
+  }
   return { ...model, primitives, bounds: meshBounds(primitives), posed: true };
 }
 
 /** Evaluate one pose from channel values. Returns joints, IK reports and the posed model. */
-export function evaluatePose(ctx, channels = {}, opts = {}) {
+export function evaluatePose(ctx, channelsIn = {}, opts = {}) {
+  const { channels, params } = applyDrivers(ctx.rig, channelsIn || {});
   const locals = localsFromChannels(ctx, channels);
   const pose = { world: null, worldQuat: null };
   const recompute = () => {
@@ -558,7 +789,18 @@ export function evaluatePose(ctx, channels = {}, opts = {}) {
     else if (c.type === 'transform') applyTransform(ctx, locals, pose, c, recompute);
     recompute();
   }
-  const { world, worldQuat } = pose;
+  let { world, worldQuat } = pose;
+  if (Array.isArray(ctx.rig.springs) && ctx.rig.springs.length) {
+    const physics = opts.physics || createPhysicsState();
+    const dt = opts.dt ?? 1 / (opts.fps ?? 24);
+    const latest = stepSprings(ctx, locals, world, worldQuat, physics, dt, () => recompute());
+    world = latest.world;
+    worldQuat = latest.worldQuat;
+  }
+  const shapeList = resolveShapeWeights(ctx, channels);
+  const { summary: switches, hidden } = resolveSwitchState(ctx, channels);
+  const shapes = {};
+  for (const { def, weight } of shapeList) shapes[`${resolveNodeToken(ctx.model, def.node)}.${def.name}`] = clean(weight, 9);
   const joints = {};
   for (const id of ctx.order) {
     const l = locals[id];
@@ -575,7 +817,10 @@ export function evaluatePose(ctx, channels = {}, opts = {}) {
       worldPos: worldPos(world, id).map((v) => clean(v, 9)),
     };
   }
-  return { channels, locals, world, worldQuat, joints, ik, model: opts.mesh === false ? null : poseModel(ctx, world) };
+  return {
+    channels, locals, world, worldQuat, joints, ik, params, shapes, switches,
+    model: opts.mesh === false ? null : poseModel(ctx, world, { hiddenNodes: hidden, shapeWeights: shapeList }),
+  };
 }
 
 /**
@@ -589,8 +834,31 @@ export function evaluateFrame(model, rig, anim, clipRef, frame = 0, opts = {}) {
   else if (anim && opts.firstClip !== false) clip = (anim.clips || [])[0] || null;
   if (typeof clipRef === 'string' && !clip) throw new Rig3dError('unknown-clip', `no clip "${clipRef}"`);
   const fps = clip?.fps ?? anim?.fps ?? 24;
-  const channels = opts.channels ?? (clip ? sampleClip(clip, frame, { fps, wrap: opts.wrap }) : {});
-  const pose = evaluatePose(ctx, channels);
+  const hasSprings = Array.isArray(ctx.rig.springs) && ctx.rig.springs.length > 0;
+  if (!hasSprings) {
+    const channels = opts.channels ?? (clip ? sampleClip(clip, frame, { fps, wrap: opts.wrap }) : {});
+    const pose = evaluatePose(ctx, channels, { ...opts, fps });
+    return { ...pose, ctx, clip, frame, fps };
+  }
+  // Springs depend on the path from the resting pose, so a random-access frame is simulated
+  // sequentially (with loop pre-roll) unless a caller passes a persistent physics state.
+  const physics = opts.physics || createPhysicsState();
+  let channels = opts.channels;
+  let pose;
+  if (opts.channels || opts.physics || !clip) {
+    channels ??= clip ? sampleClip(clip, frame, { fps, wrap: opts.wrap }) : {};
+    pose = evaluatePose(ctx, channels, { ...opts, physics, fps, dt: 1 / fps });
+  } else {
+    const pre = opts.preroll ?? (clip.loop ? Math.ceil(clip.length || 0) : 0);
+    for (let f = -pre; f <= frame; f++) {
+      channels = sampleClip(clip, f, { fps, wrap: opts.wrap });
+      pose = evaluatePose(ctx, channels, { ...opts, physics, fps, dt: 1 / fps });
+    }
+    if (!pose) {
+      channels = sampleClip(clip, frame, { fps, wrap: opts.wrap });
+      pose = evaluatePose(ctx, channels, { ...opts, physics, fps, dt: 1 / fps });
+    }
+  }
   return { ...pose, ctx, clip, frame, fps };
 }
 
@@ -614,4 +882,4 @@ export function channelMap(overlay = {}) {
   return out;
 }
 
-export { parseJointTarget, JOINT_PROPS };
+export { parseTarget, parseJointTarget, JOINT_PROPS };

@@ -3,6 +3,8 @@
 // The glTF file remains the source of mesh geometry, materials, skin weights (JOINTS_0/WEIGHTS_0)
 // and inverse bind matrices. This sidecar names the joints, their parent chain and roles, and adds
 // IK, constraints and controls. Format: cosprite/rig3d@1.
+import { parseTarget } from './clips.js';
+
 export const RIG3D_FORMAT = 'cosprite/rig3d@1';
 export const JOINT_CHANNELS = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
 export const CONSTRAINT_TYPES = ['aim', 'limit', 'copy', 'transform'];
@@ -78,6 +80,10 @@ function orderedRig(doc) {
   if (Array.isArray(doc.ik) && doc.ik.length) out.ik = doc.ik;
   if (Array.isArray(doc.constraints) && doc.constraints.length) out.constraints = doc.constraints;
   if (Array.isArray(doc.controls) && doc.controls.length) out.controls = doc.controls;
+  if (Array.isArray(doc.springs) && doc.springs.length) out.springs = doc.springs;
+  if (Array.isArray(doc.params) && doc.params.length) out.params = doc.params;
+  if (Array.isArray(doc.shapes) && doc.shapes.length) out.shapes = doc.shapes;
+  if (Array.isArray(doc.switches) && doc.switches.length) out.switches = doc.switches;
   if (doc.meta && Object.keys(doc.meta).length) out.meta = doc.meta;
   return out;
 }
@@ -99,6 +105,24 @@ export function jointBind(joint, node = null) {
   const r = isQuat(b.r) ? [...b.r] : node && isQuat(node.rotation) ? [...node.rotation] : [0, 0, 0, 1];
   const s = isVec(b.s, 3) ? [...b.s] : node && isVec(node.scale, 3) ? [...node.scale] : [1, 1, 1];
   return { t, r, s };
+}
+
+function resolveModelNodeRef(model, ref) {
+  if (Number.isInteger(ref)) {
+    if (ref < 0) return -1;
+    const nodes = model?.nodes;
+    if (Array.isArray(nodes) && ref >= nodes.length) return -1;
+    return ref;
+  }
+  if (typeof ref !== 'string' || !ref.trim()) return -1;
+  const nodes = model?.nodes;
+  if (Array.isArray(nodes)) {
+    const byName = nodes.findIndex((n) => n && n.name === ref);
+    if (byName >= 0) return byName;
+    if (/^\d+$/.test(ref)) { const i = Number(ref); if (i >= 0 && i < nodes.length) return i; }
+    return -1;
+  }
+  return /^\d+$/.test(ref) ? Number(ref) : null;
 }
 
 function roleIds(value) {
@@ -258,6 +282,178 @@ export function validateRig3d(rigInput, { model = null } = {}) {
     for (const id of list) if (!ids.has(id)) err('control-joint', path, `control "${c.id}" uses unknown joint "${id}"`);
   });
 
+  const shapeRefs = new Set();
+  if (rig.shapes !== undefined) {
+    if (!Array.isArray(rig.shapes)) err('bad-shapes', 'shapes', 'shapes must be an array');
+    else rig.shapes.forEach((s, i) => {
+      const path = `shapes[${i}]`;
+      if (!s || typeof s !== 'object' || Array.isArray(s)) { err('bad-shape', path, 'shape must be an object'); return; }
+      const label = s.name ?? i;
+      if (typeof s.name !== 'string' || !s.name.trim()) err('bad-shape-name', path, `shape "${label}" needs a non-empty name`);
+      let nodeIndex = null;
+      if (typeof s.node !== 'string' && !Number.isInteger(s.node)) err('shape-node', path, `shape "${label}" needs a glTF node index or name`);
+      else {
+        const resolved = resolveModelNodeRef(model, s.node);
+        if (resolved === -1) err('shape-node', path, `shape "${label}" references unknown glTF node ${JSON.stringify(s.node)}`);
+        else nodeIndex = resolved;
+      }
+      if (nodeIndex != null) {
+        const key = `${nodeIndex}.${s.name}`;
+        if (shapeRefs.has(key)) err('duplicate-shape', path, `duplicate shape "${key}"`);
+        else shapeRefs.add(key);
+      }
+      if (!Array.isArray(s.deltas)) { err('bad-shape', path, `shape "${label}" needs a deltas array`); return; }
+      let vertexCount = null;
+      if (nodeIndex != null && Array.isArray(model?.primitives)) {
+        vertexCount = 0;
+        for (const p of model.primitives) if (p.nodeIndex === nodeIndex) vertexCount += Math.floor((p.localPositions || p.positions || []).length / 3);
+      }
+      s.deltas.forEach((d, di) => {
+        const dp = `${path}.deltas[${di}]`;
+        if (!Array.isArray(d) || d.length !== 4) { err('bad-shape-delta', dp, 'delta must be [vertexIndex, dx, dy, dz]'); return; }
+        if (!Number.isInteger(d[0]) || d[0] < 0) err('shape-vertex', dp, 'vertex index must be a non-negative integer');
+        else if (vertexCount != null && vertexCount > 0 && d[0] >= vertexCount) err('shape-vertex', dp, `vertex ${d[0]} is out of range (node has ${vertexCount} vertices)`);
+        if (!isNum(d[1]) || !isNum(d[2]) || !isNum(d[3])) err('bad-shape-delta', dp, 'delta offsets must be finite numbers');
+      });
+    });
+  }
+
+  const switchIds = new Set();
+  if (rig.switches !== undefined) {
+    if (!Array.isArray(rig.switches)) err('bad-switches', 'switches', 'switches must be an array');
+    else rig.switches.forEach((sw, i) => {
+      const path = `switches[${i}]`;
+      if (!sw || typeof sw !== 'object' || Array.isArray(sw)) { err('bad-switch', path, 'switch must be an object'); return; }
+      const label = sw.id ?? i;
+      if (typeof sw.id !== 'string' || !sw.id.trim()) err('bad-switch-id', path, `switch "${label}" needs a non-empty id`);
+      else if (switchIds.has(sw.id)) err('duplicate-switch', path, `duplicate switch id "${sw.id}"`);
+      else switchIds.add(sw.id);
+      const resolved = sw.node == null ? -1 : resolveModelNodeRef(model, sw.node);
+      if (resolved === -1) err('switch-node', path, `switch "${label}" references unknown glTF node ${JSON.stringify(sw.node ?? null)}`);
+      if (sw.variants != null) {
+        if (typeof sw.variants !== 'object' || Array.isArray(sw.variants)) err('bad-switch', path, `switch "${label}" variants must be an object mapping names to nodes`);
+        else {
+          const names = Object.keys(sw.variants);
+          if (!names.length) err('bad-switch', path, `switch "${label}" needs at least one variant`);
+          for (const [name, vref] of Object.entries(sw.variants)) {
+            if (resolveModelNodeRef(model, vref) === -1) err('switch-node', `${path}.variants.${name}`, `switch "${label}" variant "${name}" references unknown glTF node ${JSON.stringify(vref)}`);
+          }
+          if (sw.active != null && (typeof sw.active !== 'string' || !names.includes(sw.active))) {
+            err('switch-active', path, `switch "${label}" active "${sw.active}" is not one of ${names.join(', ')}`);
+          }
+        }
+      } else {
+        if (sw.active != null && typeof sw.active !== 'string') err('switch-active', path, `switch "${label}" active must be a string`);
+        if (resolved >= 0 && Array.isArray(model?.nodes)) {
+          const rawNode = model.json?.nodes?.[resolved] ?? model.nodes[resolved];
+          const rawKids = rawNode?.children;
+          const hasKids = (Array.isArray(rawKids) && rawKids.length > 0) || model.nodes.some((n) => n && n.parent === resolved);
+          if (!hasKids) err('switch-node', path, `switch "${label}" node has no child nodes to switch between`);
+        }
+      }
+    });
+  }
+
+  const shapeMatchesTarget = (t) => {
+    if (!Array.isArray(rig.shapes)) return false;
+    // Without the mesh, match the shape name alone.
+    if (!model) return rig.shapes.some((s) => s && s.name === t.name);
+    const resolved = resolveModelNodeRef(model, t.node);
+    return rig.shapes.some((s) => s && s.name === t.name && (
+      (resolved != null && resolved !== -1 && resolveModelNodeRef(model, s.node) === resolved) ||
+      String(s.node) === String(t.node)
+    ));
+  };
+  const switchMatchesTarget = (t) => Array.isArray(rig.switches) && rig.switches.some((sw) => sw && (
+    sw.id === t.id || String(sw.node) === String(t.id) ||
+    (Array.isArray(model?.nodes) && sw.node != null && model.nodes[sw.node]?.name === t.id)
+  ));
+
+  const paramIds = new Set();
+  if (rig.params !== undefined) {
+    if (!Array.isArray(rig.params)) err('bad-params', 'params', 'params must be an array');
+    else {
+      for (const p of rig.params) if (p && typeof p === 'object' && typeof p.id === 'string' && p.id.trim()) {
+        if (paramIds.has(p.id)) err('duplicate-param', `params[${rig.params.indexOf(p)}]`, `duplicate parameter id "${p.id}"`);
+        paramIds.add(p.id);
+      }
+      rig.params.forEach((p, i) => {
+        const path = `params[${i}]`;
+        if (!p || typeof p !== 'object' || Array.isArray(p)) { err('bad-param', path, 'parameter must be an object'); return; }
+        const label = p.id ?? i;
+        if (typeof p.id !== 'string' || !p.id.trim()) err('bad-param-id', path, `parameter "${label}" needs a non-empty id`);
+        const min = p.min ?? -1, max = p.max ?? 1;
+        if (!isNum(min)) err('bad-param-range', path, `parameter "${label}" min must be a finite number`);
+        if (!isNum(max)) err('bad-param-range', path, `parameter "${label}" max must be a finite number`);
+        const rangeOk = isNum(min) && isNum(max);
+        if (rangeOk && min > max) err('param-range', path, `parameter "${label}" min ${min} is greater than max ${max}`);
+        const def = p.default ?? (isNum(min) && isNum(max) ? Math.max(Math.min(min, max), Math.min(Math.max(min, max), 0)) : 0);
+        if (!isNum(def)) err('bad-param-default', path, `parameter "${label}" default must be a finite number`);
+        else if (rangeOk && min <= max && (def < min || def > max)) err('param-default', path, `parameter "${label}" default ${def} is outside ${min}..${max}`);
+        if (p.step != null && (!isNum(p.step) || p.step <= 0)) err('bad-param-step', path, `parameter "${label}" step must be a positive number`);
+        if (p.drive != null) {
+          if (!Array.isArray(p.drive)) err('bad-drive', path, `parameter "${label}" drive must be an array`);
+          else p.drive.forEach((d, di) => {
+            const dp = `${path}.drive[${di}]`;
+            if (!d || typeof d !== 'object' || Array.isArray(d)) { err('bad-drive', dp, 'drive entry must be an object'); return; }
+            const t = parseTarget(d.target);
+            if (!t) { err('bad-drive-target', dp, `bad drive target "${d.target}"`); return; }
+            if (t.kind === 'joint') {
+              if (!ids.has(t.joint)) err('drive-target-unknown', dp, `drive target "${d.target}" references unknown joint "${t.joint}"`);
+            } else if (t.kind === 'param') {
+              if (!paramIds.has(t.id)) err('drive-target-unknown', dp, `drive target "${d.target}" references unknown parameter "${t.id}"`);
+            } else if (t.kind === 'shape') {
+              if (!shapeMatchesTarget(t)) err('drive-target-unknown', dp, `drive target "${d.target}" references unknown shape "${t.node}.${t.name}"`);
+            } else if (t.kind === 'switch') {
+              if (!switchMatchesTarget(t)) err('drive-target-unknown', dp, `drive target "${d.target}" references unknown switch "${t.id}"`);
+            } else err('bad-drive-target', dp, `unsupported drive target "${d.target}"`);
+            if (d.map != null) {
+              if (!Array.isArray(d.map) || d.map.length < 2) err('bad-drive-map', dp, 'drive map must have at least two [in, out] pairs');
+              else d.map.forEach((pair, pi) => {
+                const mp = `${dp}.map[${pi}]`;
+                if (!Array.isArray(pair) || pair.length !== 2) { err('bad-drive-map', mp, 'map pair must be [in, out]'); return; }
+                if (!isNum(pair[0])) err('bad-drive-map', mp, 'map input must be a finite number');
+                if (t.kind === 'switch') { if (typeof pair[1] !== 'string') err('bad-drive-map', mp, 'switch map output must be a string'); }
+                else if (!isNum(pair[1])) err('bad-drive-map', mp, 'map output must be a finite number');
+              });
+            } else {
+              if (d.factor != null && !isNum(d.factor)) err('bad-drive', dp, 'drive factor must be a finite number');
+              if (d.offset != null && !isNum(d.offset)) err('bad-drive', dp, 'drive offset must be a finite number');
+            }
+          });
+        }
+      });
+    }
+  }
+
+  if (rig.springs !== undefined) {
+    if (!Array.isArray(rig.springs)) err('bad-springs', 'springs', 'springs must be an array');
+    else {
+      const springIds = new Set();
+      rig.springs.forEach((sp, i) => {
+        const path = `springs[${i}]`;
+        if (!sp || typeof sp !== 'object' || Array.isArray(sp)) { err('bad-spring', path, 'spring must be an object'); return; }
+        const label = sp.id ?? i;
+        if (typeof sp.id !== 'string' || !sp.id.trim()) err('bad-spring-id', path, `spring "${label}" needs a non-empty id`);
+        else if (springIds.has(sp.id)) err('duplicate-spring', path, `duplicate spring id "${sp.id}"`);
+        else springIds.add(sp.id);
+        const springJoints = sp.joints ?? sp.bones;
+        if (!Array.isArray(springJoints) || !springJoints.length) err('bad-spring', path, `spring "${label}" needs a non-empty joints list`);
+        else for (const j of springJoints) {
+          if (typeof j !== 'string' || !ids.has(j)) err('spring-joint', path, `spring "${label}" references unknown joint ${JSON.stringify(j)}`);
+        }
+        for (const key of ['stiffness', 'damping', 'gravity', 'inertia', 'mix', 'limit']) {
+          if (sp[key] != null && !isNum(sp[key])) err('bad-spring', path, `spring "${label}" ${key} must be a finite number`);
+        }
+        if (isNum(sp.stiffness) && sp.stiffness < 0) err('bad-spring', path, `spring "${label}" stiffness must be non-negative`);
+        if (isNum(sp.damping) && sp.damping < 0) err('bad-spring', path, `spring "${label}" damping must be non-negative`);
+        if (isNum(sp.inertia) && sp.inertia < 0) err('bad-spring', path, `spring "${label}" inertia must be non-negative`);
+        if (isNum(sp.mix) && (sp.mix < 0 || sp.mix > 1)) err('bad-spring', path, `spring "${label}" mix must be between 0 and 1`);
+        if (isNum(sp.limit) && sp.limit < 0) err('bad-spring', path, `spring "${label}" limit must be non-negative`);
+      });
+    }
+  }
+
   return { ok: errors.length === 0, errors, warnings };
 }
 
@@ -298,6 +494,10 @@ export function describeRig3d(rig, model = null) {
     ik: parsed.ik || [],
     constraints: parsed.constraints || [],
     controls: parsed.controls || [],
+    springs: parsed.springs || [],
+    params: parsed.params || [],
+    shapes: parsed.shapes || [],
+    switches: parsed.switches || [],
     hash: (h >>> 0).toString(16).padStart(8, '0'),
   };
 }

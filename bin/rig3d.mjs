@@ -24,7 +24,7 @@ const vec = (v, d = 4) => (v ? v.map((x) => r(x, d)).join(', ') : '—');
 
 const help = `rig3d <command>
   info    <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] [--json]
-          skeleton joints, roles, IK, skins and clips
+          skeleton joints, roles, springs, parameters, shapes, switches, IK, skins and clips
   apply   <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] <ops.json|-> [--out out.glb] [--dry]
           run a list of ops atomically (see: rig3d ops); sidecars default to <model>.rig3d.json
           and <model>.anim3d.json next to the model
@@ -40,16 +40,30 @@ const help = `rig3d <command>
           last frame unless --to is given. Base colour textures render by default; --no-texture
           shades with flat material colours.
   analyze <model.glb|gltf> --rig rig3d.json [--anim anim3d.json] [--clip ID] [--ground Y] [--json]
-          skeleton validity, skin weight sums, unweighted vertices, loop seam, pops, contacts,
-          root motion; exits 1 on errors
+          skeleton validity, rig parts (springs, params, shapes, switches), skin weight sums,
+          unweighted vertices, loop seam, pops, contacts, root motion; exits 1 on errors
   ops     list ops and eases
 
 Rig sidecar:  <model>.rig3d.json   format cosprite/rig3d@1
 Clip sidecar: <model>.anim3d.json  format cosprite/anim3d@1
+Rig parts (all optional; older sidecars without them stay readable):
+  springs   [{ id, joints, stiffness, damping, gravity, inertia, mix, limit }]
+            secondary motion: each joint's world rotation chases its animated target
+  params    [{ id, min, max, step, default, drive: [{ target, map | factor/offset }] }]
+            named controls driving joint, shape or switch channels
+  shapes    [{ node, name, deltas: [[vertex, dx, dy, dz], ...] }]
+            blend shapes on a mesh node's vertices (vertex indices across its primitives)
+  switches  [{ id, node, active, variants: { name: nodeIndex } }]
+            mutually exclusive variant nodes; inactive variants are hidden
+  roles     skeleton.roles maps role names to joints or joint chains
+Ops: addJoint bindJoint bind autoRig addIK addConstraint addSpring addParam addShape addSwitch
+     setRoles addClip removeClip setKey bake (see: rig3d ops)
 Channels: joint:<id>.rx|ry|rz (degrees offset from bind), tx|ty|tz (units offset),
-          sx|sy|sz (scale multiplier). IK solves two-bone chains analytically and longer chains
+          sx|sy|sz (scale multiplier), param:<id>, shape:<node>.<name>,
+          switch:<id>.active. IK solves two-bone chains analytically and longer chains
           iteratively with a bend hint and joint limits. Constraints (aim, limit, copy, transform)
-          apply in list order after IK. Rendering is deterministic; previews go to .studio/tmp/.`;
+          apply in list order after IK; springs simulate frame by frame. Rendering is deterministic;
+          previews go to .studio/tmp/.`;
 
 function defaultPaths(file) {
   const abs = path.resolve(file);
@@ -112,19 +126,33 @@ try {
       skins: (model.skins || []).map((s) => ({ index: s.index, joints: s.joints.length, name: s.name })),
       checks: {
         rig: rig ? validateRig3d(rig, { model }) : null,
-        anim: anim ? validateAnim3d(anim, rig) : null,
+        anim: anim ? validateAnim3d(anim, rig, model) : null,
       },
     };
     if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
     const s = model.stats;
     console.log(`${path.basename(file)}: ${s.triangles} triangles, ${s.vertices} vertices, ${model.skins.length} skin(s)`);
     if (rig) {
-      console.log(`  rig ${path.basename(rigPath)}: ${rig.skeleton.joints.length} joints, ${rig.ik.length} IK, ${rig.constraints.length} constraints`);
+      const parts = ['springs', 'params', 'shapes', 'switches'].map((k) => `${(info.rig[k] || []).length} ${k}`).join(', ');
+      console.log(`  rig ${path.basename(rigPath)}: ${rig.skeleton.joints.length} joints, ${rig.ik.length} IK, ${rig.constraints.length} constraints, ${parts}`);
       for (const j of info.rig.joints) {
         const b = j.bind;
         console.log(`    joint ${'  '.repeat(j.depth)}${j.id} node ${j.node}${j.parent ? ` parent ${j.parent}` : ''} t(${vec(b.t)})`);
       }
       console.log(`  roles: ${Object.entries(info.rig.roles).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('→') : v}`).join(', ') || 'none'}`);
+      for (const sp of info.rig.springs || []) {
+        console.log(`  spring ${sp.id}: ${(sp.joints || sp.bones || []).join('→')} stiffness ${sp.stiffness ?? 150}, damping ${sp.damping ?? 10}`);
+      }
+      for (const p of info.rig.params || []) {
+        const driveList = (p.drive || []).map((d) => d.target).join(', ');
+        console.log(`  param ${p.id}: [${p.min ?? -1}..${p.max ?? 1}] default ${p.default ?? 0}${p.step != null ? ` step ${p.step}` : ''}${driveList ? ` drives ${driveList}` : ''}`);
+      }
+      for (const s of info.rig.shapes || []) {
+        console.log(`  shape ${s.node}.${s.name}: ${(s.deltas || []).length} vertex delta(s)`);
+      }
+      for (const sw of info.rig.switches || []) {
+        console.log(`  switch ${sw.id}: node ${sw.node} active ${sw.active} variants ${Object.keys(sw.variants || {}).join(', ')}`);
+      }
     } else console.log('  rig: none');
     if (anim) {
       console.log(`  anim ${path.basename(animPath)}: ${anim.clips.length} clip(s) at ${anim.fps} fps`);
@@ -196,7 +224,7 @@ try {
     const modelForCheck = { nodes: next.doc.nodes || [] };
     const checks = {
       rig: next.rig ? validateRig3d(next.rig, { model: modelForCheck }) : null,
-      anim: next.anim ? validateAnim3d(next.anim, next.rig) : null,
+      anim: next.anim ? validateAnim3d(next.anim, next.rig, modelForCheck) : null,
     };
     console.log(JSON.stringify({ ok: true, dry: !!flags.dry, wrote, results: result.results, checks }, null, 2));
   } else if (cmd === 'render') {
@@ -314,6 +342,11 @@ try {
     if (flags.json) console.log(JSON.stringify(report, null, 2));
     else {
       console.log(`${report.ok ? 'ok' : 'problems'} ${path.basename(file)}: ${report.skeleton.joints} joints, ${report.weights.skinnedPrimitives} skinned primitive(s)`);
+      console.log(`  rig parts: ${report.skeleton.springs} springs, ${report.skeleton.params} params, ${report.skeleton.shapes} shapes, ${report.skeleton.switches} switches`);
+      for (const sp of report.springs || []) console.log(`    spring ${sp.id}: ${(sp.joints || sp.bones || []).join('→')}`);
+      for (const p of report.params || []) console.log(`    param ${p.id}: [${p.min ?? -1}..${p.max ?? 1}] default ${p.default ?? 0}${p.step != null ? ` step ${p.step}` : ''}`);
+      for (const s of report.shapes || []) console.log(`    shape ${s.node}.${s.name}: ${(s.deltas || []).length} vertex delta(s)`);
+      for (const sw of report.switches || []) console.log(`    switch ${sw.id}: active ${sw.active} variants ${Object.keys(sw.variants || {}).join(', ')}`);
       console.log(`  weights: ${report.weights.vertices} vertices, ${report.weights.unweighted} unweighted, ${report.weights.badSums} bad sums`);
       for (const [id, c] of Object.entries(report.clips)) {
         console.log(`  clip ${id}: ${c.frames}f @ ${c.fps} fps${c.loop ? ' loop' : ''}${c.pops ? `, ${c.pops} pop(s)` : ''}`);

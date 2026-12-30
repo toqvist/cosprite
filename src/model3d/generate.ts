@@ -66,7 +66,7 @@ export function buildModelRequest(input: ModelGenForm): BuildModelRequestResult 
   if (errors.length || !face.ok) return { ok: false, errors };
 
   const texture = input.texture !== false;
-  // Tripo forces texture back on when PBR is enabled, so PBR is off whenever texture is off.
+  // PBR describes textured materials, so it is off whenever texture is off.
   const pbr = texture && input.pbr !== false;
   const body: ModelGenRequest = {
     ...(prompt ? { prompt } : {}),

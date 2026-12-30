@@ -25,8 +25,10 @@ describe('skills', () => {
     expect(fs.existsSync(path.join(root, '.claude/skills/mesh-handbook'))).toBe(false);
     const genSkill = fs.readFileSync(path.join(root, '.agents/skills/mesh-gen/SKILL.md'), 'utf8');
     expect(genSkill).toContain('node "/app/bin/mesh.mjs" gen');
-    expect(genSkill).toContain('TRIPO_API_KEY');
-    expect(genSkill).not.toContain('{{');
+    expect(genSkill).toContain('providers add');
+    // mesh-gen's provider docs show mapping templates like {{prompt}}; no seed placeholder may remain.
+    expect(genSkill).not.toMatch(/\{\{(VECTOR|RIG|MESH|RIG3D|SCENE3D|APP)\}\}/);
+    expect(genSkill).toContain('{{prompt}}');
     expect(fs.existsSync(path.join(root, '.claude/skills/mesh-gen'))).toBe(false);
     const sceneSkill = fs.readFileSync(path.join(root, '.agents/skills/scene3d-export/SKILL.md'), 'utf8');
     expect(sceneSkill).toContain('node "/app/bin/scene.mjs" export');

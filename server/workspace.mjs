@@ -202,8 +202,13 @@ node "${meshCli}" render   <model.glb|gltf|obj|fbx> [out.png] [--views four|fron
 node "${meshCli}" transform <model.glb|gltf|obj|fbx> [out] [--scale S|x,y,z] [--rotate x,y,z]
                            [--translate x,y,z] [--pivot origin|feet|center]
                            # OBJ/FBX default output is <stem>.glb
-node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--face-limit N]
-                           # BYOK Tripo: spends the user's credits, one call per ask
+node "${meshCli}" gen "<prompt>" [out.glb] [--provider ID]
+                           [--ref image.png] [--no-texture] [--face-limit N] [--model M]
+                           # generic 3D provider: one paid call per ask
+node "${meshCli}" providers add <id> --name NAME
+                           --base-url URL --model M [--env VAR] [--key K] [--mapping JSON|@file]
+                           # connect any 3D provider; generic HTTP mapping defines requests and polling
+node "${meshCli}" providers remove <id>   # remove a 3D provider
 \`\`\`
 Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
 extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
@@ -212,6 +217,8 @@ textures (PNG or JPEG through \`TEXCOORD_0\`) render by default; \`--no-texture\
 \`baseColorFactor\`, and a missing texture falls back with one warning on stderr. Read the PNG to
 check the model before finishing. Generated models keep their raw download in \`generated/\` and a
 \`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
+3D providers are saved in \`~/.cosprite/providers.json\` as generic HTTP JSON mappings for any async
+text/image-to-3D API. Keys never go in provenance.
 The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
 
 ## 3D rigs and animation (\`.rig3d.json\`, \`.anim3d.json\`)

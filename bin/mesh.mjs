@@ -30,12 +30,18 @@ const help = `mesh <command>
                                               output format follows the output extension
 
 3D generation (BYOK; each call spends the user's provider credits)
-  providers                                              list 3D model providers, keys, default model
-  providers set tripo [--key K] [--model M]              save a key and/or model id (never echoed)
-  gen <prompt> [out.glb] [--provider tripo] [--model M] [--ref image.png]
-            [--texture|--no-texture] [--face-limit N] [--json]
-            Writes the GLB plus <name>.source.json provenance under the project's models folder
-            (or out.glb), keeping the raw download in generated/. One paid generation per request.
+  providers                                              list connected 3D model providers, keys and default model
+  providers set <id> [--key K] [--model M]               save a key and/or model (never echoed)
+  providers add <id> --name NAME --base-url URL --model MODEL
+            [--key K] [--env VAR] [--mapping JSON|@file] connect a generic HTTP 3D provider
+  providers remove <id>                                  remove a 3D provider
+  gen <prompt> [out.glb] [--provider ID] [--model M]
+            [--ref image.png] [--texture|--no-texture] [--face-limit N] [--json]
+            Providers are generic HTTP JSON APIs connected with providers add. The mapping defines
+            the text/image request, polling and result paths (or use the /text-to-3d and
+            /image-to-3d defaults). Writes the GLB plus <name>.source.json provenance under the
+            project's models folder (or out.glb), keeping the raw download in generated/. One paid
+            generation per request.
   help
 
 Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_compression /
@@ -173,12 +179,41 @@ if (cmd === 'info') {
         model: typeof flags.model === 'string' ? flags.model : undefined,
       });
     } catch (e) { die(`error: ${e.message}`); }
+  } else if (pos[0] === 'add') {
+    const id = pos[1] || die('providers add <id> --name NAME --base-url URL --model MODEL');
+    let mapping;
+    if (flags.mapping !== undefined) {
+      if (flags.mapping === true) die('error: --mapping needs JSON or @file');
+      const raw = String(flags.mapping);
+      if (raw.startsWith('@')) {
+        try { mapping = fs.readFileSync(raw.slice(1), 'utf8'); }
+        catch (e) { die(`error: cannot read mapping file ${raw.slice(1)}: ${e.message}`); }
+      } else mapping = raw;
+    }
+    try {
+      await P.saveModelProvider(id, {
+        name: typeof flags.name === 'string' ? flags.name : undefined,
+        baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
+        model: typeof flags.model === 'string' ? flags.model : undefined,
+        key: typeof flags.key === 'string' ? flags.key : undefined,
+        env: typeof flags.env === 'string' ? flags.env : undefined,
+        mapping,
+      });
+    } catch (e) { die(`error: ${e.message}`); }
+  } else if (pos[0] === 'remove') {
+    const id = pos[1] || die('providers remove <id>');
+    try { await P.saveModelProvider(id, { remove: true }); } catch (e) { die(`error: ${e.message}`); }
   }
   const info = P.listModelProviders();
   if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
+  if (!info.providers.length) console.log('no 3D model provider connected (add one with: mesh providers add <id> --name NAME --base-url URL --model MODEL)');
   for (const p of info.providers) {
-    console.log(`${p.configured ? '✓' : '·'} ${p.id.padEnd(8)} ${p.configured ? `key from ${p.source} (${p.hint})` : `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`}`);
-    console.log(`    model ${p.model} · ${p.site}`);
+    const keyState = p.configured ? `key from ${p.source} (${p.hint})`
+      : p.env.length ? `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`
+      : `no key (mesh providers set ${p.id} --key …)`;
+    const label = p.name && p.name !== p.id ? `${p.id.padEnd(8)} (${p.name})` : p.id.padEnd(8);
+    console.log(`${p.configured ? '✓' : '·'} ${label} ${keyState}`);
+    console.log(`    model ${p.model} · ${p.baseUrl}`);
   }
   console.log(`default 3D model provider: ${info.defaults.model || 'none'}`);
 } else if (cmd === 'gen') {

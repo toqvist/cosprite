@@ -12,7 +12,8 @@ import { useV, vget, saveVector, flushVectorSave, openVector, vundo, vredo } fro
 import { exportVectorDialog } from '../vector/VectorPanels';
 import { useM, mget, openModel, saveModel, flushModelSave, modelUndo, modelRedo } from '../model3d/mstore';
 import { modelExportDialog } from '../model3d/ModelToolbar';
-import { generateInChat, providersDialog, editFrameInChat } from './Generate';
+import { generateInChat, providersDialog, modelProvidersDialog, editFrameInChat } from './Generate';
+import { generateModelDialog } from '../model3d/GenerateModel';
 
 /** Square icon button used across the docked chrome. */
 export function TB({ icon, on, onClick, disabled, title, label, accent }: { icon: React.ReactNode; on?: boolean; onClick?: (e: React.MouseEvent) => void; disabled?: boolean; title?: string; label?: string; accent?: boolean }) {
@@ -117,6 +118,12 @@ export function TopBar() {
       </div>
       <button className="btn" onClick={() => { if (view === 'model') toast('Drop a .glb, .gltf, .obj or .fbx file into the window to import a model'); else newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite'); }} title="New sprite, drawing or scene"><I.plus size={14} />New</button>
       <button className="btn" onClick={() => (view === 'sprite' ? exportDialog() : view === 'vector' ? exportVectorDialog() : view === 'model' ? modelExportDialog() : toast('Open a sprite to export it'))} title="Export (⇧⌘E)"><I.export size={14} />Export</button>
+      <button className="btn" onClick={(e) => openMenu((e.currentTarget as HTMLElement).getBoundingClientRect(), [
+        { label: '3D model…', icon: <I.cube size={14} />, onClick: () => generateModelDialog() },
+        { label: 'Image, sheet or animation in chat…', icon: <I.wand size={14} />, onClick: () => generateInChat() },
+        { sep: true },
+        { label: '3D provider settings…', icon: <I.gear size={14} />, onClick: () => modelProvidersDialog() },
+      ])} title="Generate images, sheets or 3D models"><I.wand size={14} />Generate</button>
       <button className="btn primary" onClick={ask} title="Ask the agent (⌘K)"><I.sparkle size={14} />Ask Claude</button>
     </div>
   );

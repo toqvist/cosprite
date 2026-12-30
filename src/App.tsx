@@ -25,6 +25,7 @@ import ModelCanvas from './model3d/ModelCanvas';
 import ModelInspector from './model3d/ModelInspector';
 import { ModelToolbar } from './model3d/ModelToolbar';
 import ModelTimeline from './model3d/ModelTimeline';
+import { generateModelDialog } from './model3d/GenerateModel';
 import { useM, mget, saveModel } from './model3d/mstore';
 
 const TOOL_KEYS: Record<string, Tool> = { b: 'pencil', p: 'pencil', e: 'eraser', g: 'fill', l: 'line', u: 'rect', o: 'ellipse', i: 'picker', m: 'select', v: 'move', h: 'hand' };
@@ -162,6 +163,7 @@ export default function App() {
                     <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets to pick a .glb, .gltf, .obj, .fbx or .scene3d.json file, or drop a .glb, .gltf, .obj or .fbx model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
                       <button className="btn" onClick={() => toggleBottom('assets', true)}>Browse assets</button>
+                      {view === 'model' && <button className="btn primary" onClick={() => generateModelDialog()}><I.cube size={14} />Generate 3D model</button>}
                       {view !== 'model' && <button className="btn primary" onClick={() => newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite')}>New {view === 'vector' ? 'drawing' : view}</button>}
                     </div>
                   </>}

@@ -12,6 +12,8 @@ import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
 import { ASSET_KINDS, isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
 import { sheetImportDialog, generateInChat } from './Generate';
+import { generateModelDialog } from '../model3d/GenerateModel';
+import { isModelRefImage } from '../model3d/generate';
 
 export function addSpriteToScene(path: string, x?: number, y?: number) {
   const s = get();
@@ -75,6 +77,7 @@ export default function AssetDrawer() {
     { label: 'Import sprite sheet…', icon: <I.import size={16} />, onClick: () => pickImport(true) },
     { sep: true },
     { label: 'Generate with AI…', icon: <I.wand size={16} />, onClick: () => generateInChat() },
+    { label: 'Generate 3D model…', icon: <I.cube size={16} />, onClick: () => generateModelDialog() },
   ]);
 
   const onDrop = async (e: React.DragEvent) => {
@@ -190,6 +193,7 @@ function fileMenu(e: React.MouseEvent, n: TreeNode) {
     ...(n.kind === 'aseprite' ? [{ label: 'Import as sprite', onClick: async () => { const r = await api.post<{ path: string }>('/api/import-aseprite', { path: n.path }); await refreshTree(); openPath(r.path); } }] : []),
     ...(n.kind !== 'sprite' && n.kind !== 'scene' ? [{ label: 'Preview', onClick: () => previewAsset(n.path, n.kind) }] : []),
     ...(n.kind === 'image' ? [
+      ...(isModelRefImage(n.path) ? [{ label: 'Generate 3D model from this image…', icon: <I.cube size={15} />, onClick: () => generateModelDialog({ ref: n.path }) }] : []),
       { label: 'Make sprite from sheet…', icon: <I.wand size={15} />, onClick: () => sheetImportDialog(n.path, 'image') },
       { label: 'Convert to sprite (exact pixels)', onClick: async () => { const b = await (await fetch(api.fileUrl(n.path))).arrayBuffer(); const r = await api.importPng(n.path.replace(/\.[a-z]+$/i, '.sprite.json'), bytesToBase64(new Uint8Array(b))); await refreshTree(); openPath(r.path); } },
     ] : []),

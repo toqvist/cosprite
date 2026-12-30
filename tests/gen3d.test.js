@@ -1,5 +1,5 @@
 // 3D generation pipeline against a fake Tripo API (no network, no credits spent).
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -323,5 +323,108 @@ describe('mesh CLI 3D generation', () => {
     } finally {
       await new Promise((ok) => server.close(ok));
     }
+  });
+});
+
+describe('mocked app API flow for 3D generation', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('loads providers, posts the request to /api/gen/model and surfaces socket progress and warnings', async () => {
+    const { api } = await import('../src/lib/api.ts');
+    const { buildModelRequest, runModelGeneration, modelGenWarnings, defaultModelProviderId, modelProviderReady } = await import('../src/model3d/generate.ts');
+    const fetchMock = vi.fn(async (url, init = {}) => {
+      if (String(url) === '/api/gen/model-providers') {
+        return new Response(JSON.stringify({
+          providers: [{ id: 'tripo', name: 'Tripo', blurb: 'Text to GLB', site: 'https://example.test', env: ['TRIPO_API_KEY'], configured: true, source: 'settings', hint: '…1234', model: 'v3.5-20261108' }],
+          defaults: { model: 'tripo' }, configFile: '/tmp/providers.json',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      expect(String(url)).toBe('/api/gen/model');
+      expect(init.method).toBe('POST');
+      expect(init.headers['content-type']).toBe('application/json');
+      const body = JSON.parse(init.body);
+      expect(body).toEqual({ prompt: 'a treasure chest', provider: 'tripo', model: 'v3.5-20261108', texture: true, pbr: true, faceLimit: 20000, jobId: 'gen_flow_1' });
+      expect(init.body).not.toContain('trip_secret');
+      return new Response(JSON.stringify({
+        ok: true,
+        path: 'models/a-treasure-chest.glb', source: 'models/a-treasure-chest.source.json', raw: 'generated/a-treasure-chest-202601011200.glb',
+        provider: 'tripo', model: 'v3.5-20261108', triangles: 12,
+        checks: { ok: true, errors: [], warnings: [{ code: 'boundary-edge', path: 'primitives[0]', message: '4 boundary edges (open mesh or holes)' }] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const info = await api.modelProviders();
+    expect(defaultModelProviderId(info)).toBe('tripo');
+    expect(modelProviderReady(info, 'tripo')).toBe(true);
+    expect(JSON.stringify(info)).not.toContain('trip_secret');
+
+    const listeners = new Set();
+    const states = [];
+    const built = buildModelRequest({ prompt: '  a treasure chest  ', provider: 'tripo', model: 'v3.5-20261108', texture: true, pbr: true, faceLimit: '20000' });
+    expect(built.ok).toBe(true);
+    const final = await runModelGeneration(built.body, {
+      jobId: 'gen_flow_1',
+      generate: async (payload) => {
+        for (const l of listeners) l({ type: 'gen', id: payload.jobId, text: 'asking Tripo (v3.5-20261108)' });
+        const pending = api.generateModel(payload);
+        for (const l of listeners) l({ type: 'gen', id: payload.jobId, text: 'Tripo running… 50%' });
+        return pending;
+      },
+      subscribe: (handler) => { listeners.add(handler); return () => listeners.delete(handler); },
+      onState: (s) => states.push(s),
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(states.map((s) => s.phase)).toEqual(['submitting', 'running', 'running', 'done']);
+    expect(states[1].text).toBe('asking Tripo (v3.5-20261108)');
+    expect(states[2].text).toBe('Tripo running… 50%');
+    expect(final.phase).toBe('done');
+    expect(final.result).toMatchObject({ path: 'models/a-treasure-chest.glb', source: 'models/a-treasure-chest.source.json', raw: 'generated/a-treasure-chest-202601011200.glb' });
+    expect(modelGenWarnings(final.result)).toEqual(['4 boundary edges (open mesh or holes)']);
+    expect(listeners.size).toBe(0);
+  });
+
+  it('never starts a second request while one is pending and reports the server error', async () => {
+    const { api } = await import('../src/lib/api.ts');
+    const { buildModelRequest, runModelGeneration } = await import('../src/model3d/generate.ts');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'Tripo has no API key. Add one in cosprite under Providers → 3D model providers, or set TRIPO_API_KEY.' }),
+      { status: 500, headers: { 'content-type': 'application/json' } },
+    )));
+    const built = buildModelRequest({ prompt: 'a lantern', provider: 'tripo' });
+    const failedStates = [];
+    const failed = await runModelGeneration(built.body, {
+      jobId: 'gen_err',
+      generate: (payload) => api.generateModel(payload),
+      onState: (s) => failedStates.push(s),
+    });
+    expect(failed.phase).toBe('error');
+    expect(failed.error).toMatch(/TRIPO_API_KEY/);
+    expect(failed.result).toBeNull();
+    expect(failedStates[failedStates.length - 1]).toBe(failed);
+
+    let calls = 0;
+    let resolve;
+    const pending = new Promise((r) => { resolve = r; });
+    const seen = [];
+    const first = runModelGeneration(built.body, {
+      jobId: 'gen_double',
+      generate: () => { calls++; return pending; },
+      onState: (s) => seen.push(s),
+    });
+    expect(seen[0]).toMatchObject({ phase: 'submitting' });
+    const second = await runModelGeneration(built.body, {
+      jobId: 'gen_double_2',
+      generate: () => { calls++; return Promise.resolve({ path: 'models/never.glb' }); },
+      onState: (s) => seen.push(s),
+      initialState: seen[0],
+    });
+    expect(second).toBe(seen[0]);
+    expect(calls).toBe(1);
+    resolve({ path: 'models/a-lantern.glb', checks: { ok: true, warnings: [] } });
+    const done = await first;
+    expect(done.phase).toBe('done');
+    expect(done.result.path).toBe('models/a-lantern.glb');
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
   });
 });

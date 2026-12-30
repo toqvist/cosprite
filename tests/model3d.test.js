@@ -25,6 +25,12 @@ import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
 import { boneOverlaySegments, createBoneOverlayObject } from '../src/lib/model3d.ts';
 import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
+import {
+  buildModelRequest, isModelRefImage, normalizeFaceLimit, modelReferenceAssets,
+  defaultModelProviderId, defaultModelForProvider, modelProviderReady,
+  initialModelGenJob, canSubmitModelGen, reduceModelGenJob, applyModelGenEvent,
+  modelGenWarnings, modelGenErrors,
+} from '../src/model3d/generate.ts';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -1117,5 +1123,121 @@ describe('3D scene loading and preview helpers', () => {
     expect(await openModel('scenes/notascene.scene3d.json')).toBe(false);
     expect(mget().error).toMatch(/expected format/);
     expect(mget().scene).toBeNull();
+  });
+});
+
+describe('3D model generation helpers', () => {
+  it('builds a trimmed text-to-model request and omits empty optional fields', () => {
+    expect(buildModelRequest({ prompt: '  a wooden chest  ', provider: 'tripo', model: ' v3.1 ', ref: '', faceLimit: '' })).toEqual({
+      ok: true,
+      errors: [],
+      body: { prompt: 'a wooden chest', provider: 'tripo', model: 'v3.1', texture: true, pbr: true },
+    });
+    expect(buildModelRequest({ prompt: 'a barrel', provider: 'tripo', model: '' }).body).toEqual({
+      prompt: 'a barrel', provider: 'tripo', texture: true, pbr: true,
+    });
+  });
+
+  it('accepts a reference image alone and enforces PNG, JPEG or WebP inside the project', () => {
+    expect(isModelRefImage('refs/concept.png')).toBe(true);
+    expect(isModelRefImage('refs/Concept.JPEG')).toBe(true);
+    expect(isModelRefImage('refs/concept.webp')).toBe(true);
+    expect(isModelRefImage('refs/concept.gif')).toBe(false);
+    expect(buildModelRequest({ provider: 'tripo', ref: ' refs/concept.PNG ' })).toEqual({
+      ok: true,
+      errors: [],
+      body: { ref: 'refs/concept.PNG', provider: 'tripo', texture: true, pbr: true },
+    });
+    for (const ref of ['refs/concept.gif', '/etc/concept.png', '../outside.png', 'refs/../secret.png']) {
+      const r = buildModelRequest({ provider: 'tripo', ref });
+      expect(r.ok).toBe(false);
+      expect(r.errors.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('validates prompt length, required input, provider and face limit, and turns PBR off without texture', () => {
+    const none = buildModelRequest({ provider: 'tripo' });
+    expect(none).toMatchObject({ ok: false, errors: expect.arrayContaining(['Give a prompt or pick a reference image']) });
+    expect(buildModelRequest({ prompt: 'x'.repeat(1025), provider: 'tripo' }).errors[0]).toMatch(/1025 characters; the limit is 1024/);
+    expect(buildModelRequest({ prompt: 'x' }).errors).toContain('Choose a provider');
+    expect(normalizeFaceLimit('')).toEqual({ ok: true });
+    expect(normalizeFaceLimit('20000')).toEqual({ ok: true, value: 20000 });
+    for (const bad of ['0', '-1', '1.5', 'many', '1e4']) expect(normalizeFaceLimit(bad).ok).toBe(false);
+    const r = buildModelRequest({ prompt: 'a barrel', provider: 'tripo', texture: false, pbr: true, faceLimit: ' 5000 ' });
+    expect(r.body).toEqual({ prompt: 'a barrel', provider: 'tripo', texture: false, pbr: false, faceLimit: 5000 });
+    expect(buildModelRequest({ prompt: 'a barrel', provider: 'tripo', faceLimit: '0' }).ok).toBe(false);
+  });
+
+  it('lists only PNG, JPEG and WebP project assets for the reference picker', () => {
+    const tree = [
+      { name: 'refs', path: 'refs', type: 'dir', children: [
+        { name: 'concept.png', path: 'refs/concept.png', type: 'file' },
+        { name: 'photo.JPG', path: 'refs/photo.JPG', type: 'file' },
+        { name: 'web.webp', path: 'refs/web.webp', type: 'file' },
+        { name: 'anim.gif', path: 'refs/anim.gif', type: 'file' },
+        { name: 'icon.svg', path: 'refs/icon.svg', type: 'file' },
+      ] },
+      { name: 'other.jpeg', path: 'other.jpeg', type: 'file' },
+    ];
+    expect(modelReferenceAssets(tree)).toEqual([
+      { path: 'refs/concept.png', name: 'concept.png' },
+      { path: 'refs/photo.JPG', name: 'photo.JPG' },
+      { path: 'refs/web.webp', name: 'web.webp' },
+      { path: 'other.jpeg', name: 'other.jpeg' },
+    ]);
+  });
+
+  it('picks the configured default provider and reports a missing key', () => {
+    const info = {
+      providers: [
+        { id: 'tripo', name: 'Tripo', blurb: '', site: '', env: ['TRIPO_API_KEY'], configured: false, source: null, hint: null, model: 'v3.5-20261108' },
+        { id: 'other', name: 'Other', blurb: '', site: '', env: [], configured: true, source: 'settings', hint: '…abcd', model: 'm2' },
+      ],
+      defaults: { model: 'other' },
+      configFile: '/tmp/providers.json',
+    };
+    expect(defaultModelProviderId(info)).toBe('other');
+    expect(defaultModelForProvider(info, 'tripo')).toBe('v3.5-20261108');
+    expect(modelProviderReady(info, 'other')).toBe(true);
+    expect(modelProviderReady(info, 'tripo')).toBe(false);
+    expect(defaultModelProviderId({ ...info, defaults: { model: null } })).toBe('other');
+    expect(defaultModelProviderId({ ...info, providers: [info.providers[0]], defaults: { model: null } })).toBe('tripo');
+    expect(defaultModelProviderId(null)).toBe('');
+  });
+
+  it('tracks job phases from socket events and ignores a second submit while busy', () => {
+    const jobId = 'gen_1';
+    let s = initialModelGenJob();
+    expect(canSubmitModelGen(s)).toBe(true);
+    s = reduceModelGenJob(s, { type: 'submit' });
+    expect(s).toMatchObject({ phase: 'submitting', text: 'starting…', error: null, result: null });
+    expect(canSubmitModelGen(s)).toBe(false);
+    expect(reduceModelGenJob(s, { type: 'submit' })).toBe(s);
+    expect(applyModelGenEvent(s, jobId, { type: 'gen', id: 'other', text: 'nope' })).toBe(s);
+    s = applyModelGenEvent(s, jobId, { type: 'gen', id: jobId, text: 'asking Tripo (v3.5-20261108)' });
+    expect(s).toMatchObject({ phase: 'running', text: 'asking Tripo (v3.5-20261108)' });
+    s = applyModelGenEvent(s, jobId, { type: 'gen', id: jobId, text: 'Tripo running… 50%' });
+    expect(s).toMatchObject({ phase: 'running', text: 'Tripo running… 50%' });
+    const result = {
+      path: 'models/chest.glb',
+      source: 'models/chest.source.json',
+      raw: 'generated/chest-1.glb',
+      checks: { ok: true, errors: [], warnings: [{ code: 'boundary-edge', path: 'primitives[0]', message: '4 boundary edges (open mesh or holes)' }, 'UVs outside 0..1'] },
+    };
+    s = applyModelGenEvent(s, jobId, { type: 'gen', id: jobId, done: true, result });
+    expect(s).toMatchObject({ phase: 'done', text: 'saved models/chest.glb', error: null, result });
+    expect(canSubmitModelGen(s)).toBe(true);
+    expect(applyModelGenEvent(s, jobId, { type: 'gen', id: jobId, text: 'late progress' })).toBe(s);
+    expect(modelGenWarnings(s.result)).toEqual(['4 boundary edges (open mesh or holes)', 'UVs outside 0..1']);
+    expect(modelGenErrors(s.result)).toEqual([]);
+    const f = applyModelGenEvent(reduceModelGenJob(s, { type: 'submit' }), jobId, { type: 'gen', id: jobId, done: true, error: 'Tripo task failed: geometry' });
+    expect(f).toMatchObject({ phase: 'error', error: 'Tripo task failed: geometry', result: null });
+    expect(canSubmitModelGen(f)).toBe(true);
+  });
+
+  it('reports validation errors from a generated model as well as warnings', () => {
+    const result = { path: 'models/x.glb', checks: { ok: false, warnings: ['w'], errors: [{ code: 'missing-normals', message: 'primitive has no NORMAL attribute' }, 'bad index'] } };
+    expect(modelGenWarnings(result)).toEqual(['w']);
+    expect(modelGenErrors(result)).toEqual(['primitive has no NORMAL attribute', 'bad index']);
   });
 });

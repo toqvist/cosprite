@@ -82,6 +82,12 @@ export function validateMesh(model, { watertight = false } = {}) {
       err('invalid-image', `textures[${ti}]`, `texture references missing image ${tex.source}`);
     }
   });
+  images.forEach((image, ii) => {
+    if (image && image.error) {
+      const label = image.uri && !String(image.uri).startsWith('data:') ? ` (${image.uri})` : '';
+      warn('unresolved-image', `images[${ii}]`, `image ${ii}${label}: ${image.error}`);
+    }
+  });
 
   // --- per primitive --------------------------------------------------------------
   prims.forEach((prim, pi) => {

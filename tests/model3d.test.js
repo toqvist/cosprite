@@ -1,10 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as THREE from 'three';
+import { PNG } from 'pngjs';
 import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
+import { validateMesh } from '../shared/mesh/validate.js';
+import { renderFourView } from '../shared/mesh/render.js';
 import {
-  openModel, mget, mset, modelEditNode, modelCommit, modelUndo, modelRedo, saveModel, onModelFs,
-  setClipId, setFrame, setPlaying, advanceFrame, poseJointProps, sampledChannels, selectJoint,
+  openModel, mget, mset, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelCommit,
+  modelUndo, modelRedo, saveModel, onModelFs, setClipId, setFrame, setPlaying, advanceFrame,
+  poseJointProps, sampledChannels, selectJoint, setModelToast,
   modelAddPrimitive, modelDuplicateSelection, modelDeleteSelection, modelSetTool, modelTransformSelection,
   beginModelGesture, endModelGesture, setSceneViewDistance,
 } from '../src/model3d/mstore.ts';
@@ -526,6 +530,214 @@ describe('3D model store: open, edit, save and undo', () => {
     modelCommit(next);
     expect(mget().model.bounds.size).toEqual([2, 2, 2]);
     expect(mget().past.length).toBe(1);
+  });
+});
+
+const pixelAt = (png, x, y) => Array.from(png.data.slice((y * png.width + x) * 4, (y * png.width + x) * 4 + 4));
+
+describe('3D material and texture editing', () => {
+  it('edits material properties, refreshes the preview, saves, reloads and undoes', async () => {
+    served.set('models/box.gltf', { text: cubeGLTF({ color: [0.5, 0.5, 0.5, 1] }) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    expect(modelEditMaterial(0, { name: 'Painted', baseColorFactor: [0.2, 0.4, 0.6, 0.8], alphaMode: 'BLEND', doubleSided: true })).toBe(true);
+    let s = mget();
+    expect(s.saveState).toBe('dirty');
+    expect(s.past).toHaveLength(1);
+    expect(s.model.materials[0]).toMatchObject({ name: 'Painted', alphaMode: 'BLEND', doubleSided: true });
+    expect(s.model.materials[0].baseColorFactor).toEqual([0.2, 0.4, 0.6, 0.8]);
+
+    // Rebuilding the three.js scene picks up the edited material.
+    const { object } = await buildTHREEScene(s.model, { textures: true });
+    const mat = object.children[0].material;
+    expect(mat.name).toBe('Painted');
+    expect(mat.side).toBe(THREE.DoubleSide);
+    expect(mat.transparent).toBe(true);
+    expect(mat.opacity).toBeCloseTo(0.8, 6);
+    expect(mat.color.r).toBeCloseTo(0.2, 6);
+    expect(mat.color.g).toBeCloseTo(0.4, 6);
+    expect(mat.color.b).toBeCloseTo(0.6, 6);
+
+    // Undo and redo cover material changes as one step each.
+    modelUndo();
+    s = mget();
+    expect(s.model.materials[0]).toMatchObject({ name: 'colour', alphaMode: 'OPAQUE', doubleSided: false });
+    expect(s.future).toHaveLength(1);
+    await saveModel();
+    modelRedo();
+    expect(mget().model.materials[0].name).toBe('Painted');
+
+    await saveModel();
+    expect(writes.at(-1).path).toBe('models/box.gltf');
+    expect(JSON.parse(writes.at(-1).content).materials[0]).toMatchObject({ name: 'Painted', alphaMode: 'BLEND', doubleSided: true });
+    // Reload the saved file: the material edits survive.
+    expect(await openModel('models/box.gltf')).toBe(true);
+    s = mget();
+    expect(s.model.materials[0]).toMatchObject({ name: 'Painted', alphaMode: 'BLEND', doubleSided: true });
+    expect(s.model.materials[0].baseColorFactor).toEqual([0.2, 0.4, 0.6, 0.8]);
+    expect(s.model.materials[0].baseColorTexture).toBeNull();
+  });
+
+  it('assigns a project image inside the model folder and renders, saves and reloads it', async () => {
+    served.set('models/box.gltf', { text: cubeGLTF({ color: [1, 1, 1, 1] }) });
+    served.set('models/textures/wood.png', { bytes: new Uint8Array(TEXTURE_BYTES.split) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    expect(await modelSetMaterialTexture(0, 'models/textures/wood.png')).toBe(true);
+    let s = mget();
+    expect(s.doc.images[0].uri).toBe('textures/wood.png');
+    expect(s.images).toHaveProperty('textures/wood.png');
+    expect(s.past).toHaveLength(1);
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    const decoded = [];
+    const cache = createTextureCache();
+    const decodeImage = async (img) => { decoded.push(img); return { width: 8, height: 8, close() {} }; };
+    const { object } = await buildTHREEScene(s.model, { textures: true, textureCache: cache, decodeImage });
+    expect(object.children[0].material.map).toBeTruthy();
+    expect(decoded[0].uri).toBe('textures/wood.png');
+    cache.dispose();
+
+    const pngBytes = renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'] });
+    const png = PNG.sync.read(pngBytes);
+    expect(pixelAt(png, 20, 32)[0]).toBeGreaterThan(pixelAt(png, 20, 32)[2]);
+    expect(pixelAt(png, 44, 32)[2]).toBeGreaterThan(pixelAt(png, 44, 32)[0]);
+
+    await saveModel();
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0].content).images[0].uri).toBe('textures/wood.png');
+    expect(await openModel('models/box.gltf')).toBe(true);
+    s = mget();
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    const reloaded = renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'] });
+    expect(Buffer.compare(Buffer.from(reloaded), Buffer.from(pngBytes))).toBe(0);
+  });
+
+  it('embeds an image from another project folder, replaces and clears it, and keeps undo and save in step', async () => {
+    served.set('models/box.gltf', { text: cubeGLTF({ color: [1, 1, 1, 1] }) });
+    served.set('assets/wood.png', { bytes: new Uint8Array(TEXTURE_BYTES.solid) });
+    served.set('assets/tiles.png', { bytes: new Uint8Array(TEXTURE_BYTES.split) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    expect(await modelSetMaterialTexture(0, 'assets/wood.png')).toBe(true);
+    let s = mget();
+    expect(s.doc.images).toHaveLength(1);
+    expect(s.doc.images[0].uri).toMatch(/^data:image\/png;base64,/);
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.solid);
+    const solidPng = PNG.sync.read(renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(solidPng, 32, 32)).toEqual([51, 102, 153, 255]);
+
+    // Replacing reuses the embedded image entry instead of appending another image.
+    expect(await modelSetMaterialTexture(0, 'assets/tiles.png')).toBe(true);
+    s = mget();
+    expect(s.past).toHaveLength(2);
+    expect(s.doc.images).toHaveLength(1);
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    const splitPng = PNG.sync.read(renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(splitPng, 20, 32)[0]).toBeGreaterThan(pixelAt(splitPng, 20, 32)[2]);
+
+    modelUndo();
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.solid);
+    modelRedo();
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    await saveModel();
+    expect(writes.at(-1).path).toBe('models/box.gltf');
+    expect(JSON.parse(writes.at(-1).content).images[0].uri).toMatch(/^data:image\/png;base64,/);
+    expect(await openModel('models/box.gltf')).toBe(true);
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+
+    // Clearing removes the base-colour texture and renders flat colour again.
+    expect(await modelSetMaterialTexture(0, null, 0)).toBe(true);
+    s = mget();
+    expect(s.model.materials[0].baseColorTexture).toBeNull();
+    expect(s.model.materials[0].textured).toBe(false);
+    expect(validateMesh(s.model).errors).toEqual([]);
+    const flatPng = renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'] });
+    expect(Buffer.compare(Buffer.from(flatPng), Buffer.from(renderFourView(s.model, { size: 64, shading: 'flat', views: ['front'], textures: false })))).toBe(0);
+    modelUndo();
+    expect(Buffer.from(mget().model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    const restored = renderFourView(mget().model, { size: 64, shading: 'flat', views: ['front'] });
+    expect(Buffer.compare(Buffer.from(restored), Buffer.from(flatPng))).not.toBe(0);
+  });
+
+  it('refreshes validation warnings after texture edits and creates a material on an untextured node', async () => {
+    served.set('models/plain.gltf', { text: cubeGLTF({ color: [1, 1, 1, 1], uvs: false }) });
+    served.set('assets/wood.png', { bytes: new Uint8Array(TEXTURE_BYTES.solid) });
+    expect(await openModel('models/plain.gltf')).toBe(true);
+    let res = validateMesh(mget().model);
+    expect(res.ok).toBe(true);
+    expect(res.warnings.map((w) => w.code)).toContain('missing-uvs');
+
+    expect(await modelSetMaterialTexture(0, 'assets/wood.png')).toBe(true);
+    res = validateMesh(mget().model);
+    expect(res.ok).toBe(false);
+    expect(res.errors.map((e) => e.code)).toContain('textured-without-uvs');
+
+    expect(await modelSetMaterialTexture(0, null, 0)).toBe(true);
+    res = validateMesh(mget().model);
+    expect(res.ok).toBe(true);
+    expect(res.errors.map((e) => e.code)).not.toContain('textured-without-uvs');
+    expect(res.warnings.map((w) => w.code)).toContain('missing-uvs');
+
+    // A model with no material gets one created by the first material edit.
+    served.set('models/bare.gltf', { text: cubeGLTF() });
+    expect(await openModel('models/bare.gltf')).toBe(true);
+    expect(mget().doc.materials).toBeUndefined();
+    expect(modelEditMaterial(0, { name: 'Paint', baseColorFactor: [0.8, 0.2, 0.2, 1], doubleSided: true })).toBe(true);
+    let s = mget();
+    expect(s.doc.materials).toHaveLength(1);
+    expect(s.model.primitives[0].materialIndex).toBe(0);
+    expect(s.model.materials[0]).toMatchObject({ name: 'Paint', doubleSided: true });
+    const { object } = await buildTHREEScene(s.model, { textures: true });
+    expect(object.children[0].material.name).toBe('Paint');
+    expect(object.children[0].material.side).toBe(THREE.DoubleSide);
+    modelUndo();
+    expect(mget().doc.materials).toBeUndefined();
+    expect(mget().model.primitives[0].material.name).toBe('default');
+  });
+
+  it('opens a model with an escaping image path safely and warns before falling back to flat colour', async () => {
+    const doc = JSON.parse(cubeGLTF({ textured: true }));
+    doc.images[0].uri = '../../escape.png';
+    served.set('models/badtex.gltf', { text: JSON.stringify(doc) });
+    expect(await openModel('models/badtex.gltf')).toBe(true);
+    const s = mget();
+    expect(s.error).toBeNull();
+    expect(s.model.materials[0].baseColorTexture.image.error).toBe('bad path');
+    const warnings = [];
+    const cache = createTextureCache();
+    const { object } = await buildTHREEScene(s.model, {
+      textures: true, textureCache: cache,
+      decodeImage: async () => { throw new Error('should not decode'); },
+      onWarning: (m) => warnings.push(m),
+    });
+    expect(object.children[0].material.map).toBeNull();
+    expect(warnings).toEqual(['texture 0 (../../escape.png): bad path; using base colour']);
+    cache.dispose();
+    const warning = validateMesh(s.model).warnings.find((w) => w.code === 'unresolved-image');
+    expect(warning?.message).toMatch(/bad path/);
+  });
+
+  it('refuses escaping, missing and non-image image paths without changing the model', async () => {
+    served.set('models/box.gltf', { text: cubeGLTF({ color: [1, 1, 1, 1] }) });
+    served.set('assets/photo.gif', { bytes: new Uint8Array(Buffer.from('GIF89a', 'ascii')) });
+    expect(await openModel('models/box.gltf')).toBe(true);
+    const toasts = [];
+    setModelToast((t) => toasts.push(t));
+    try {
+      expect(await modelSetMaterialTexture(0, '../escape.png')).toBe(false);
+      expect(toasts.at(-1)).toMatch(/escapes the project/);
+      expect(await modelSetMaterialTexture(0, '/etc/passwd')).toBe(false);
+      expect(toasts.at(-1)).toMatch(/not a relative path/);
+      expect(await modelSetMaterialTexture(0, 'assets/missing.png')).toBe(false);
+      expect(toasts.at(-1)).toMatch(/Could not read image assets\/missing\.png/);
+      expect(await modelSetMaterialTexture(0, 'assets/photo.gif')).toBe(false);
+      expect(toasts.at(-1)).toMatch(/Only PNG and JPEG/);
+      const s = mget();
+      expect(s.past).toHaveLength(0);
+      expect(s.saveState).toBe('saved');
+      expect(s.model.materials[0].baseColorTexture).toBeNull();
+    } finally {
+      setModelToast(() => {});
+    }
   });
 });
 

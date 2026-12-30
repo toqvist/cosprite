@@ -168,6 +168,16 @@ export function sniffImageMime(bytes) {
   return null;
 }
 
+/** Base64 `data:` URI for PNG or JPEG texture bytes, used to embed an image in a model document. */
+export function imageDataUri(bytes) {
+  const data = toBytes(bytes);
+  const mime = sniffImageMime(data);
+  if (mime !== 'image/png' && mime !== 'image/jpeg') {
+    throw new MeshError('bad-image', 'only PNG and JPEG textures are supported');
+  }
+  return `data:${mime};base64,${bytesToBase64(data)}`;
+}
+
 /**
  * Resolve `json.images` into objects carrying their bytes and media type. A missing or unreadable
  * image records `error` instead of throwing, so loading, info and validation still work and a

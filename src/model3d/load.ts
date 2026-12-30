@@ -27,19 +27,7 @@ export function modelFormat(path: string): 'glb' | 'gltf' | null {
 
 /** Resolve a relative glTF buffer URI against the model path, refusing paths outside the project. */
 export function resolveRelPath(basePath: string, uri: string): string {
-  if (typeof uri !== 'string' || !uri) throw new Error('empty relative path');
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri)) throw new Error(`not a relative path: ${uri}`);
-  let decoded = uri;
-  try { decoded = decodeURIComponent(uri); } catch {}
-  const parts = basePath.split('/').slice(0, -1);
-  for (const seg of decoded.replace(/\\/g, '/').split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (!parts.length) throw new Error(`path escapes the project: ${uri}`);
-      parts.pop();
-    } else parts.push(seg);
-  }
-  return parts.join('/');
+  return MM.resolveModelUri(basePath, uri) as string;
 }
 
 export async function fetchBytes(path: string): Promise<Uint8Array> {
@@ -52,15 +40,32 @@ export async function fetchBytes(path: string): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
-/** Fetch sibling image files referenced by relative URIs; a missing one falls back to flat colour. */
-async function fetchExternalImages(path: string, doc: GltfDoc): Promise<Record<string, Uint8Array>> {
+/** Fetch a project image for a texture slot: PNG or JPEG bytes plus their media type. */
+export async function readTextureImage(path: string): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  let bytes: Uint8Array;
+  try { bytes = await fetchBytes(path); }
+  catch (e) { throw new Error(`Could not read image ${path}: ${(e as Error).message}`); }
+  const mimeType = GL.sniffImageMime(bytes) as string | null;
+  if (mimeType !== 'image/png' && mimeType !== 'image/jpeg') {
+    throw new Error(`Only PNG and JPEG images can be used as textures (got ${path.split('/').pop() || path})`);
+  }
+  return { bytes, mimeType };
+}
+
+/** Fetch sibling image files referenced by relative URIs; missing or escaping paths stay unloaded. */
+async function fetchExternalImages(path: string, doc: GltfDoc): Promise<{ images: Record<string, Uint8Array>; errors: Record<string, string> }> {
   const images: Record<string, Uint8Array> = {};
+  const errors: Record<string, string> = {};
   for (const def of doc.images || []) {
     const uri = def?.uri;
     if (!uri || String(uri).startsWith('data:')) continue;
-    try { images[uri] = await fetchBytes(resolveRelPath(path, String(uri))); } catch {}
+    let target: string;
+    try { target = resolveRelPath(path, String(uri)); }
+    catch { errors[uri] = 'bad path'; continue; }
+    try { images[uri] = await fetchBytes(target); }
+    catch { errors[uri] = 'image not found'; }
   }
-  return images;
+  return { images, errors };
 }
 
 /** Read a model from the project and parse it into the shared normalised model. */
@@ -72,8 +77,9 @@ export async function loadModelFile(path: string, preloaded?: Uint8Array): Promi
     const savedText = bytesToBase64(bytes);
     const doc = GL.parseMesh(bytes).json as GltfDoc;
     // GLBs can reference sibling images by relative URI instead of embedding them.
-    const images = await fetchExternalImages(path, doc);
+    const { images, errors } = await fetchExternalImages(path, doc);
     const model = MM.loadMesh(bytes, { images }) as MeshModel;
+    applyImageErrors(model, images, errors);
     return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
   }
   const text = preloaded ? new TextDecoder().decode(preloaded) : await api.read(path);
@@ -84,9 +90,18 @@ export async function loadModelFile(path: string, preloaded?: Uint8Array): Promi
     if (!uri || String(uri).startsWith('data:')) continue;
     external[uri] = await fetchBytes(resolveRelPath(path, String(uri)));
   }
-  const images = await fetchExternalImages(path, doc);
+  const { images, errors } = await fetchExternalImages(path, doc);
   const model = MM.loadMesh(doc, { buffers: external, images }) as MeshModel;
+  applyImageErrors(model, images, errors);
   return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText: text };
+}
+
+/** Replace the generic missing-image error with why an external image failed to load. */
+function applyImageErrors(model: MeshModel, images: Record<string, Uint8Array>, errors: Record<string, string>) {
+  for (const image of model.images || []) {
+    if (!image || !image.error || !image.uri || images[image.uri]) continue;
+    if (errors[image.uri]) image.error = errors[image.uri];
+  }
 }
 
 export interface TextureCache {

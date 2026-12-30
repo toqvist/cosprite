@@ -3,7 +3,7 @@ import {
   MeshError, parseMesh, resolveBuffers, resolveImages, readAccessor, computeWorldMatrices, nodePaths,
   rootNodes, extractMaterials, linkMaterialTextures, defaultMaterial, nodeLocalMatrix, mulMat4, trsMatrix,
   decomposeTRS, transformPoint, normalMatrix, transformNormalPreserveLength, serializeGLB, stringifyGLTF,
-  identityMat4, invertMat4, toBytes,
+  identityMat4, invertMat4, toBytes, imageDataUri,
 } from './gltf.js';
 
 /**
@@ -661,6 +661,207 @@ export function applyWorldTransform(json, indices, matrix) {
     out = setNodeTRS(out, i, { translation: trs.translation, rotation: trs.rotation, scale: trs.scale });
   }
   return out;
+}
+
+/** Resolve a relative glTF URI against a project-relative model path, refusing URLs and escapes above the project root. */
+export function resolveModelUri(modelPath, uri) {
+  if (typeof uri !== 'string' || !uri) throw new MeshError('bad-path', 'empty relative path');
+  if (uri.includes('\0')) throw new MeshError('bad-path', 'path contains a NUL byte');
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri)) throw new MeshError('bad-path', `not a relative path: ${uri}`);
+  let decoded = uri;
+  try { decoded = decodeURIComponent(uri); } catch {}
+  const parts = String(modelPath || '').replace(/\\/g, '/').split('/').slice(0, -1).filter((s) => s && s !== '.');
+  for (const seg of decoded.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (!parts.length) throw new MeshError('bad-path', `path escapes the project: ${uri}`);
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join('/');
+}
+
+/** Relative URI from a model file's folder to another project-relative path (e.g. `../assets/wood.png` or `tex/wood.png`). */
+export function relativeModelUri(modelPath, targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath) throw new MeshError('bad-path', 'empty image path');
+  if (targetPath.includes('\0')) throw new MeshError('bad-path', 'image path contains a NUL byte');
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetPath)) throw new MeshError('bad-path', `not a relative path: ${targetPath}`);
+  const raw = targetPath.replace(/\\/g, '/');
+  if (raw.startsWith('/')) throw new MeshError('bad-path', `not a relative path: ${targetPath}`);
+  const target = [];
+  for (const seg of raw.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (!target.length) throw new MeshError('bad-path', `path escapes the project: ${targetPath}`);
+      target.pop();
+    } else {
+      target.push(seg);
+    }
+  }
+  if (!target.length) throw new MeshError('bad-path', 'empty image path');
+  const dir = String(modelPath || '').replace(/\\/g, '/').split('/').slice(0, -1).filter((s) => s && s !== '.');
+  let common = 0;
+  while (common < dir.length && common < target.length && dir[common] === target[common]) common++;
+  const rel = [...Array(dir.length - common).fill('..'), ...target.slice(common)];
+  return rel.map((seg) => (seg === '..' ? seg : encodeURIComponent(seg))).join('/');
+}
+
+const MATERIAL_ALPHA_MODES = new Set(['OPAQUE', 'MASK', 'BLEND']);
+
+function applyMaterialPatch(material, patch = {}) {
+  if (!material || typeof material !== 'object' || Array.isArray(material)) {
+    throw new MeshError('bad-material', 'material does not exist');
+  }
+  if (patch == null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new MeshError('bad-material', 'material patch must be an object');
+  }
+  const next = { ...material };
+  if (patch.name !== undefined) {
+    if (typeof patch.name !== 'string') throw new MeshError('bad-material', 'material name must be a string');
+    const name = patch.name.trim();
+    if (name) next.name = name;
+    else delete next.name;
+  }
+  if (patch.baseColorFactor !== undefined) {
+    const f = patch.baseColorFactor;
+    if (!Array.isArray(f) || f.length !== 4 || f.some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1)) {
+      throw new MeshError('bad-material', 'baseColorFactor must be four numbers between 0 and 1');
+    }
+    next.pbrMetallicRoughness = { ...(material.pbrMetallicRoughness || {}), baseColorFactor: f.slice() };
+  }
+  if (patch.alphaMode !== undefined) {
+    const mode = String(patch.alphaMode).toUpperCase();
+    if (!MATERIAL_ALPHA_MODES.has(mode)) {
+      throw new MeshError('bad-material', `unknown alphaMode "${patch.alphaMode}" (use OPAQUE, MASK or BLEND)`);
+    }
+    next.alphaMode = mode;
+  }
+  if (patch.doubleSided !== undefined) {
+    if (typeof patch.doubleSided !== 'boolean') throw new MeshError('bad-material', 'doubleSided must be true or false');
+    next.doubleSided = patch.doubleSided;
+  }
+  return next;
+}
+
+/** Copy of a glTF document with one material's name, base colour factor, alpha mode or double-sided flag patched. */
+export function setMaterial(json, index, patch = {}) {
+  const materials = json?.materials || [];
+  if (!Number.isInteger(index) || index < 0 || index >= materials.length) {
+    throw new MeshError('bad-material', `material ${index} does not exist`);
+  }
+  return { ...json, materials: materials.map((m, i) => (i === index ? applyMaterialPatch(m, patch) : m)) };
+}
+
+/**
+ * Copy of a glTF document with a new material assigned to the node's mesh primitives that have
+ * none. Returns the document and the new material's index.
+ */
+export function addMaterialForNode(json, nodeIndex, patch = {}) {
+  const nodes = json?.nodes || [];
+  if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodes.length) {
+    throw new MeshError('bad-node', `node ${nodeIndex} does not exist`);
+  }
+  const meshIndex = nodes[nodeIndex].mesh;
+  if (meshIndex == null) throw new MeshError('bad-node', `node ${nodeIndex} has no mesh`);
+  const meshes = json.meshes || [];
+  const mesh = meshes[meshIndex];
+  if (!mesh) throw new MeshError('invalid-mesh', `node ${nodeIndex} references missing mesh ${meshIndex}`);
+  const materials = json.materials || [];
+  const index = materials.length;
+  const material = applyMaterialPatch({}, patch);
+  const primitives = (mesh.primitives || []).map((prim) => (prim.material == null ? { ...prim, material: index } : prim));
+  const nextMesh = { ...mesh, primitives };
+  return {
+    doc: { ...json, materials: [...materials, material], meshes: meshes.map((m, i) => (i === meshIndex ? nextMesh : m)) },
+    index,
+  };
+}
+
+function materialTextureIndices(mat) {
+  const pbr = mat?.pbrMetallicRoughness || {};
+  const out = [];
+  for (const ref of [pbr.baseColorTexture, pbr.metallicRoughnessTexture, mat?.normalTexture, mat?.occlusionTexture, mat?.emissiveTexture]) {
+    if (ref && Number.isInteger(ref.index)) out.push(ref.index);
+  }
+  return out;
+}
+
+/**
+ * Copy of a glTF document with a material's base-colour texture set, replaced or cleared. `image`
+ * is null to clear, `{ uri, mimeType? }` for an external file relative to the model folder, or
+ * `{ bytes, mimeType? }` to embed the image as a data URI.
+ */
+export function setMaterialBaseColorTexture(json, materialIndex, image) {
+  const materials = json?.materials || [];
+  if (!Number.isInteger(materialIndex) || materialIndex < 0 || materialIndex >= materials.length) {
+    throw new MeshError('bad-material', `material ${materialIndex} does not exist`);
+  }
+  const mat = materials[materialIndex];
+  const pbr = { ...(mat.pbrMetallicRoughness || {}) };
+  if (image == null) {
+    delete pbr.baseColorTexture;
+    const nextMat = { ...mat, pbrMetallicRoughness: pbr };
+    return { ...json, materials: materials.map((m, i) => (i === materialIndex ? nextMat : m)) };
+  }
+  if (typeof image === 'string') image = { uri: image };
+  if (!image || typeof image !== 'object') throw new MeshError('bad-image', 'texture image must be null, a relative uri or image bytes');
+  let imageDef;
+  if (image.uri != null) {
+    const uri = String(image.uri);
+    if (!uri) throw new MeshError('bad-path', 'image path is empty');
+    if (uri.includes('\0')) throw new MeshError('bad-path', 'image path contains a NUL byte');
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri)) throw new MeshError('bad-path', `image path must be relative to the model: ${uri}`);
+    if (uri.startsWith('/') || uri.startsWith('\\')) throw new MeshError('bad-path', `image path must be relative to the model: ${uri}`);
+    let decoded = uri;
+    try { decoded = decodeURIComponent(uri); } catch {}
+    if (decoded.replace(/\\/g, '/').split('/').includes('..')) {
+      throw new MeshError('bad-path', `image path escapes the model folder: ${uri}`);
+    }
+    imageDef = { uri, ...(image.mimeType ? { mimeType: String(image.mimeType).toLowerCase() } : {}) };
+  } else if (image.bytes != null) {
+    imageDef = { uri: imageDataUri(image.bytes) };
+  } else {
+    throw new MeshError('bad-image', 'texture image needs a relative uri or image bytes');
+  }
+
+  const images = [...(json.images || [])];
+  const textures = [...(json.textures || [])];
+  const currentRef = pbr.baseColorTexture;
+  const currentTexIndex = currentRef && Number.isInteger(currentRef.index) ? currentRef.index : null;
+  const currentTex = currentTexIndex != null ? textures[currentTexIndex] : null;
+  const currentImageIndex = currentTex && Number.isInteger(currentTex.source) ? currentTex.source : null;
+
+  // Reuse an image entry with the same uri; otherwise overwrite the one this material alone uses
+  // so repeated replacements do not grow the document.
+  let imageIndex = images.findIndex((def) => def && def.uri === imageDef.uri);
+  if (imageIndex < 0 && currentImageIndex != null && images[currentImageIndex]) {
+    const sharedByTexture = textures.some((tex, ti) => ti !== currentTexIndex && tex && tex.source === currentImageIndex);
+    const sharedByMaterial = (json.materials || []).some((other, mi) => mi !== materialIndex && currentTexIndex != null && materialTextureIndices(other).includes(currentTexIndex));
+    if (!sharedByTexture && !sharedByMaterial) {
+      images[currentImageIndex] = imageDef;
+      imageIndex = currentImageIndex;
+    }
+  }
+  if (imageIndex < 0) {
+    imageIndex = images.length;
+    images.push(imageDef);
+  }
+  let texIndex = currentTexIndex != null && currentTex && currentTex.source === imageIndex ? currentTexIndex : -1;
+  if (texIndex < 0) texIndex = textures.findIndex((tex) => tex && tex.source === imageIndex);
+  if (texIndex < 0) {
+    texIndex = textures.length;
+    textures.push({ source: imageIndex });
+  }
+  pbr.baseColorTexture = { index: texIndex, ...(currentRef && currentRef.texCoord ? { texCoord: currentRef.texCoord } : {}) };
+  const nextMat = { ...mat, pbrMetallicRoughness: pbr };
+  return {
+    ...json,
+    images,
+    textures,
+    materials: materials.map((m, i) => (i === materialIndex ? nextMat : m)),
+  };
 }
 
 /** World-space bounds of the primitives that belong to the given node indices. */

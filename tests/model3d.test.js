@@ -201,6 +201,67 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(s.path).toBe('models/broken.glb');
   });
 
+  it('switches to the next model only once it is loaded, keeping path and geometry together', async () => {
+    served.set('models/first.glb', { bytes: new Uint8Array(cubeGLB()) });
+    served.set('models/second.glb', { bytes: new Uint8Array(cubeGLB({ translation: [5, 0, 0] })) });
+    expect(await openModel('models/first.glb')).toBe(true);
+
+    // Hold the second file's response open so the in-flight state can be inspected.
+    let releaseSecond;
+    const secondGate = new Promise((r) => { releaseSecond = r; });
+    let markSecondRequested;
+    const secondRequested = new Promise((r) => { markSecondRequested = r; });
+    const respond = fetchMock;
+    vi.stubGlobal('fetch', async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase();
+      if (method === 'GET' && new URL(String(url), 'http://local').searchParams.get('path') === 'models/second.glb') {
+        markSecondRequested();
+        await secondGate;
+      }
+      return respond(url, init);
+    });
+
+    const pending = openModel('models/second.glb');
+    await secondRequested;
+    const mid = mget();
+    // The previous file stays loaded under its own path while the next one is still arriving.
+    expect(mid.path).toBe('models/first.glb');
+    expect(mid.model.bounds.center[0]).toBeCloseTo(0, 6);
+
+    releaseSecond();
+    expect(await pending).toBe(true);
+    const s = mget();
+    expect(s.path).toBe('models/second.glb');
+    expect(s.model.bounds.center[0]).toBeCloseTo(5, 6);
+  });
+
+  it('ignores an earlier open that finishes after a later one', async () => {
+    served.set('models/old.glb', { bytes: new Uint8Array(cubeGLB({ translation: [3, 0, 0] })) });
+    served.set('models/new.glb', { bytes: new Uint8Array(cubeGLB({ translation: [7, 0, 0] })) });
+    let releaseOld;
+    const oldGate = new Promise((r) => { releaseOld = r; });
+    let markOldRequested;
+    const oldRequested = new Promise((r) => { markOldRequested = r; });
+    const respond = fetchMock;
+    vi.stubGlobal('fetch', async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase();
+      if (method === 'GET' && new URL(String(url), 'http://local').searchParams.get('path') === 'models/old.glb') {
+        markOldRequested();
+        await oldGate;
+      }
+      return respond(url, init);
+    });
+
+    const older = openModel('models/old.glb');
+    await oldRequested;
+    expect(await openModel('models/new.glb')).toBe(true);
+    releaseOld();
+    expect(await older).toBe(false);
+    const s = mget();
+    expect(s.path).toBe('models/new.glb');
+    expect(s.model.bounds.center[0]).toBeCloseTo(7, 6);
+  });
+
   it('takes an external transform edit from disk as one undoable step', async () => {
     served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
     await openModel('models/cube.glb');

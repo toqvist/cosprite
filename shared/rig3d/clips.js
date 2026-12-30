@@ -65,6 +65,7 @@ export function stringifyAnim3d(doc) {
       clip.loop = !!c.loop;
       if (c.fps != null) clip.fps = c.fps;
       if (c.step && c.step > 1) clip.step = c.step;
+      if (c.style) clip.style = c.style;
       clip.tracks = (c.tracks || []).map((tr) => {
         const t = { target: tr.target, keys: (tr.keys || []).map((k) => {
           const key = { f: k.f, v: k.v };
@@ -83,6 +84,20 @@ export function stringifyAnim3d(doc) {
   };
   if (parsed.meta && Object.keys(parsed.meta).length) out.meta = parsed.meta;
   return JSON.stringify(out, null, 2) + '\n';
+}
+
+/** Channel target named by a face role entry: a target string or { target | param | shape | switch }. */
+export function faceRoleTarget(entry) {
+  if (typeof entry === 'string') return entry;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  if (typeof entry.target === 'string') return entry.target;
+  if (typeof entry.param === 'string') return `param:${entry.param}`;
+  if (typeof entry.shape === 'string') return `shape:${entry.shape}`;
+  if (typeof entry.switch === 'string') {
+    const id = entry.switch;
+    return id.endsWith('.active') ? `switch:${id}` : `switch:${id}.active`;
+  }
+  return null;
 }
 
 export function parseTarget(target) {
@@ -244,6 +259,7 @@ export function validateAnim3d(animInput, rig = null, model = null) {
     if (!isNum(clip.length) || clip.length <= 0) err('bad-clip-length', path, `clip "${clip.id}" needs a positive length`);
     if (clip.loop != null && typeof clip.loop !== 'boolean') err('bad-clip-loop', path, `clip "${clip.id}" loop must be true or false`);
     if (clip.step != null && (!isNum(clip.step) || clip.step < 1)) err('bad-clip-step', path, `clip "${clip.id}" step must be >= 1`);
+    if (clip.style != null && (typeof clip.style !== 'string' || !clip.style.trim())) err('bad-clip-style', path, `clip "${clip.id}" style must be a non-empty string`);
     const targets = new Set();
     (clip.tracks || []).forEach((tr, ti) => {
       const tp = `${path}.tracks[${ti}]`;
@@ -318,6 +334,7 @@ export function describeAnim3d(anim) {
       loop: !!c.loop,
       fps: c.fps ?? parsed.fps,
       ...(c.step ? { step: c.step } : {}),
+      ...(c.style ? { style: c.style } : {}),
       tracks: (c.tracks || []).map((t) => ({ target: t.target, keys: (t.keys || []).length })),
     })),
   };

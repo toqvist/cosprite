@@ -88,6 +88,70 @@ A looping clip must have the same value on the first and last frame, and matchin
 and out of the seam. Key frame 0 and frame `length` equal, and match the neighbouring spacing so
 `analyze` reports no `loop-seam`.
 
+## Motion presets, styles and acting tools
+
+Run `{{RIG3D}} ops` to list the ops, motions, styles and eases. The `motion`, `style`,
+`inbetween`, `overlap` and `settle` ops write ordinary tracks, so a clip can be hand-keyed,
+built from a preset, or both and then rendered/analyzed like any other clip.
+
+```json
+[
+  { "op": "motion", "clip": "walk", "type": "walk", "length": 24 },
+  { "op": "motion", "clip": "idle", "type": "idle", "style": "limited-tv", "length": 48 },
+  { "op": "style", "clip": "walk", "style": "snappy" }
+]
+```
+
+- `motion` takes `type`, optional `clip` id (defaults to the type), `mode` (`replace` default,
+  `add` to sum onto an existing clip, `new` to replace it), optional `style`, and `length`,
+  `loop`, `fps` plus preset options (for example `side: "l"|"r"` for wave/point, and
+  `text` for talk). `addClip` is not needed: the motion creates its clip if missing.
+- Motions: `idle`, `breathe`, `blink`, `talk`, `walk`, `wave`, `nod`, `headTurn`, `shrug`,
+  `jump`, `take`, `point`. Most joints come from `skeleton.roles`; missing optional roles are
+  skipped, so a rig without face roles still runs all body motions (`headTurn` falls back to
+  `joint:head.ry`). `wave` and `point` require an arm chain; `walk` uses the foot controls
+  (`foot_ctrl_l`/`foot_ctrl_r`) when the rig supplies them and otherwise swings the leg joints.
+  The same inputs and seed produce identical keys and clips.
+- Face-driven motions need `skeleton.roles.face`: `blink` requires `blink`, and `talk` requires
+  `mouth`. Targets are any anim3d channel (`param:<id>`, `shape:<node>.<name>`,
+  `switch:<id>.active`, or a joint channel):
+
+```json
+{
+  "roles": {
+    "face": {
+      "blink": { "target": "param:blink", "open": 0, "closed": 1, "half": 0.5 },
+      "mouth": { "target": "shape:Head.mouth", "visemes": { "rest": 0, "A": 1, "MBP": 0 } },
+      "brows": "param:brows",
+      "turn": "param:head_turn"
+    }
+  }
+}
+```
+
+  `brows` and `turn` are optional; `half` is optional. Parameter and shape targets must exist on
+  the rig and model, and `blink`/`talk` values are clamped to the channel's range (0–1 for
+  shapes and parameters with those limits, or the switch variant names). `blink` uses a seeded
+  random schedule (`seed`, `doubleChance`); `talk` converts `text` into viseme keys and adds head
+  accents and optional brow beats.
+- `style` applies one of the five presets in place: `limited-tv` (on twos, held poses that pop
+  over 2–3 frames, body motion ×0.55, face acting kept), `full` (on ones, full body, arm overlap),
+  `snappy` (fast transitions with small overshoot into holds, body ×1.05), `rubber-hose` (body
+  ×1.35 and a bounce modifier on the hips) and `anime-limited` (on threes, body ×0.75, sharp
+  snapped holds). Styles set `clip.style`, and stepped presets set `clip.step` (2 or 3) which
+  the evaluator and `sampleClip` quantize to; `bake` removes `step` after sampling. Control
+  translations and face/param/shape tracks keep their full amplitude.
+- `inbetween` keys channels from `from` to `to` between `f0` and `f1`, using `spacing` (an ease
+  name or bezier, default `inOut`). Add `breakdown: { at, favor, offsets }` for an overshooting
+  or favored middle key.
+- `overlap` copies each rotation channel (`rx`, `ry`, `rz`) from the first joint of a `chain`
+  down the following joints, lagging by `delay` frames per link and decaying by `decay`; pass
+  `amount` to scale it. It works on existing clip tracks and leaves a chain with no source
+  track alone.
+- `settle` adds follow-through after the last key (or `at`) of `target`: it overshoots by
+  `overshoot` (default 0.15), then bounces with `bounces` (default 2) over `frames` (default 8)
+  and ends on the original value, extending the clip if needed.
+
 ## Walk and leg IK
 
 - `autoRig` creates leg IK targeting the control joints `foot_ctrl_l`/`foot_ctrl_r`. Move those

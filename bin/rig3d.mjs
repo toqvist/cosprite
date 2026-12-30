@@ -10,6 +10,7 @@ import { parseAnim3d, stringifyAnim3d, validateAnim3d, describeAnim3d, findClip,
 import { prepareRig3d, evaluatePose } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { applyOps, OPS } from '../shared/rig3d/api.js';
+import { MOTIONS, STYLES } from '../shared/rig3d/motion.js';
 import { EASES } from '../shared/rig/curves.js';
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -48,7 +49,7 @@ const help = `rig3d <command>
           skeleton validity, rig parts (springs, params, shapes, switches), skin weight sums,
           unweighted vertices, loop seam, pops, contacts, twinning, IK reach, root motion;
           exits 1 on errors
-  ops     list ops and eases
+  ops     list ops, motions, styles and eases
 
 Rig sidecar:  <model>.rig3d.json   format cosprite/rig3d@1
 Clip sidecar: <model>.anim3d.json  format cosprite/anim3d@1
@@ -63,7 +64,11 @@ Rig parts (all optional; older sidecars without them stay readable):
             mutually exclusive variant nodes; inactive variants are hidden
   roles     skeleton.roles maps role names to joints or joint chains
 Ops: addJoint bindJoint bind autoRig addIK addConstraint addSpring addParam addShape addSwitch
-     setRoles addClip removeClip setKey bake (see: rig3d ops)
+     setRoles addClip removeClip setKey bake motion style inbetween overlap settle
+     (see: rig3d ops)
+Motions: idle, breathe, blink, talk, walk, wave, nod, headTurn, shrug, jump, take, point
+         (motion writes joints from skeleton.roles; blink and talk read roles.face)
+Styles:  limited-tv, full, snappy, rubber-hose, anime-limited
 Channels: joint:<id>.rx|ry|rz (degrees offset from bind), tx|ty|tz (units offset),
           sx|sy|sz (scale multiplier), param:<id>, shape:<node>.<name>,
           switch:<id>.active. IK solves two-bone chains analytically and longer chains
@@ -111,7 +116,12 @@ if (!cmd || cmd === 'help' || flags.help) { console.log(help); process.exit(0); 
 
 try {
   if (cmd === 'ops') {
-    console.log(JSON.stringify({ ops: Object.keys(OPS), eases: Object.keys(EASES) }, null, 2));
+    console.log(JSON.stringify({
+      ops: Object.keys(OPS),
+      motions: Object.keys(MOTIONS),
+      styles: Object.fromEntries(Object.entries(STYLES).map(([k, v]) => [k, v.describe])),
+      eases: Object.keys(EASES),
+    }, null, 2));
   } else if (cmd === 'info') {
     const file = pos[0] || die(help);
     const defs = defaultPaths(file);

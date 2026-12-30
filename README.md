@@ -157,8 +157,9 @@ Your project's own `CLAUDE.md` / `AGENTS.md` are never overwritten; cosprite add
 guide in `.studio/agent-guide.md`.
 
 **Editor.** A floating tool bar on the canvas, a zoom control on the right, Layers & Properties on the
-right (⌘2), and one bottom panel with **Timeline** and **Assets** tabs (⌘B, ⌘1). Assets has a folder
-list, filters by type, a full-page view and a preview window for every type.
+right (⌘2), and one bottom panel with **Timeline** and **Assets** tabs (⌘B, ⌘1). Assets has a collapsible
+folder tree that starts closed and remembers what you opened, filters by type, a full-page view and a
+preview window for every type.
 
 **Vector mode.** The Pixel | Vector switch in Draw opens vector drawings (`*.vector.json`): shapes,
 pen and node editing, gradients, live booleans, layers, SVG in and out, and tracing images into

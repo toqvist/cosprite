@@ -10,7 +10,8 @@ import { addRef, useAgents } from '../agentStore';
 import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
-import { ASSET_KINDS, isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
+import { isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
+import { flatAssets, folderPaths, folderRows, loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder } from '../lib/assetFolders';
 import { sheetImportDialog, generateInChat } from './Generate';
 import { generateModelDialog } from '../model3d/GenerateModel';
 import { isModelRefImage } from '../model3d/generate';
@@ -48,7 +49,7 @@ const GROUPS = [
 type Kind = typeof GROUPS[number]['id'];
 const inGroup = (k: string | undefined, g: Kind) => g === 'all' || (GROUPS.find((x) => x.id === g)!.kinds as readonly string[]).includes(k || '');
 
-/** Assets as a drawer pulled up from the bottom; expands to a full page. No folders: every asset in one grid. */
+/** Assets as a drawer pulled up from the bottom; expands to a full page. Folder tree on the left, matching assets in one grid. */
 export default function AssetDrawer() {
   const open = useStore((s) => s.bottomOpen && s.bottomTab === 'assets');
   const tree = useStore((s) => s.tree);
@@ -57,10 +58,19 @@ export default function AssetDrawer() {
   const full = useStore((s) => s.assetsFull);
   const setFull = (v: boolean) => set({ assetsFull: v });
   const [folder, setFolder] = useState('');
-  const dirs = useMemo(() => folderList(tree), [tree]);
-  useEffect(() => { if (folder && !dirs.some((d) => d.path === folder)) setFolder(''); }, [dirs, folder]);
-  const items = useMemo(() => flat(tree).filter((n) => inGroup(n.kind, kind) && (!folder || n.path.startsWith(folder + '/')) && (!q || n.name.toLowerCase().includes(q.toLowerCase()))), [tree, q, kind, folder]);
-  const counts = useMemo(() => { const all = flat(tree); const c = {} as Record<Kind, number>; for (const g of GROUPS) c[g.id] = all.filter((n) => inGroup(n.kind, g.id)).length; return c; }, [tree]);
+  const project = useStore((s) => s.info?.workspace || '');
+  const [expanded, setExpanded] = useState<Set<string>>(() => loadExpandedFolders(project));
+  useEffect(() => { setExpanded(loadExpandedFolders(project)); }, [project]);
+  const dirs = useMemo(() => folderPaths(tree), [tree]);
+  const rows = useMemo(() => folderRows(tree, expanded), [tree, expanded]);
+  useEffect(() => { if (folder && !dirs.includes(folder)) setFolder(''); }, [dirs, folder]);
+  const items = useMemo(() => flatAssets(tree).filter((n) => inGroup(n.kind, kind) && (!folder || n.path.startsWith(folder + '/')) && (!q || n.name.toLowerCase().includes(q.toLowerCase()))), [tree, q, kind, folder]);
+  const counts = useMemo(() => { const all = flatAssets(tree); const c = {} as Record<Kind, number>; for (const g of GROUPS) c[g.id] = all.filter((n) => inGroup(n.kind, g.id)).length; return c; }, [tree]);
+  const toggleFolder = (path: string) => {
+    const next = toggleExpandedFolder(expanded, path);
+    setExpanded(next);
+    saveExpandedFolders(project, next);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -103,12 +113,22 @@ export default function AssetDrawer() {
       <div className="drawer-main">
         <div className="afolders">
           <button className={!folder ? 'on' : ''} onClick={() => setFolder('')}><I.assets size={13} /><span>All assets</span><span className="n">{counts.all}</span></button>
-          {dirs.map((d) => (
-            <button key={d.path} className={folder === d.path ? 'on' : ''} style={{ paddingLeft: 8 + d.depth * 12 }} onClick={() => setFolder(d.path)} title={d.path}
-              onContextMenu={(e) => { e.preventDefault(); openMenu(e, [{ label: 'New sprite here…', onClick: () => newAssetDialog(d.path, 'sprite') }, { label: 'New folder here…', onClick: () => newAssetDialog(d.path, 'folder') }, { label: 'Show in Finder', onClick: () => api.post('/api/reveal', { path: d.path }) }]); }}>
-              <I.folder size={13} /><span>{d.name}</span>{d.count > 0 && <span className="n">{d.count}</span>}
-            </button>
-          ))}
+          {rows.map((d) => {
+            const isOpen = expanded.has(d.path);
+            return (
+              <div key={d.path} className="afolder-row" style={{ paddingLeft: d.depth * 12 }}>
+                {d.hasChildren ? (
+                  <button className="afolder-toggle" onClick={() => toggleFolder(d.path)} title={isOpen ? `Collapse ${d.name}` : `Expand ${d.name}`} aria-label={isOpen ? `Collapse ${d.name}` : `Expand ${d.name}`} aria-expanded={isOpen}>
+                    {isOpen ? <I.chevronDown size={12} /> : <I.chevronRight size={12} />}
+                  </button>
+                ) : <span className="afolder-toggle" aria-hidden />}
+                <button className={'afolder-btn' + (folder === d.path ? ' on' : '')} onClick={() => setFolder(d.path)} title={d.path}
+                  onContextMenu={(e) => { e.preventDefault(); openMenu(e, [{ label: 'New sprite here…', onClick: () => newAssetDialog(d.path, 'sprite') }, { label: 'New folder here…', onClick: () => newAssetDialog(d.path, 'folder') }, { label: 'Show in Finder', onClick: () => api.post('/api/reveal', { path: d.path }) }]); }}>
+                  <I.folder size={13} /><span>{d.name}</span>{d.count > 0 && <span className="n">{d.count}</span>}
+                </button>
+              </div>
+            );
+          })}
         </div>
         <div className="drawer-body">
           <Grid items={items} onOpen={() => { if (full) setFull(false); }} />
@@ -134,18 +154,6 @@ function pickImport(sheet = false) {
   };
   inp.click();
 }
-
-/** Every folder in the project (depth-first), with how many assets sit anywhere inside it. */
-function folderList(nodes: TreeNode[], depth = 0, out: { path: string; name: string; depth: number; count: number }[] = []) {
-  for (const n of nodes) {
-    if (n.type !== 'dir') continue;
-    out.push({ path: n.path, name: n.name, depth, count: flat(n.children || []).length });
-    folderList(n.children || [], depth + 1, out);
-  }
-  return out;
-}
-
-function flat(nodes: TreeNode[], out: TreeNode[] = []) { for (const n of nodes) { if (n.type === 'file' && n.kind && ASSET_KINDS.includes(n.kind) && !/^(AGENTS|CLAUDE)\.md$/.test(n.path)) out.push(n); if (n.children) flat(n.children, out); } return out; }
 
 function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
   const spritePath = useStore((s) => s.spritePath), scenePath = useStore((s) => s.scenePath), view = useStore((s) => s.view), imagePath = useStore((s) => s.imagePath);

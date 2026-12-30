@@ -2,12 +2,11 @@
 // three.js only downloads when someone looks at a model.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { api, isScene3dPath } from './api';
 import { readVox } from './formats';
 import { formatSceneErrors, loadSceneFile } from '../model3d/scene';
-import { buildTHREEScene, createTextureCache } from '../model3d/load';
+import { buildTHREEScene, createTextureCache, loadModelFile } from '../model3d/load';
 
 export type ViewName = 'persp' | 'front' | 'right' | 'back' | 'left';
 
@@ -333,6 +332,7 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
   const ext = path.split('.').pop()!.toLowerCase();
   let obj: THREE.Object3D;
   let bounds: { min: number[]; max: number[] } | null = null;
+  let extraDispose: (() => void) | null = null;
   if (ext === 'vox') {
     const v = await readVox(path);
     const geo = new THREE.BoxGeometry(1, 1, 1);
@@ -348,11 +348,19 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
     obj = new OBJLoader().parse(await (await fetch(api.fileUrl(path, Date.now()))).text());
     obj.traverse((c: any) => { if (c.isMesh && (!c.material || Array.isArray(c.material) === false && !c.material.map)) c.material = new THREE.MeshStandardMaterial({ color: 0xc8c8d0, roughness: 0.7 }); });
   } else {
-    const gltf = await new GLTFLoader().loadAsync(api.fileUrl(path, Date.now()));
-    obj = gltf.scene;
-    if (gltf.animations.length) {
-      const mixer = new THREE.AnimationMixer(obj); mixer.clipAction(gltf.animations[0]).play();
-      const clock = new THREE.Clock(); (obj as any).__tick = () => mixer.update(clock.getDelta());
+    // Share the 3D tab loader so previews resolve external images relative to the model and show
+    // the same material edits and textures.
+    const cache = createTextureCache();
+    try {
+      const loaded = await loadModelFile(path);
+      const built = await buildTHREEScene(loaded.model, { textures: true, textureCache: cache });
+      obj = built.object;
+      bounds = built.bounds;
+      extraDispose = () => cache.dispose();
+    } catch (e) {
+      cache.dispose();
+      viewer.dispose();
+      throw e;
     }
   }
   // Centre preview content on the origin so auto-rotation spins around the model.
@@ -371,7 +379,7 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
   let tickRaf = 0;
   const pump = () => { tick(); tickRaf = requestAnimationFrame(pump); };
   pump();
-  return () => { cancelAnimationFrame(tickRaf); viewer.dispose(); };
+  return () => { extraDispose?.(); cancelAnimationFrame(tickRaf); viewer.dispose(); };
 }
 
 /** Preview a .scene3d.json prefab: assembled visible instances with transforms and LOD selection. */

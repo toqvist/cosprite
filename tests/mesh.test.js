@@ -6,7 +6,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { parseGLB, serializeGLB, MeshError, eulerToQuat, quatToEuler, trsMatrix } from '../shared/mesh/gltf.js';
-import { loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh, addPrimitiveNode, duplicateNode, deleteNodes, applyWorldTransform } from '../shared/mesh/model.js';
+import {
+  loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh,
+  addPrimitiveNode, duplicateNode, deleteNodes, applyWorldTransform,
+  setMaterial, addMaterialForNode, setMaterialBaseColorTexture, resolveModelUri, relativeModelUri,
+} from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { loadMeshFromFile, writeMeshToFile } from '../shared/mesh/io.js';
 import { renderFourView, renderTurntable, projectPoint, VIEW_ORDER } from '../shared/mesh/render.js';
@@ -157,6 +161,144 @@ describe('texture loading', () => {
       expect(info.status).toBe(0);
       expect(info.stdout).toContain('textured');
     }
+  });
+});
+
+describe('material and texture editing', () => {
+  it('edits material properties on a copy and round-trips through the glTF writer', () => {
+    const doc = JSON.parse(cubeGLTF({ color: [0.5, 0.5, 0.5, 1] }));
+    const edited = setMaterial(doc, 0, { name: 'Painted', baseColorFactor: [0.2, 0.4, 0.6, 1], alphaMode: 'BLEND', doubleSided: true });
+    expect(doc.materials[0].name).toBe('colour'); // the input document is untouched
+    expect(doc.materials[0].alphaMode).toBeUndefined();
+    expect(edited.materials[0]).toMatchObject({ name: 'Painted', alphaMode: 'BLEND', doubleSided: true });
+
+    const model = loadMesh(serializeMesh(edited, { format: 'gltf' }));
+    expect(model.materials[0]).toMatchObject({ name: 'Painted', alphaMode: 'BLEND', doubleSided: true });
+    expect(model.materials[0].baseColorFactor).toEqual([0.2, 0.4, 0.6, 1]);
+    expect(validateMesh(model).ok).toBe(true);
+    const png = PNG.sync.read(renderFourView(model, { size: 64, shading: 'flat', views: ['front'] }));
+    const original = PNG.sync.read(renderFourView(loadMesh(JSON.stringify(doc)), { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(png, 32, 32)).not.toEqual(pixelAt(original, 32, 32));
+
+    expect(() => setMaterial(doc, 5, {})).toThrow(/material 5/);
+    expect(() => setMaterial(doc, 0, { alphaMode: 'SOLID' })).toThrow(/alphaMode/);
+    expect(() => setMaterial(doc, 0, { baseColorFactor: [2, 0, 0, 1] })).toThrow(/baseColorFactor/);
+    expect(() => setMaterial(doc, 0, { doubleSided: 'yes' })).toThrow(/doubleSided/);
+    expect(() => setMaterial(doc, 0, { name: 4 })).toThrow(/name/);
+  });
+
+  it('creates a material for an untextured node without one', () => {
+    const { json, bin } = cubeDoc();
+    expect(json.materials).toBeUndefined();
+    const added = addMaterialForNode(json, 0, { name: 'Paint', baseColorFactor: [0.8, 0.2, 0.2, 1] });
+    expect(added.index).toBe(0);
+    expect(json.materials).toBeUndefined();
+    const model = loadMesh(serializeMesh(added.doc, { format: 'glb', bin }));
+    expect(model.materials[0]).toMatchObject({ name: 'Paint', baseColorFactor: [0.8, 0.2, 0.2, 1] });
+    expect(model.primitives[0].materialIndex).toBe(0);
+    expect(model.primitives[0].material.name).toBe('Paint');
+    expect(() => addMaterialForNode(json, 9, {})).toThrow(/node 9/);
+  });
+
+  it('assigns an external project image beside the model, saves, reloads and renders it', () => {
+    const dir = tmp();
+    const imgFile = path.join(dir, 'textures', 'wood.png');
+    fs.mkdirSync(path.dirname(imgFile), { recursive: true });
+    fs.writeFileSync(imgFile, TEXTURE_BYTES.solid);
+    const { json, bin } = cubeDoc({ color: [1, 1, 1, 1] });
+    const rel = relativeModelUri('models/prop.gltf', 'models/textures/wood.png');
+    expect(rel).toBe('textures/wood.png');
+    const edited = setMaterialBaseColorTexture(json, 0, { uri: rel, mimeType: 'image/png' });
+    expect(edited.images).toEqual([{ uri: 'textures/wood.png', mimeType: 'image/png' }]);
+    expect(edited.materials[0].pbrMetallicRoughness.baseColorTexture).toEqual({ index: 0 });
+    const gltf = JSON.parse(serializeMesh(edited, { format: 'gltf' }));
+    gltf.buffers[0].uri = 'data:application/octet-stream;base64,' + Buffer.from(bin).toString('base64');
+    const modelFile = path.join(dir, 'prop.gltf');
+    fs.writeFileSync(modelFile, JSON.stringify(gltf));
+
+    const model = loadMeshFromFile(modelFile);
+    const ref = model.materials[0].baseColorTexture;
+    expect(ref.image.uri).toBe('textures/wood.png');
+    expect(Buffer.from(ref.image.bytes)).toEqual(TEXTURE_BYTES.solid);
+    expect(validateMesh(model).errors).toEqual([]);
+    const png = PNG.sync.read(renderFourView(model, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(png, 32, 32)).toEqual([51, 102, 153, 255]);
+  });
+
+  it('embeds an image from elsewhere in the project, replaces it cleanly and clears the slot', () => {
+    const { json, bin } = cubeDoc({ color: [1, 1, 1, 1] });
+    const embedded = setMaterialBaseColorTexture(json, 0, { bytes: TEXTURE_BYTES.split, mimeType: 'image/png' });
+    expect(embedded.images).toHaveLength(1);
+    expect(embedded.images[0].uri).toMatch(/^data:image\/png;base64,/);
+    const embeddedModel = loadMesh(serializeMesh(embedded, { format: 'glb', bin }));
+    expect(Buffer.from(embeddedModel.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    expect(validateMesh(embeddedModel).errors).toEqual([]);
+    const splitPng = PNG.sync.read(renderFourView(embeddedModel, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(splitPng, 20, 32)[0]).toBeGreaterThan(pixelAt(splitPng, 20, 32)[2]);
+    expect(pixelAt(splitPng, 44, 32)[2]).toBeGreaterThan(pixelAt(splitPng, 44, 32)[0]);
+
+    // Replacing an embedded image with a sibling external file reuses its image entry.
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, 'wood.png'), TEXTURE_BYTES.solid);
+    const replaced = setMaterialBaseColorTexture(embedded, 0, { uri: 'wood.png', mimeType: 'image/png' });
+    expect(replaced.images).toHaveLength(1);
+    expect(replaced.images[0]).toEqual({ uri: 'wood.png', mimeType: 'image/png' });
+    const modelFile = path.join(dir, 'box.glb');
+    fs.writeFileSync(modelFile, serializeMesh(replaced, { format: 'glb', bin }));
+    const model = loadMeshFromFile(modelFile);
+    expect(model.materials[0].baseColorTexture.image.uri).toBe('wood.png');
+    expect(Buffer.from(model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.solid);
+    const png = PNG.sync.read(renderFourView(model, { size: 64, shading: 'flat', views: ['front'] }));
+    expect(pixelAt(png, 32, 32)).toEqual([51, 102, 153, 255]);
+
+    const cleared = setMaterialBaseColorTexture(replaced, 0, null);
+    expect(cleared.materials[0].pbrMetallicRoughness.baseColorTexture).toBeUndefined();
+    const clearedModel = loadMesh(serializeMesh(cleared, { format: 'glb', bin }));
+    expect(clearedModel.materials[0].textured).toBe(false);
+    expect(clearedModel.materials[0].baseColorTexture).toBeNull();
+    const flatPng = renderFourView(clearedModel, { size: 64, shading: 'flat', views: ['front'] });
+    expect(Buffer.compare(Buffer.from(flatPng), Buffer.from(renderFourView(model, { size: 64, shading: 'flat', views: ['front'] })))).not.toBe(0);
+  });
+
+  it('refreshes validation when adding or clearing a texture on a mesh without UVs', () => {
+    const { json, bin } = cubeDoc({ color: [1, 1, 1, 1], uvs: false });
+    const before = validateMesh(loadMesh(serializeMesh(json, { format: 'glb', bin })));
+    expect(before.ok).toBe(true);
+    expect(codes(before, 'warnings')).toContain('missing-uvs');
+    const textured = setMaterialBaseColorTexture(json, 0, { bytes: TEXTURE_BYTES.solid, mimeType: 'image/png' });
+    const withTex = validateMesh(loadMesh(serializeMesh(textured, { format: 'glb', bin })));
+    expect(withTex.ok).toBe(false);
+    expect(codes(withTex)).toContain('textured-without-uvs');
+    const cleared = validateMesh(loadMesh(serializeMesh(setMaterialBaseColorTexture(textured, 0, null), { format: 'glb', bin })));
+    expect(cleared.ok).toBe(true);
+    expect(codes(cleared, 'warnings')).toContain('missing-uvs');
+    expect(codes(cleared)).not.toContain('textured-without-uvs');
+  });
+
+  it('resolves texture paths relative to the model and refuses escaping or missing ones', () => {
+    const doc = JSON.parse(cubeGLTF({ color: [1, 1, 1, 1] }));
+    expect(relativeModelUri('models/box.gltf', 'assets/wood.png')).toBe('../assets/wood.png');
+    expect(relativeModelUri('models/box.gltf', 'models/wood.png')).toBe('wood.png');
+    expect(() => relativeModelUri('models/box.gltf', '../outside.png')).toThrow(/escapes the project/);
+    expect(() => relativeModelUri('models/box.gltf', '/abs.png')).toThrow(/not a relative path/);
+    expect(resolveModelUri('models/box.gltf', '../assets/wood.png')).toBe('assets/wood.png');
+    expect(() => resolveModelUri('models/box.gltf', '../../outside.png')).toThrow(/escapes the project/);
+    expect(() => setMaterialBaseColorTexture(doc, 0, { uri: '../outside.png' })).toThrow(/escapes the model folder/);
+    expect(() => setMaterialBaseColorTexture(doc, 0, { uri: '/etc/passwd' })).toThrow(/relative to the model/);
+    expect(() => setMaterialBaseColorTexture(doc, 0, { uri: 'https://example.com/a.png' })).toThrow(/relative to the model/);
+    expect(() => setMaterialBaseColorTexture(doc, 0, { bytes: Buffer.from('not an image') })).toThrow(/PNG and JPEG/);
+    expect(() => setMaterialBaseColorTexture(doc, 0, {})).toThrow(/image/);
+
+    const dir = tmp();
+    const file = path.join(dir, 'model.gltf');
+    const bad = JSON.parse(cubeGLTF({ textured: true }));
+    bad.images[0].uri = '../escape.png';
+    fs.writeFileSync(file, JSON.stringify(bad));
+    const model = loadMeshFromFile(file);
+    const res = validateMesh(model);
+    expect(res.ok).toBe(true);
+    const warning = res.warnings.find((w) => w.code === 'unresolved-image');
+    expect(warning?.message).toMatch(/bad path/);
   });
 });
 

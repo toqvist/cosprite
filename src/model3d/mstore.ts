@@ -5,7 +5,7 @@ import { create } from 'zustand';
 import { api, bytesToBase64, isScene3dPath } from '../lib/api';
 import { MM, R3, R3C, R3E, R3M, S3 } from './lib';
 import type { MeshModel } from './lib';
-import { loadModelFile, modelFormat, resolveRelPath } from './load';
+import { loadModelFile, modelFormat, resolveRelPath, readTextureImage } from './load';
 import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState } from './scene';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
@@ -345,22 +345,24 @@ export async function saveModel() {
 export async function flushModelSave() { if (saveTimer) await saveModel(); }
 
 /** Replace the document with an edited one, keeping the previous snapshot for undo. */
-export function modelCommit(doc: ModelDoc, record = true, opts: { bin?: Uint8Array | null; buffers?: Uint8Array[] | null } = {}) {
+export function modelCommit(doc: ModelDoc, record = true, opts: { bin?: Uint8Array | null; buffers?: Uint8Array[] | null; images?: Record<string, Uint8Array> | null } = {}): boolean {
   const s = mget();
-  if (!s.doc) return;
+  if (!s.doc) return false;
   const bin = opts.bin !== undefined ? opts.bin : s.bin;
   const buffers = opts.buffers !== undefined ? opts.buffers : s.buffers;
+  const nextImages = opts.images || s.images;
   let model: MeshModel;
-  try { model = loadDoc(doc, buffers, s.images); }
-  catch (e) { mtoast('Edit failed: ' + (e as Error).message); return; }
+  try { model = loadDoc(doc, buffers, nextImages); }
+  catch (e) { mtoast('Edit failed: ' + (e as Error).message); return false; }
   const next = {
-    doc, model, bin, buffers,
+    doc, model, bin, buffers, ...(opts.images ? { images: opts.images } : {}),
     past: record ? [...s.past, snapshotOf(s)].slice(-100) : s.past,
     future: record ? [] : s.future,
     sel: pruneSel(s.sel, doc),
   };
   mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
   scheduleSave();
+  return true;
 }
 
 export function modelEditNode(index: number, patch: { translation?: number[]; rotation?: number[]; scale?: number[] }) {
@@ -432,6 +434,37 @@ export function modelTransformSelection(matrix: ArrayLike<number>, opts: { recor
   }
 }
 
+export type MaterialPatch = {
+  name?: string;
+  baseColorFactor?: number[];
+  alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
+  doubleSided?: boolean;
+};
+
+/** Material index of the node's first primitive that has one; omitted index edits this material. */
+function nodeMaterialIndex(nodeIndex: number, materialIndex?: number | null): number | null {
+  if (materialIndex !== undefined) return materialIndex;
+  const s = mget();
+  const found = (s.model?.primitives || []).find((p: any) => p.nodeIndex === nodeIndex && p.materialIndex != null);
+  return found ? found.materialIndex : null;
+}
+
+/** Edit a material's name, base colour, alpha mode or double-sided flag; creates a material when the node has none. */
+export function modelEditMaterial(nodeIndex: number, patch: MaterialPatch, materialIndex?: number | null): boolean {
+  const s = mget();
+  if (!s.doc) return false;
+  const index = nodeMaterialIndex(nodeIndex, materialIndex);
+  try {
+    const doc = index == null
+      ? (MM.addMaterialForNode(s.doc, nodeIndex, patch) as { doc: ModelDoc }).doc
+      : MM.setMaterial(s.doc, index, patch) as ModelDoc;
+    return modelCommit(doc);
+  } catch (e) {
+    mtoast((e as Error).message);
+    return false;
+  }
+}
+
 let gestureBase: ModelSnapshot | null = null;
 
 /** Start a drag gesture: live edits record no history until endModelGesture. */
@@ -451,6 +484,44 @@ export function endModelGesture(changed = true) {
 }
 
 export function cancelModelGesture() { gestureBase = null; }
+
+/** Set, replace or clear a material's base-colour texture from a project image path; null clears it. */
+export async function modelSetMaterialTexture(nodeIndex: number, imagePath: string | null, materialIndex?: number | null): Promise<boolean> {
+  const s = mget();
+  if (!s.doc || !s.path) return false;
+  if (imagePath == null || imagePath === '') {
+    const index = nodeMaterialIndex(nodeIndex, materialIndex);
+    if (index == null) return false;
+    try { return modelCommit(MM.setMaterialBaseColorTexture(s.doc, index, null) as ModelDoc); }
+    catch (e) { mtoast((e as Error).message); return false; }
+  }
+  let rel: string;
+  try { rel = MM.relativeModelUri(s.path, String(imagePath)) as string; }
+  catch (e) { mtoast((e as Error).message); return false; }
+  let image: { bytes: Uint8Array; mimeType: string };
+  try { image = await readTextureImage(String(imagePath)); }
+  catch (e) { mtoast((e as Error).message); return false; }
+  const cur = mget();
+  if (!cur.doc || !cur.path || cur.path !== s.path) return false;
+  // Images inside the model's folder stay external relative URIs; anything else would need a `..`
+  // path that the mesh CLI refuses, so its bytes are embedded instead.
+  const embed = rel.split('/').includes('..');
+  const images = embed ? cur.images : { ...(cur.images || {}), [rel]: image.bytes };
+  try {
+    let doc = cur.doc;
+    let index = nodeMaterialIndex(nodeIndex, materialIndex);
+    if (index == null) {
+      const added = MM.addMaterialForNode(doc, nodeIndex, {}) as { doc: ModelDoc; index: number };
+      doc = added.doc;
+      index = added.index;
+    }
+    doc = MM.setMaterialBaseColorTexture(doc, index, embed ? { bytes: image.bytes, mimeType: image.mimeType } : { uri: rel, mimeType: image.mimeType }) as ModelDoc;
+    return modelCommit(doc, true, embed ? {} : { images });
+  } catch (e) {
+    mtoast((e as Error).message);
+    return false;
+  }
+}
 
 /** Replace the rig3d sidecar state with an edited copy, keeping history for undo. */
 export function rigCommit(rig: any, record = true) {

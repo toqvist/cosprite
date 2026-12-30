@@ -76,7 +76,7 @@ export const useStore = create<State>(() => ({
   // Everything starts closed so the canvas gets the room; the agent rail, assets dock and inspector open on demand.
   leftOpen: false, rightOpen: false, agentOpen: false, timelineOpen: true, colorsOpen: false,
   bottomOpen: false, bottomTab: 'timeline', assetsFull: false,
-  agentWidth: Number(localStorage.getItem('agentWidth')) || 380,
+  agentWidth: Number(safeLocal('agentWidth')) || 380,
 }));
 
 const S = useStore;

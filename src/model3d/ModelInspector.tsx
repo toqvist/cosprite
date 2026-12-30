@@ -1,9 +1,11 @@
 // Right-hand panel for the 3D tab: node tree, local transform fields (position, rotation in
-// degrees, scale), bounds/statistics and the shared mesh validation report.
+// degrees, scale), material fields (name, base colour, alpha mode, double-sided flag, base-colour
+// texture), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, mtoast, modelEditNode, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels } from './mstore';
+import { useM, mset, mtoast, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels } from './mstore';
 import { GL, MM, MV, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
+import { useStore, flatten } from '../store';
 import { I } from '../components/Icons';
 
 const r = (v: number, d = 3) => { const x = Number(Number(v).toFixed(d)); return Object.is(x, -0) ? 0 : x; };
@@ -104,6 +106,7 @@ function GltfModelInspector() {
         <div className="scroll">
           {selJoint && rig && doc && <JointPoseSection key={selJoint} jointId={selJoint} rig={rig} doc={doc} />}
           {one && doc && <TransformSection key={one.index} node={one} doc={doc} />}
+          {one && model && <MaterialsSection key={'mat-' + one.index} node={one} model={model} />}
           {validation && <StatsSection model={model!} validation={validation} />}
         </div>
       </div>
@@ -122,6 +125,151 @@ function TransformSection({ node, doc }: { node: ModelNode; doc: any; }) {
       <Vec3Row label="Rotation" values={eulerDeg} step={5} onCommit={(deg) => modelEditNode(node.index, { rotation: GL.eulerToQuat(deg.map((d) => (d * Math.PI) / 180)) })} />
       <Vec3Row label="Scale" values={trs.scale} step={0.1} onCommit={(v) => modelEditNode(node.index, { scale: v })} />
       <p className="faint vnote">Rotation is in degrees (X, Y, Z order; stored as a quaternion).</p>
+    </div>
+  );
+}
+
+function MaterialsSection({ node, model }: { node: ModelNode; model: MeshModel }) {
+  const path = useM((s) => s.path);
+  const tree = useStore((s) => s.tree);
+  const [pick, setPick] = useState<number | null | 'auto'>('auto');
+  const [busy, setBusy] = useState(false);
+  const prims = useMemo(() => (model.primitives || []).filter((p: any) => p.nodeIndex === node.index), [model, node.index]);
+  const images = useMemo(() => flatten(tree).filter((n) => n.kind === 'image'), [tree]);
+  if (!prims.length) {
+    return <div className="section"><div className="section-t">Material</div><p className="faint vnote">This node has no mesh.</p></div>;
+  }
+  const options: (number | null)[] = [];
+  for (const p of prims) { const mi = (p.materialIndex ?? null) as number | null; if (!options.some((x) => x === mi)) options.push(mi); }
+  const chosen = pick !== 'auto' && options.includes(pick) ? pick : options[0];
+  const material = chosen != null ? model.materials?.[chosen] || null : null;
+  const name = material?.name || (chosen == null ? 'default' : `material_${chosen}`);
+  const factor: number[] = material?.baseColorFactor || [1, 1, 1, 1];
+  const alphaMode = material?.alphaMode || 'OPAQUE';
+  const doubleSided = !!material?.doubleSided;
+  const ref = material?.baseColorTexture || null;
+  const texUri = ref?.image?.uri ? String(ref.image.uri) : null;
+  const texError = ref?.image?.error ? String(ref.image.error) : null;
+  let textureValue = '';
+  let textureLabel = '';
+  if (ref) {
+    if (texUri && !texUri.startsWith('data:')) {
+      let resolved: string | null = null;
+      try { resolved = path ? (GL.resolveModelUri(path, texUri) as string) : null; } catch { resolved = null; }
+      textureValue = resolved || '__uri__';
+      textureLabel = resolved || texUri;
+    } else {
+      textureValue = '__embedded__';
+      textureLabel = 'Embedded image';
+    }
+  }
+  const extraOption = textureValue && !images.some((n) => n.path === textureValue)
+    ? { value: textureValue, label: texError ? `${textureLabel} (${texError})` : textureLabel }
+    : null;
+  const edit = (patch: Parameters<typeof modelEditMaterial>[1]) => modelEditMaterial(node.index, patch, chosen);
+  const applyTexture = async (imagePath: string | null) => {
+    if (busy) return;
+    setBusy(true);
+    try { await modelSetMaterialTexture(node.index, imagePath, chosen); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="section">
+      <div className="section-t">Material<span className="grow" /><span className="faint mono">{chosen == null ? 'default' : `material ${chosen}`}</span></div>
+      {options.length > 1 && (
+        <div className="row">
+          <label>Slot</label>
+          <div className="field"><select value={chosen == null ? '__default__' : String(chosen)} onChange={(e) => setPick(e.target.value === '__default__' ? null : Number(e.target.value))}>
+            {options.map((mi) => <option key={mi == null ? '__default__' : mi} value={mi == null ? '__default__' : mi}>{mi == null ? 'Default' : (model.materials?.[mi]?.name || `material ${mi}`)}</option>)}
+          </select></div>
+        </div>
+      )}
+      <NameRow value={name} onCommit={(v) => edit({ name: v })} />
+      <FactorRow label="Base colour" values={factor} onCommit={(v) => edit({ baseColorFactor: v })} />
+      <div className="row">
+        <label>Alpha mode</label>
+        <div className="field"><select value={alphaMode} onChange={(e) => edit({ alphaMode: e.target.value as 'OPAQUE' | 'MASK' | 'BLEND' })}>
+          <option value="OPAQUE">Opaque</option>
+          <option value="MASK">Masked</option>
+          <option value="BLEND">Blended</option>
+        </select></div>
+      </div>
+      <div className="row">
+        <label style={{ flex: 1, width: 'auto' }}>Double-sided</label>
+        <button type="button" className={'toggle ' + (doubleSided ? 'on' : '')} aria-pressed={doubleSided} aria-label="Double-sided" title="Draw both sides of each face" onClick={() => edit({ doubleSided: !doubleSided })} />
+      </div>
+      <div className="row">
+        <label>Texture</label>
+        <div className="field">
+          <select value={textureValue} disabled={busy} onChange={(e) => {
+            const v = e.target.value;
+            if (!v) void applyTexture(null);
+            else if (!v.startsWith('__')) void applyTexture(v);
+          }}>
+            <option value="">None</option>
+            {extraOption && <option value={extraOption.value}>{extraOption.label}</option>}
+            {images.map((n) => <option key={n.path} value={n.path}>{n.path}</option>)}
+          </select>
+        </div>
+        {ref && <button className="ib xs" title="Clear base colour texture" aria-label="Clear base colour texture" disabled={busy} onClick={() => void applyTexture(null)}><I.close size={13} /></button>}
+      </div>
+      {texError && <p className="vnote" style={{ color: 'var(--danger)' }}>Texture image: {texError}{texUri && !texUri.startsWith('data:') ? ` (${texUri})` : ''}</p>}
+      {busy && <p className="faint vnote">Loading image…</p>}
+    </div>
+  );
+}
+
+function NameRow({ value, onCommit }: { value: string; onCommit: (name: string) => void }) {
+  const [text, setText] = useState(value);
+  useEffect(() => { setText(value); }, [value]);
+  const commit = () => {
+    const next = text.trim();
+    if (!next || next === value) { setText(value); return; }
+    onCommit(next);
+  };
+  return (
+    <div className="row">
+      <label>Name</label>
+      <div className="field">
+        <input value={text} onChange={(e) => setText(e.target.value)} onBlur={commit}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+            if (e.key === 'Escape') { setText(value); (e.target as HTMLInputElement).blur(); }
+          }} />
+      </div>
+    </div>
+  );
+}
+
+function FactorRow({ label, values, onCommit }: { label: string; values: number[]; onCommit: (next: number[]) => void }) {
+  const key = values.map((v) => r(v, 4)).join(',');
+  const [text, setText] = useState<string[]>(() => values.map(fmt));
+  useEffect(() => { setText(values.map(fmt)); }, [key]);
+  const commit = () => {
+    const next = text.map((t) => Number(t));
+    const cur = values.map((v) => r(v, 4));
+    if (next.some((v) => !Number.isFinite(v))) { setText(values.map(fmt)); return; }
+    const clamped = next.map((v) => Math.min(1, Math.max(0, v)));
+    if (clamped.every((v, i) => Math.abs(v - cur[i]) < 1e-6)) { setText(values.map(fmt)); return; }
+    onCommit(clamped);
+  };
+  return (
+    <div className="row">
+      <label>{label}</label>
+      {['R', 'G', 'B', 'A'].map((k, i) => (
+        <div className="field num-field" key={k}>
+          <span className="k">{k}</span>
+          <input type="number" step={0.05} min={0} max={1} value={text[i] ?? ''}
+            onChange={(e) => { const v = e.target.value; setText((t) => t.map((x, j) => (j === i ? v : x))); }}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') { setText(values.map(fmt)); (e.target as HTMLInputElement).blur(); }
+            }} />
+        </div>
+      ))}
     </div>
   );
 }

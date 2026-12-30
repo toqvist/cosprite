@@ -10,6 +10,9 @@ import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
 import { sceneContext } from '../shared/scene3d/export.js';
 import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { validateMesh } from '../shared/mesh/validate.js';
+import { parseRig3d } from '../shared/rig3d/model.js';
+import { parseAnim3d, findClip } from '../shared/rig3d/clips.js';
+import { evaluateFrame } from '../shared/rig3d/evaluate.js';
 
 let root;
 beforeAll(() => {
@@ -149,25 +152,59 @@ describe('sample project', () => {
     expect(check.ok).toBe(true);
     expect(scene.instances).toHaveLength(21);
     expect(new Set(scene.instances.map((i) => i.model)).size).toBe(17);
-    expect(scene.instances.some((i) => i.model === 'ledge-ninja.glb')).toBe(true);
+    expect(scene.instances.some((i) => i.model === 'ledge-ninja-perch.glb')).toBe(true);
+    expect(scene.instances.some((i) => i.model === 'ledge-ninja.glb')).toBe(false);
     const newModels = fs.readdirSync(modelsDir).filter((n) => n.startsWith('ledge-') && n.endsWith('.glb') && n !== 'ledge-opening-3d.glb');
-    expect(newModels).toHaveLength(14);
+    expect(newModels).toHaveLength(15);
     for (const f of [...newModels, 'tower-tall.glb', 'tower.glb', 'tower-short.glb']) {
       const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: true });
       expect(result.errors, f).toEqual([]);
       expect(result.warnings, f).toEqual([]);
     }
   });
-  it('maps an embedded palette texture onto the ledge ninja', () => {
-    const ninja = loadMeshFromFile(path.join(appDir, 'samples', 'neon-rooftop', 'models', 'ledge-ninja.glb'));
-    expect(ninja.images).toHaveLength(1);
-    expect(ninja.images[0].mimeType).toBe('image/png');
-    expect(ninja.images[0].bytes.length).toBeGreaterThan(0);
-    expect(ninja.primitives.length).toBeGreaterThan(0);
-    for (const prim of ninja.primitives) {
-      expect(prim.material?.textured).toBe(true);
-      expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
-      expect(prim.uvs?.length).toBeGreaterThan(0);
+  it('rigs a neutral T-pose ledge ninja and poses it into the perched bake', () => {
+    const modelsDir = path.join(appDir, 'samples', 'neon-rooftop', 'models');
+    const ninja = loadMeshFromFile(path.join(modelsDir, 'ledge-ninja.glb'));
+    // Neutral T-pose: arms straight out along X span wider than the 1.75 m height.
+    expect(ninja.bounds.size[1]).toBeCloseTo(1.75, 3);
+    expect(ninja.bounds.size[0]).toBeGreaterThan(1.8);
+    expect(ninja.skins).toHaveLength(1);
+    expect(ninja.primitives.every((p) => p.skinned)).toBe(true);
+    const rig = parseRig3d(fs.readFileSync(path.join(modelsDir, 'ledge-ninja.rig3d.json'), 'utf8'));
+    expect(rig.skeleton.joints.map((j) => j.id)).toEqual(expect.arrayContaining([
+      'hips', 'spine', 'neck', 'head', 'upperarm_l', 'upperarm_r', 'thigh_l', 'thigh_r',
+    ]));
+    const anim = parseAnim3d(fs.readFileSync(path.join(modelsDir, 'ledge-ninja.anim3d.json'), 'utf8'));
+    const clip = findClip(anim, 'perch');
+    expect(clip).toBeTruthy();
+    expect(clip.tracks.length).toBeGreaterThan(0);
+    const spanX = (pose) => {
+      let min = Infinity, max = -Infinity;
+      for (const prim of pose.model.primitives) {
+        for (let i = 0; i < prim.positions.length; i += 3) {
+          if (prim.positions[i] < min) min = prim.positions[i];
+          if (prim.positions[i] > max) max = prim.positions[i];
+        }
+      }
+      return max - min;
+    };
+    const rest = evaluateFrame(ninja, rig, anim, null, 0, { mesh: true, firstClip: false });
+    const perch = evaluateFrame(ninja, rig, anim, 'perch', 0, { mesh: true });
+    expect(spanX(rest)).toBeGreaterThan(1.8);
+    expect(spanX(perch)).toBeLessThan(1.3);
+  });
+  it('maps an embedded palette texture onto the ledge ninja and its perched bake', () => {
+    for (const file of ['ledge-ninja.glb', 'ledge-ninja-perch.glb']) {
+      const ninja = loadMeshFromFile(path.join(appDir, 'samples', 'neon-rooftop', 'models', file));
+      expect(ninja.images, file).toHaveLength(1);
+      expect(ninja.images[0].mimeType, file).toBe('image/png');
+      expect(ninja.images[0].bytes.length, file).toBeGreaterThan(0);
+      expect(ninja.primitives.length, file).toBeGreaterThan(0);
+      for (const prim of ninja.primitives) {
+        expect(prim.material?.textured, file).toBe(true);
+        expect(prim.material?.baseColorTexture?.image?.bytes.length, file).toBeGreaterThan(0);
+        expect(prim.uvs?.length, file).toBeGreaterThan(0);
+      }
     }
   });
   it('every scene object points at a sprite that exists, with a real animation tag', async () => {

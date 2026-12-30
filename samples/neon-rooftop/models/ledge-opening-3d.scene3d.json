@@ -29,7 +29,7 @@
     {
       "id": "ninja",
       "name": "Perched ninja",
-      "model": "ledge-ninja.glb",
+      "model": "ledge-ninja-perch.glb",
       "transform": {
         "p": [
           -5.55,

@@ -1,0 +1,158 @@
+{
+  "format": "cosprite/anim3d@1",
+  "fps": 24,
+  "clips": [
+    {
+      "id": "perch",
+      "length": 1,
+      "loop": false,
+      "fps": 24,
+      "tracks": [
+        {
+          "target": "joint:hips.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": 4
+            }
+          ]
+        },
+        {
+          "target": "joint:spine.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": 8
+            }
+          ]
+        },
+        {
+          "target": "joint:neck.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": -6
+            }
+          ]
+        },
+        {
+          "target": "joint:head.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": -4
+            }
+          ]
+        },
+        {
+          "target": "joint:upperarm_l.rz",
+          "keys": [
+            {
+              "f": 0,
+              "v": -80
+            }
+          ]
+        },
+        {
+          "target": "joint:upperarm_l.ry",
+          "keys": [
+            {
+              "f": 0,
+              "v": -62
+            }
+          ]
+        },
+        {
+          "target": "joint:forearm_l.ry",
+          "keys": [
+            {
+              "f": 0,
+              "v": -78
+            }
+          ]
+        },
+        {
+          "target": "joint:upperarm_r.rz",
+          "keys": [
+            {
+              "f": 0,
+              "v": 80
+            }
+          ]
+        },
+        {
+          "target": "joint:upperarm_r.ry",
+          "keys": [
+            {
+              "f": 0,
+              "v": -68
+            }
+          ]
+        },
+        {
+          "target": "joint:forearm_r.ry",
+          "keys": [
+            {
+              "f": 0,
+              "v": 18
+            }
+          ]
+        },
+        {
+          "target": "joint:thigh_l.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": -64
+            }
+          ]
+        },
+        {
+          "target": "joint:shin_l.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": 82
+            }
+          ]
+        },
+        {
+          "target": "joint:foot_l.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": -18
+            }
+          ]
+        },
+        {
+          "target": "joint:thigh_r.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": 46
+            }
+          ]
+        },
+        {
+          "target": "joint:shin_r.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": 38
+            }
+          ]
+        },
+        {
+          "target": "joint:foot_r.rx",
+          "keys": [
+            {
+              "f": 0,
+              "v": -20
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,455 @@
+{
+  "format": "cosprite/rig3d@1",
+  "gltf": "ledge-ninja.glb",
+  "skeleton": {
+    "joints": [
+      {
+        "id": "root",
+        "name": "root",
+        "node": 1,
+        "parent": null,
+        "bind": {
+          "t": [
+            0,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "control": true
+      },
+      {
+        "id": "hips",
+        "name": "hips",
+        "node": 2,
+        "parent": "root",
+        "bind": {
+          "t": [
+            0,
+            0.9,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "spine",
+        "name": "spine",
+        "node": 3,
+        "parent": "hips",
+        "bind": {
+          "t": [
+            0,
+            0.29999999999999993,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "neck",
+        "name": "neck",
+        "node": 4,
+        "parent": "spine",
+        "bind": {
+          "t": [
+            0,
+            0.14000000000000012,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "head",
+        "name": "head",
+        "node": 5,
+        "parent": "neck",
+        "bind": {
+          "t": [
+            0,
+            0.07999999999999985,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "upperarm_l",
+        "name": "upperarm_l",
+        "node": 6,
+        "parent": "spine",
+        "bind": {
+          "t": [
+            0.33,
+            -0.09999999999999987,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "forearm_l",
+        "name": "forearm_l",
+        "node": 7,
+        "parent": "upperarm_l",
+        "bind": {
+          "t": [
+            0.26999999999999996,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "hand_l",
+        "name": "hand_l",
+        "node": 8,
+        "parent": "forearm_l",
+        "bind": {
+          "t": [
+            0.16000000000000003,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.14
+      },
+      {
+        "id": "thigh_l",
+        "name": "thigh_l",
+        "node": 9,
+        "parent": "hips",
+        "bind": {
+          "t": [
+            0.17,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.4204759208325728
+      },
+      {
+        "id": "shin_l",
+        "name": "shin_l",
+        "node": 10,
+        "parent": "thigh_l",
+        "bind": {
+          "t": [
+            0,
+            -0.42000000000000004,
+            0.02
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.340587727318528
+      },
+      {
+        "id": "foot_l",
+        "name": "foot_l",
+        "node": 11,
+        "parent": "shin_l",
+        "bind": {
+          "t": [
+            0,
+            -0.33999999999999997,
+            -0.02
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.223606797749979
+      },
+      {
+        "id": "upperarm_r",
+        "name": "upperarm_r",
+        "node": 12,
+        "parent": "spine",
+        "bind": {
+          "t": [
+            -0.33,
+            -0.09999999999999987,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "forearm_r",
+        "name": "forearm_r",
+        "node": 13,
+        "parent": "upperarm_r",
+        "bind": {
+          "t": [
+            -0.26999999999999996,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "hand_r",
+        "name": "hand_r",
+        "node": 14,
+        "parent": "forearm_r",
+        "bind": {
+          "t": [
+            -0.16000000000000003,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.14
+      },
+      {
+        "id": "thigh_r",
+        "name": "thigh_r",
+        "node": 15,
+        "parent": "hips",
+        "bind": {
+          "t": [
+            -0.17,
+            0,
+            0
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.4204759208325728
+      },
+      {
+        "id": "shin_r",
+        "name": "shin_r",
+        "node": 16,
+        "parent": "thigh_r",
+        "bind": {
+          "t": [
+            0,
+            -0.42000000000000004,
+            0.02
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.340587727318528
+      },
+      {
+        "id": "foot_r",
+        "name": "foot_r",
+        "node": 17,
+        "parent": "shin_r",
+        "bind": {
+          "t": [
+            0,
+            -0.33999999999999997,
+            -0.02
+          ],
+          "r": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "s": [
+            1,
+            1,
+            1
+          ]
+        },
+        "length": 0.223606797749979
+      }
+    ],
+    "roles": {
+      "root": "root",
+      "hips": "hips",
+      "spine": [
+        "spine"
+      ],
+      "neck": "neck",
+      "head": "head",
+      "arm_l": [
+        "upperarm_l",
+        "forearm_l",
+        "hand_l"
+      ],
+      "leg_l": [
+        "thigh_l",
+        "shin_l",
+        "foot_l"
+      ],
+      "arm_r": [
+        "upperarm_r",
+        "forearm_r",
+        "hand_r"
+      ],
+      "leg_r": [
+        "thigh_r",
+        "shin_r",
+        "foot_r"
+      ],
+      "ground": 0
+    }
+  }
+}

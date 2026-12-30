@@ -77,7 +77,7 @@ export function GenerateModelDialog({ initialRef = '', close }: { initialRef?: s
     if (!canSubmitModelGen(jobRef.current)) return;
     if (loadError) { setFormError(loadError); return; }
     if (!configured) {
-      setFormError(provider ? `Add a ${provider.name} API key in 3D provider settings first.` : 'Choose a configured provider first.');
+      setFormError(provider ? `Add a ${provider.name} API key in 3D provider settings first.` : 'Connect a 3D model provider in 3D provider settings first.');
       return;
     }
     if (!requestCheck.ok || !requestCheck.body) {
@@ -116,7 +116,7 @@ export function GenerateModelDialog({ initialRef = '', close }: { initialRef?: s
       <h2><I.cube size={16} /> Generate 3D model</h2>
       <p>Turn a prompt or a project image into a GLB in the project’s models folder, with a provenance sidecar beside it.</p>
       <p className="warn">
-        Each run spends {provider ? `${provider.name} credits` : 'your provider’s credits'}: about 30–40 for Tripo’s default H3.5 model before options.
+        Each run spends {provider ? `${provider.name} credits` : 'your provider’s credits'}.
         The provider bills you directly; a submitted run cannot be undone.
       </p>
 
@@ -124,7 +124,7 @@ export function GenerateModelDialog({ initialRef = '', close }: { initialRef?: s
       {loadError && <p className="warn" role="alert">Could not load 3D providers: {loadError}</p>}
       {info && !configured && (
         <>
-          <p className="warn">No {provider?.name || '3D'} API key saved yet. Add one in 3D provider settings before generating.</p>
+          <p className="warn">{provider ? `No ${provider.name} API key saved yet. Add one in 3D provider settings before generating.` : 'No 3D model provider is connected yet. Add one in 3D provider settings before generating.'}</p>
           <div className="row">
             <button type="button" className="btn" onClick={openSettings}><I.gear size={14} />Open 3D provider settings</button>
           </div>

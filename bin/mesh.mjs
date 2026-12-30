@@ -30,18 +30,18 @@ const help = `mesh <command>
                                               output format follows the output extension
 
 3D generation (BYOK; each call spends the user's provider credits)
-  providers                                              list 3D model providers, keys, default model and mode
-  providers set <id> [--key K] [--model M] [--mode MODE]  save a key, model and/or mode (never echoed)
-  providers add <id> --name NAME --protocol http|tripo|fal --base-url URL --model MODEL
-            [--key K] [--env VAR] [--mapping JSON|@file]  connect a custom provider for any 3D API
-  providers remove <id>                                  remove a custom provider
-  gen <prompt> [out.glb] [--provider ID] [--mode standard|low-poly] [--model M]
+  providers                                              list connected 3D model providers, keys and default model
+  providers set <id> [--key K] [--model M]               save a key and/or model (never echoed)
+  providers add <id> --name NAME --base-url URL --model MODEL
+            [--key K] [--env VAR] [--mapping JSON|@file] connect a generic HTTP 3D provider
+  providers remove <id>                                  remove a 3D provider
+  gen <prompt> [out.glb] [--provider ID] [--model M]
             [--ref image.png] [--texture|--no-texture] [--face-limit N] [--json]
-            Providers: built-in tripo (Tripo H3.5) and fal (Hyper3D Rodin, or --mode low-poly
-            for Hyper3D Low Poly, $0.20 per generation), or any custom provider added with
-            providers add (Tripo/fal-compatible API or a generic HTTP JSON mapping). Writes the
-            GLB plus <name>.source.json provenance under the project's models folder (or out.glb),
-            keeping the raw download in generated/. One paid generation per request.
+            Providers are generic HTTP JSON APIs connected with providers add. The mapping defines
+            the text/image request, polling and result paths (or use the /text-to-3d and
+            /image-to-3d defaults). Writes the GLB plus <name>.source.json provenance under the
+            project's models folder (or out.glb), keeping the raw download in generated/. One paid
+            generation per request.
   help
 
 Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_compression /
@@ -177,11 +177,10 @@ if (cmd === 'info') {
       await P.saveModelProvider(id, {
         key: typeof flags.key === 'string' ? flags.key : undefined,
         model: typeof flags.model === 'string' ? flags.model : undefined,
-        mode: typeof flags.mode === 'string' ? flags.mode : undefined,
       });
     } catch (e) { die(`error: ${e.message}`); }
   } else if (pos[0] === 'add') {
-    const id = pos[1] || die('providers add <id> --name NAME --protocol http|tripo|fal --base-url URL --model MODEL');
+    const id = pos[1] || die('providers add <id> --name NAME --base-url URL --model MODEL');
     let mapping;
     if (flags.mapping !== undefined) {
       if (flags.mapping === true) die('error: --mapping needs JSON or @file');
@@ -194,7 +193,6 @@ if (cmd === 'info') {
     try {
       await P.saveModelProvider(id, {
         name: typeof flags.name === 'string' ? flags.name : undefined,
-        protocol: typeof flags.protocol === 'string' ? flags.protocol : undefined,
         baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
         model: typeof flags.model === 'string' ? flags.model : undefined,
         key: typeof flags.key === 'string' ? flags.key : undefined,
@@ -208,14 +206,14 @@ if (cmd === 'info') {
   }
   const info = P.listModelProviders();
   if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
+  if (!info.providers.length) console.log('no 3D model provider connected (add one with: mesh providers add <id> --name NAME --base-url URL --model MODEL)');
   for (const p of info.providers) {
     const keyState = p.configured ? `key from ${p.source} (${p.hint})`
       : p.env.length ? `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`
       : `no key (mesh providers set ${p.id} --key …)`;
-    const label = p.custom ? `${p.id.padEnd(8)} (${p.name})` : p.id.padEnd(8);
+    const label = p.name && p.name !== p.id ? `${p.id.padEnd(8)} (${p.name})` : p.id.padEnd(8);
     console.log(`${p.configured ? '✓' : '·'} ${label} ${keyState}`);
-    const modes = p.modes.length ? ` · mode ${p.mode} (${p.modes.map((m) => m.id).join(', ')})` : '';
-    console.log(`    model ${p.model}${modes} · ${p.custom ? `${p.protocol} ${p.baseUrl}` : p.site}`);
+    console.log(`    model ${p.model} · ${p.baseUrl}`);
   }
   console.log(`default 3D model provider: ${info.defaults.model || 'none'}`);
 } else if (cmd === 'gen') {
@@ -235,7 +233,6 @@ if (cmd === 'info') {
       name: typeof flags.name === 'string' ? flags.name : undefined,
       provider: typeof flags.provider === 'string' ? flags.provider : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,
-      mode: typeof flags.mode === 'string' ? flags.mode : undefined,
       texture: !flags['no-texture'],
       faceLimit: flags['face-limit'],
     });
@@ -243,7 +240,7 @@ if (cmd === 'info') {
   if (flags.json) console.log(JSON.stringify(r, null, 2));
   else {
     console.log(`wrote ${r.path} (+ ${r.source})`);
-    console.log(`  ${r.provider} ${r.model}${r.mode ? ` (${r.mode})` : ''}: ${r.triangles} triangles, ${(r.size / 1024).toFixed(1)} kB, raw ${r.raw}`);
+    console.log(`  ${r.provider} ${r.model}: ${r.triangles} triangles, ${(r.size / 1024).toFixed(1)} kB, raw ${r.raw}`);
     const c = r.checks;
     console.log(c.ok ? `  validation ok (${c.warnings.length} warning(s))` : `  validation reported ${c.errors.length} error(s), ${c.warnings.length} warning(s)`);
     for (const e of c.errors) console.log(`    error ${e.code} [${e.path}]: ${e.message}`);

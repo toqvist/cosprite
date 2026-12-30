@@ -5,7 +5,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { showDialog } from './Menu';
 import { get, set, refreshTree, openSprite, toast } from '../store';
-import { api, onEvent, type ModelProviderInfo, type ModelProviderRow } from '../lib/api';
+import { api, onEvent, type ModelProviderInfo } from '../lib/api';
 import { uid } from '../../shared/spritefmt.js';
 import { I } from './Icons';
 import { MODES, useSpriteSettings, setSpriteSettings, type GenMode, type SpriteSettings } from '../spriteSettings';
@@ -13,9 +13,8 @@ export { useSpriteSettings, setSpriteSettings, spriteSettingsContext, spriteSett
 
 interface ProviderRow { cli?: boolean; id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; models: { image: string; edit: string; video: string | null } }
 interface ProviderInfo { providers: ProviderRow[]; defaults: { image: string | null; video: string | null }; configFile: string; ffmpeg: boolean }
-const modelProtocols: [string, string][] = [['http', 'Generic HTTP'], ['tripo', 'Tripo API'], ['fal', 'fal queue']];
 const slugifyProvider = (name: string) => name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
-const emptyCustom = { name: '', protocol: 'http', baseUrl: '', model: '', key: '', env: '', mapping: '' };
+const emptyProvider = { name: '', baseUrl: '', model: '', key: '', env: '', mapping: '' };
 const loadProviders = () => fetch('/api/gen/providers').then((r) => r.json() as Promise<ProviderInfo>);
 const loadModelProviders = () => api.modelProviders();
 
@@ -166,8 +165,8 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
   const [mInfo, setMInfo] = useState<ModelProviderInfo | null>(null);
   const [edit, setEdit] = useState<Record<string, { key?: string; image?: string; edit?: string; video?: string }>>({});
   const ref3d = useRef<HTMLHeadingElement>(null);
-  const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string; mode?: string; protocol?: string; baseUrl?: string; env?: string; mapping?: string }>>({});
-  const [newCustom, setNewCustom] = useState<typeof emptyCustom | null>(null);
+  const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string; baseUrl?: string; env?: string; mapping?: string }>>({});
+  const [newProvider, setNewProvider] = useState<typeof emptyProvider | null>(null);
   useEffect(() => {
     loadProviders().then(setInfo).catch((e) => toast(e.message));
     loadModelProviders().then(setMInfo).catch((e) => toast(e.message));
@@ -177,11 +176,7 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
   }, [focus3d, info, mInfo]);
   if (!info || !mInfo) return <div><h2>Image, video & 3D providers</h2><p className="muted">Loading…</p></div>;
   const field = (id: string, k: 'key' | 'image' | 'edit' | 'video', v: string) => setEdit({ ...edit, [id]: { ...edit[id], [k]: v } });
-  const mField = (id: string, k: 'key' | 'model' | 'mode' | 'protocol' | 'baseUrl' | 'env' | 'mapping', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
-  const mMode = (p: ModelProviderRow, mode: string) => {
-    const def = p.modes.find((m) => m.id === mode)?.model || '';
-    setMEdit({ ...mEdit, [p.id]: { ...mEdit[p.id], mode, model: def } });
-  };
+  const mField = (id: string, k: 'key' | 'model' | 'baseUrl' | 'env' | 'mapping', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
   const saveAll = async () => {
     try {
       let next = info, nextM = mInfo;
@@ -201,18 +196,18 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
     try { setMInfo(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id, remove: true })); toast('Provider removed'); }
     catch (e) { toast((e as Error).message); }
   };
-  const connectCustom = async () => {
-    if (!newCustom) return;
-    const id = slugifyProvider(newCustom.name);
-    if (!id) { toast('Give the custom provider a name'); return; }
-    const body: Record<string, unknown> = { id, name: newCustom.name.trim(), protocol: newCustom.protocol, baseUrl: newCustom.baseUrl.trim(), model: newCustom.model.trim() };
-    if (newCustom.key) body.key = newCustom.key;
-    if (newCustom.env.trim()) body.env = newCustom.env.trim();
-    if (newCustom.mapping.trim()) body.mapping = newCustom.mapping.trim();
+  const connectProvider = async () => {
+    if (!newProvider) return;
+    const id = slugifyProvider(newProvider.name);
+    if (!id) { toast('Give the 3D provider a name'); return; }
+    const body: Record<string, unknown> = { id, name: newProvider.name.trim(), baseUrl: newProvider.baseUrl.trim(), model: newProvider.model.trim() };
+    if (newProvider.key) body.key = newProvider.key;
+    if (newProvider.env.trim()) body.env = newProvider.env.trim();
+    if (newProvider.mapping.trim()) body.mapping = newProvider.mapping.trim();
     try {
       setMInfo(await api.post<ModelProviderInfo>('/api/gen/model-providers', body));
-      setNewCustom(null);
-      toast('Custom provider connected');
+      setNewProvider(null);
+      toast('3D provider connected');
     } catch (e) { toast((e as Error).message); }
   };
   return (
@@ -244,67 +239,53 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
           </div>}
         </div>
       ))}
-      <h2 ref={ref3d}>3D model providers</h2>
-      <p className="faint">Text or image to a GLB through your own Tripo or fal Hyper3D key, or a custom provider. Each generation spends that provider’s credits: Tripo about 30–40 for the default H3.5 model, fal Hyper3D Low Poly $0.20.</p>
+      <h2 ref={ref3d}>3D model provider</h2>
+      <p className="faint">Generate a GLB from text or a reference image through a generic HTTP JSON provider you connect. Each generation spends that provider’s credits.</p>
       {mInfo.providers.map((p) => (
         <div key={p.id} className={'prov ' + (p.configured ? 'on' : '')}>
           <div className="prov-h">
             <b>{p.name}</b>
             <span className="faint">{p.configured ? `key ${p.hint} from ${p.source === 'settings' ? 'settings' : p.source}` : 'no key'}</span>
             <span className="spacer" />
-            {!p.custom && <a href={p.site} target="_blank" rel="noreferrer" className="link">Get a key</a>}
+            <span className="faint">{p.baseUrl}</span>
           </div>
           <p className="faint">{p.blurb}</p>
-          {p.custom && <p className="faint">{p.baseUrl}</p>}
           <div className="row">
             <div className="field"><input type="password" autoComplete="off" placeholder={p.configured ? 'Replace key…' : p.env.length ? `Paste key (or set ${p.env[0]})` : 'Paste API key'} value={mEdit[p.id]?.key ?? ''} onChange={(e) => mField(p.id, 'key', e.target.value)} /></div>
           </div>
           <div className="row models">
-            {p.modes.length > 0 && <div className="field"><span className="k">Mode</span><select value={mEdit[p.id]?.mode ?? p.mode ?? p.modes[0]?.id ?? ''} onChange={(e) => mMode(p, e.target.value)}>
-              {p.modes.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-            </select></div>}
+            <div className="field"><span className="k">Base URL</span><input value={mEdit[p.id]?.baseUrl ?? p.baseUrl} onChange={(e) => mField(p.id, 'baseUrl', e.target.value)} /></div>
             <div className="field"><span className="k">Model</span><input value={mEdit[p.id]?.model ?? p.model} onChange={(e) => mField(p.id, 'model', e.target.value)} /></div>
           </div>
-          {p.custom && <>
+          <details>
+            <summary className="faint">Connection options</summary>
             <div className="row models">
-              <div className="field"><span className="k">API</span><select value={mEdit[p.id]?.protocol ?? p.protocol ?? 'http'} onChange={(e) => mField(p.id, 'protocol', e.target.value)}>
-                {modelProtocols.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-              </select></div>
-              <div className="field"><span className="k">Base URL</span><input value={mEdit[p.id]?.baseUrl ?? p.baseUrl ?? ''} onChange={(e) => mField(p.id, 'baseUrl', e.target.value)} /></div>
+              <div className="field"><span className="k">Env var</span><input value={mEdit[p.id]?.env ?? p.env[0] ?? ''} placeholder="Optional" onChange={(e) => mField(p.id, 'env', e.target.value)} /></div>
             </div>
-            <details>
-              <summary className="faint">Connection options</summary>
-              <div className="row models">
-                <div className="field"><span className="k">Env var</span><input value={mEdit[p.id]?.env ?? p.env[0] ?? ''} placeholder="Optional" onChange={(e) => mField(p.id, 'env', e.target.value)} /></div>
-              </div>
-              {(mEdit[p.id]?.protocol ?? p.protocol ?? 'http') === 'http' && <div className="field area"><textarea rows={5} placeholder="Optional mapping JSON; leave blank for /text-to-3d and /image-to-3d" value={mEdit[p.id]?.mapping ?? (p.mapping ? JSON.stringify(p.mapping, null, 2) : '')} onChange={(e) => mField(p.id, 'mapping', e.target.value)} /></div>}
-            </details>
-          </>}
-          {(p.configured || p.custom) && <div className="prov-defaults">
+            <div className="field area"><textarea rows={5} placeholder="Optional mapping JSON; leave blank for /text-to-3d and /image-to-3d" value={mEdit[p.id]?.mapping ?? (p.mapping ? JSON.stringify(p.mapping, null, 2) : '')} onChange={(e) => mField(p.id, 'mapping', e.target.value)} /></div>
+          </details>
+          <div className="prov-defaults">
             {p.configured && <label className="check"><input type="radio" name="dmodel" checked={mInfo.defaults.model === p.id} onChange={() => setDefaultModel(p.id)} /> Default for 3D</label>}
             {p.configured && p.source === 'settings' && <button className="link danger" onClick={async () => setMInfo({ ...mInfo, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id: p.id, key: '' })) })}>Remove key</button>}
-            {p.custom && <button className="link danger" onClick={() => removeProvider(p.id)}>Remove provider</button>}
-          </div>}
+            <button className="link danger" onClick={() => removeProvider(p.id)}>Remove provider</button>
+          </div>
         </div>
       ))}
       <div className="prov">
         <div className="prov-h">
-          <b>Connect any 3D provider</b>
+          <b>Add a 3D provider</b>
           <span className="spacer" />
-          {!newCustom && <button className="link" onClick={() => setNewCustom({ ...emptyCustom })}>Connect custom provider</button>}
+          {!newProvider && <button className="link" onClick={() => setNewProvider({ ...emptyProvider })}>Add provider</button>}
         </div>
-        {!newCustom && <p className="faint">Add a provider with a generic HTTP JSON mapping, a Tripo-compatible API or a fal queue endpoint. Keys are saved locally and never shown again.</p>}
-        {newCustom && <>
-          <div className="row"><label>Name</label><div className="field"><input value={newCustom.name} placeholder="Meshy" onChange={(e) => setNewCustom({ ...newCustom, name: e.target.value })} /></div></div>
-          <div className="row"><label>API type</label><div className="field"><select value={newCustom.protocol} onChange={(e) => setNewCustom({ ...newCustom, protocol: e.target.value })}>
-            {modelProtocols.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </select></div></div>
-          <div className="row"><label>Base URL</label><div className="field"><input value={newCustom.baseUrl} placeholder="https://api.example.com" onChange={(e) => setNewCustom({ ...newCustom, baseUrl: e.target.value })} /></div></div>
-          <div className="row"><label>Model</label><div className="field"><input value={newCustom.model} placeholder="model id or endpoint" onChange={(e) => setNewCustom({ ...newCustom, model: e.target.value })} /></div></div>
-          <div className="row"><label>API key</label><div className="field"><input type="password" autoComplete="off" value={newCustom.key} placeholder="Paste key (optional if using env var)" onChange={(e) => setNewCustom({ ...newCustom, key: e.target.value })} /></div></div>
-          <div className="row"><label>Env var</label><div className="field"><input value={newCustom.env} placeholder="Optional, e.g. MESHY_API_KEY" onChange={(e) => setNewCustom({ ...newCustom, env: e.target.value })} /></div></div>
-          {newCustom.protocol === 'http' && <div className="field area"><textarea rows={5} placeholder="Optional mapping JSON; leave blank for /text-to-3d and /image-to-3d" value={newCustom.mapping} onChange={(e) => setNewCustom({ ...newCustom, mapping: e.target.value })} /></div>}
-          <div className="actions"><button className="btn" onClick={() => setNewCustom(null)}>Cancel</button><button className="btn primary" onClick={connectCustom}>Connect</button></div>
+        {!newProvider && <p className="faint">Connect any HTTP JSON text/image-to-3D API with a request mapping. Keys are saved locally and never shown again.</p>}
+        {newProvider && <>
+          <div className="row"><label>Name</label><div className="field"><input value={newProvider.name} placeholder="My 3D provider" onChange={(e) => setNewProvider({ ...newProvider, name: e.target.value })} /></div></div>
+          <div className="row"><label>Base URL</label><div className="field"><input value={newProvider.baseUrl} placeholder="https://api.example.com" onChange={(e) => setNewProvider({ ...newProvider, baseUrl: e.target.value })} /></div></div>
+          <div className="row"><label>Model</label><div className="field"><input value={newProvider.model} placeholder="model id or endpoint" onChange={(e) => setNewProvider({ ...newProvider, model: e.target.value })} /></div></div>
+          <div className="row"><label>API key</label><div className="field"><input type="password" autoComplete="off" value={newProvider.key} placeholder="Paste key (optional if using env var)" onChange={(e) => setNewProvider({ ...newProvider, key: e.target.value })} /></div></div>
+          <div className="row"><label>Env var</label><div className="field"><input value={newProvider.env} placeholder="Optional, e.g. MY_3D_KEY" onChange={(e) => setNewProvider({ ...newProvider, env: e.target.value })} /></div></div>
+          <div className="field area"><textarea rows={5} placeholder="Optional mapping JSON; leave blank for /text-to-3d and /image-to-3d" value={newProvider.mapping} onChange={(e) => setNewProvider({ ...newProvider, mapping: e.target.value })} /></div>
+          <div className="actions"><button className="btn" onClick={() => setNewProvider(null)}>Cancel</button><button className="btn primary" onClick={connectProvider}>Connect</button></div>
         </>}
       </div>
       <div className="actions"><button className="btn" onClick={() => close()}>Close</button><button className="btn primary" disabled={!Object.keys(edit).length && !Object.keys(mEdit).length} onClick={saveAll}>Save</button></div>

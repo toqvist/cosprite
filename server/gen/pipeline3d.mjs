@@ -1,12 +1,12 @@
-// 3D model generation: a text prompt or a project image becomes a GLB through a BYOK provider
-// (Tripo or fal Hyper3D), saved into the project under the engine's models folder with a
-// provenance sidecar. Provider-specific request/poll shapes live in providers3d.mjs; this file
-// runs the shared flow:
+// 3D model generation: a text prompt or a project image becomes a GLB through a connected generic
+// HTTP provider, saved into the project under the engine's models folder with a provenance
+// sidecar. Provider-specific request/poll shapes live in providers3d.mjs; this file runs the
+// shared flow:
 //
 //   prompt or reference image → provider.createTask → provider.pollTask → download model URL
 //
 // Raw downloads are kept in `generated/` so a paid generation is never lost. The provenance file
-// `<model>.source.json` records what was asked, the provider, model, mode, task id and validation
+// `<model>.source.json` records what was asked, the provider, model, task id and validation
 // checks; it never holds the API key or the signed download URL (signed URLs expire).
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -69,24 +69,22 @@ function submitted(p, taskId, message) {
  * Generate one 3D model.
  * @param {{root:string, folders?:Record<string,string>, onStatus?:(s:string)=>void}} ctx
  * @param {{prompt?:string, ref?:string, out?:string, name?:string, provider?:string, model?:string,
- *   mode?:string, texture?:boolean, pbr?:boolean, faceLimit?:number|string, pollEvery?:number,
+ *   texture?:boolean, pbr?:boolean, faceLimit?:number|string, pollEvery?:number,
  *   timeoutMs?:number}} o
  * @returns {Promise<{path:string, source:string, raw:string, provider:string, model:string,
- *   mode?:string, size:number, triangles:number, checks:{ok:boolean, errors:Array, warnings:Array},
+ *   size:number, triangles:number, checks:{ok:boolean, errors:Array, warnings:Array},
  *   bounds:object}>}
  */
 export async function genModel(ctx, o = {}) {
   const status = ctx.onStatus || (() => {});
   const root = ctx.root;
   const f = getFetch();
-  const { id, provider: p, key, model, mode, baseUrl } = resolveModelTarget({
-    provider: o.provider, model: o.model, mode: o.mode,
-  });
+  const { id, provider: p, key, model, baseUrl } = resolveModelTarget({ provider: o.provider, model: o.model });
 
   const prompt = typeof o.prompt === 'string' ? o.prompt.trim() : '';
   const hasRef = typeof o.ref === 'string' && o.ref.trim() !== '';
   if (!hasRef && !prompt) throw new Error('give a prompt or a reference image (--ref) for 3D generation');
-  if (prompt.length > MAX_PROMPT) throw new Error(`prompt is ${prompt.length} characters; ${p.name} accepts at most ${MAX_PROMPT}`);
+  if (prompt.length > MAX_PROMPT) throw new Error(`prompt is ${prompt.length} characters; the limit is ${MAX_PROMPT}`);
 
   const texture = o.texture !== false && o.texture !== 'false';
   const pbr = texture && o.pbr !== false && o.pbr !== 'false';
@@ -103,7 +101,7 @@ export async function genModel(ctx, o = {}) {
     let bytes;
     try { bytes = await fsp.readFile(refAbs); }
     catch (e) { throw new Error(`cannot read reference image ${o.ref}: ${e.code === 'ENOENT' ? 'file not found' : e.message}`); }
-    if (bytes.length > MAX_IMAGE) throw new Error(`reference image is ${(bytes.length / 1048576).toFixed(1)} MB; ${p.name} accepts at most 20 MB`);
+    if (bytes.length > MAX_IMAGE) throw new Error(`reference image is ${(bytes.length / 1048576).toFixed(1)} MB; the limit is 20 MB`);
     const mime = mimeFor(refAbs);
     ref = { bytes, mime, name: path.basename(refAbs), rel: relOf(root, refAbs) };
   }
@@ -111,7 +109,7 @@ export async function genModel(ctx, o = {}) {
   let created;
   try {
     created = await p.createTask({
-      provider: p, key, baseUrl, model, mode, prompt, ref, texture, pbr, faceLimit, status, f,
+      provider: p, key, baseUrl, model, prompt, ref, texture, pbr, faceLimit, status, f,
     });
   } catch (e) {
     if (e.stage === 'upload' || e.stage === 'prepare') throw e;
@@ -134,7 +132,7 @@ export async function genModel(ctx, o = {}) {
       let polled;
       try {
         polled = await p.pollTask({
-          provider: p, key, baseUrl, model: usedModel, mode, taskId, state: created?.poll, status, f,
+          provider: p, key, baseUrl, model: usedModel, taskId, state: created?.poll, status, f,
         });
       } catch (e) { throw submitted(p, taskId, `checking the ${p.name} task failed: ${e.message}.`); }
       if (polled.status === 'success') { result = polled; break; }
@@ -183,7 +181,6 @@ export async function genModel(ctx, o = {}) {
     kind: 'model',
     provider: id,
     model: usedModel,
-    ...(mode ? { mode } : {}),
     ...(hasRef ? { ref: relOf(root, refAbs) } : {}),
     ...(prompt ? { prompt } : {}),
     taskId,
@@ -201,7 +198,6 @@ export async function genModel(ctx, o = {}) {
     raw,
     provider: id,
     model: usedModel,
-    ...(mode ? { mode } : {}),
     size: bytes.length,
     triangles: checks.stats.triangles,
     bounds: checks.stats.bounds,

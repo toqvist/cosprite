@@ -254,49 +254,41 @@ describe('AI generation API', () => {
     expect(JSON.parse(text)).toHaveProperty('ffmpeg');
     await post('/api/gen/providers', { id: 'replicate', key: '' });
   });
-  it('lists and saves 3D model providers without returning keys, and routes model generation', async () => {
-    const saved = await (await post('/api/gen/model-providers', { id: 'tripo', key: 'trip_secret_wxyz', model: 'v3.1-20260211' })).json();
-    expect(saved.providers.find((p) => p.id === 'tripo')).toMatchObject({ configured: true, hint: '…wxyz', source: 'settings', model: 'v3.1-20260211' });
-    const withFal = await (await post('/api/gen/model-providers', { id: 'fal', key: 'fal_secret_abcd', mode: 'low-poly', defaultFor: 'model' })).json();
-    expect(withFal.providers.find((p) => p.id === 'tripo')).toMatchObject({ configured: true, hint: '…wxyz', source: 'settings' });
-    expect(withFal.providers.find((p) => p.id === 'fal')).toMatchObject({
-      configured: true, hint: '…abcd', source: 'settings', mode: 'low-poly', model: 'hyper3d/lowpoly',
-      modes: [{ id: 'standard' }, { id: 'low-poly' }],
-    });
-    expect(withFal.defaults.model).toBe('fal');
-    const text = await (await api('/api/gen/model-providers')).text();
-    expect(text).not.toContain('trip_secret');
-    expect(text).not.toContain('fal_secret');
-    await post('/api/gen/model-providers', { id: 'fal', key: '', model: '', mode: '' });
-    expect((await (await api('/api/gen/model-providers')).json()).providers.find((p) => p.id === 'fal').configured).toBe(false);
-    await post('/api/gen/model-providers', { id: 'tripo', key: '', model: '' });
-    expect((await (await api('/api/gen/model-providers')).json()).providers.find((p) => p.id === 'tripo').configured).toBe(false);
-    // The model op is wired into the generation route (an unknown provider is rejected by the pipeline, not as a missing op).
-    const r = await post('/api/gen/model', { prompt: 'a chest', provider: 'nope' });
-    expect(r.status).not.toBe(404);
-    expect((await r.json()).error).toMatch(/unknown model provider/);
-  });
-  it('connects and removes a custom 3D model provider without returning its key', async () => {
+  it('connects, updates and removes a generic 3D model provider without returning its key', async () => {
     const created = await post('/api/gen/model-providers', {
-      id: 'meshy', name: 'Meshy', protocol: 'http', baseUrl: 'https://api.meshy.ai', model: 'meshy-4',
-      key: 'meshy_secret_1234', env: 'MESHY_KEY',
-      mapping: { text: { path: '/openapi/v2/text-to-3d', body: { prompt: '{{prompt}}', ai_model: '{{model}}' } }, poll: { path: '/openapi/v2/text-to-3d/{{taskId}}', statusPath: 'status', success: ['SUCCEEDED'], failure: ['FAILED'], resultPath: 'model_urls.glb' } },
+      id: 'acme', name: 'Acme 3D', baseUrl: 'https://api.acme.test', model: 'acme-4',
+      key: 'acme_secret_1234', env: 'ACME_API_KEY',
+      mapping: { text: { path: '/v2/text', body: { prompt: '{{prompt}}', ai_model: '{{model}}' } }, poll: { path: '/v2/text/{{taskId}}', statusPath: 'status', success: ['SUCCEEDED'], failure: ['FAILED'], resultPath: 'model_urls.glb' } },
     });
     expect(created.status).toBe(200);
     const saved = await created.json();
-    expect(saved.providers.find((p) => p.id === 'meshy')).toMatchObject({
-      name: 'Meshy', custom: true, protocol: 'http', baseUrl: 'https://api.meshy.ai', model: 'meshy-4',
-      configured: true, hint: '…1234', source: 'settings', env: ['MESHY_KEY'],
+    expect(saved.providers.find((p) => p.id === 'acme')).toMatchObject({
+      name: 'Acme 3D', baseUrl: 'https://api.acme.test', model: 'acme-4',
+      configured: true, hint: '…1234', source: 'settings', env: ['ACME_API_KEY'],
     });
-    expect(saved.providers.find((p) => p.id === 'meshy').mapping.poll.resultPath).toBe('model_urls.glb');
-    expect(JSON.stringify(saved)).not.toContain('meshy_secret');
+    expect(saved.providers.find((p) => p.id === 'acme').mapping.poll.resultPath).toBe('model_urls.glb');
+    expect(JSON.stringify(saved)).not.toContain('acme_secret');
     const text = await (await api('/api/gen/model-providers')).text();
-    expect(text).not.toContain('meshy_secret');
-    const picked = await (await post('/api/gen/model-providers', { id: 'meshy', defaultFor: 'model' })).json();
-    expect(picked.defaults.model).toBe('meshy');
-    const removed = await (await post('/api/gen/model-providers', { id: 'meshy', remove: true })).json();
-    expect(removed.providers.find((p) => p.id === 'meshy')).toBeUndefined();
+    expect(text).not.toContain('acme_secret');
+
+    const updated = await (await post('/api/gen/model-providers', { id: 'acme', model: 'acme-5', key: 'acme_secret_5678' })).json();
+    expect(updated.providers.find((p) => p.id === 'acme')).toMatchObject({ model: 'acme-5', configured: true, hint: '…5678' });
+    expect(JSON.stringify(updated)).not.toContain('acme_secret');
+
+    const picked = await (await post('/api/gen/model-providers', { id: 'acme', defaultFor: 'model' })).json();
+    expect(picked.defaults.model).toBe('acme');
+    const cleared = await (await post('/api/gen/model-providers', { id: 'acme', key: '' })).json();
+    expect(cleared.providers.find((p) => p.id === 'acme').configured).toBe(false);
+    expect(cleared.defaults.model).toBeNull();
+
+    const removed = await (await post('/api/gen/model-providers', { id: 'acme', remove: true })).json();
+    expect(removed.providers.find((p) => p.id === 'acme')).toBeUndefined();
     expect(removed.defaults.model).toBeNull();
+  });
+  it('routes 3D model generation and reports an unknown provider', async () => {
+    const r = await post('/api/gen/model', { prompt: 'a chest', provider: 'nope' });
+    expect(r.status).not.toBe(404);
+    expect((await r.json()).error).toMatch(/unknown model provider/);
   });
   it('turns a sheet image in the project into a sprite and reports progress on the socket', async () => {
     const { fakeSheet } = await import('./helpers/fake-sheet.js');

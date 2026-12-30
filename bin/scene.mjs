@@ -26,7 +26,8 @@ const help = `scene <command>
   validate  <scene3d.json> [--root DIR] [--json]
             references, transforms, collision shapes and LOD levels; exits 1 on errors
   collision <scene3d.json> [--root DIR] [--fail-on-overlap] [--json]
-            world bounds, box/sphere/convex colliders and overlaps (GJK); exits 1 on errors
+            world bounds, box/sphere/convex colliders and overlaps (GJK); exits 1 on errors,
+            and on overlaps with --fail-on-overlap
   lod       <scene3d.json> [--root DIR] [--distance D] [--json]
             LOD levels, triangle counts and per-distance selection
   export    <scene3d.json> <out.glb|out-dir> [--engine none|godot|unity|unreal|gamemaker|phaser]
@@ -34,7 +35,7 @@ const help = `scene <command>
             a .glb path writes the merged prefab; a folder writes the engine models folder,
             a .glb there and a .scene3d.export.json scene stub in the engine scenes folder
   render    <scene3d.json> [out.png] [--root DIR] [--view front|right|back|left]
-            [--views four|front,right,back,left] [--turntable N] [--size S]
+            [--views four|front,right,back,left] [--turntable N] [--columns C] [--size S]
             [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
             deterministic composite preview of the visible instances; base colour textures render by
             default, --no-texture shades with flat material colours
@@ -45,7 +46,14 @@ References (models, rigs) are relative to the scene3d.json folder unless --root 
 Model references may be .glb, .gltf, .obj or .fbx (glTF is preferred for export).
 Collision shapes: box (size/center local), sphere (radius/center), convex (points or mesh).
 LOD levels: { id, instance?, model, maxDistance? }; selection picks the first level whose
-maxDistance covers the view distance, else the last level. Previews go to .studio/tmp/.`;
+maxDistance covers the view distance, else the last level. Pass .studio/tmp/... as the output
+path to keep previews out of the asset browser.
+The merge keeps positions, normals, UVs, materials and base-colour PNG/JPEG textures,
+deduplicated by content and sampler; skins, rigs, animations and non-base-colour PBR maps are
+not carried into the static merge.
+
+Skill and reference: scene3d-export (references/scene-and-export.md) for schema, validation
+codes, collision and LOD rules, merge behaviour, manifest format and engine folders.`;
 
 function rootOption() {
   if (flags.root && flags.root !== true) return path.resolve(String(flags.root));

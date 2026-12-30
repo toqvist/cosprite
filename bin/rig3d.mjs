@@ -48,17 +48,18 @@ const help = `rig3d <command>
           [--sheets [--every N] [--columns C]] [--turntable N]
           [--onion [--before N] [--after N] [--every N] [--ghost-every N]]
           [--trails [--from A] [--to B] [--every N] [--joints id1,id2]]
-          [--size S] [--views four|front,right,back,left] [--view V] [--background transparent|#rrggbb]
-          [--wireframe] [--texture|--no-texture]
+          [--size S] [--views four|front,right,back,left] [--view V] [--columns C]
+          [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
           Poses the model through the shared evaluator and renders with the deterministic rasterizer.
-          .png writes one posed still (or four views); .gif animates with gifenc (no ffmpeg needed),
-          .mp4 animates with ffmpeg, and a folder (out/ or no extension) writes frame_0000.png
-          frames. Animation output defaults to the whole clip; looping clips omit the duplicate
-          last frame unless --to is given. Base colour textures render by default; --no-texture
-          shades with flat material colours.
-          --onion overlays faded frames before/after --frame; --trails draws joint paths over a frame
-          range. Both compose with --views (one panel per view), --columns and --sheets (an onion
-          sheet per frame, or progressive trails per sampled frame).
+          .png writes one posed still (or four views; pick still views with --views); .gif animates
+          with gifenc (no ffmpeg needed), .mp4 animates with ffmpeg, and a folder (out/ or no
+          extension) writes frame_0000.png frames. Animation output defaults to the whole clip;
+          looping clips omit the duplicate last frame unless --to is given. Base colour textures
+          render by default; --no-texture shades with flat material colours.
+          For PNG stills pick views with --views; --view picks the single view for video, onion
+          and trails. --onion overlays faded frames before/after --frame; --trails draws joint paths
+          over a frame range. Both compose with --views (one panel per view), --columns and --sheets
+          (an onion sheet per frame, or progressive trails per sampled frame).
   analyze <model.glb|gltf> --rig rig3d.json [--anim anim3d.json] [--clip ID] [--ground Y] [--json]
           skeleton validity, rig parts (springs, params, shapes, switches), skin weight sums,
           unweighted vertices, loop seam, pops, contacts, twinning, IK reach, root motion;
@@ -91,8 +92,14 @@ Channels: joint:<id>.rx|ry|rz (degrees offset from bind), tx|ty|tz (units offset
           sx|sy|sz (scale multiplier), param:<id>, shape:<node>.<name>,
           switch:<id>.active. IK solves two-bone chains analytically and longer chains
           iteratively with a bend hint and joint limits. Constraints (aim, limit, copy, transform)
-          apply in list order after IK; springs simulate frame by frame. Rendering is deterministic;
-          previews go to .studio/tmp/.`;
+          apply in list order after IK; springs simulate deterministically on stateful playback and
+          export. Rendering is deterministic; pass a .studio/tmp/ path to keep previews out of the
+          asset browser.
+
+Skills and references: rig3d-build (references/rig-and-ops.md) for the skeleton, IK, constraints,
+springs, parameters, shapes, switches and validation; rig3d-animate
+(references/animation-and-render.md) for channels, motions, styles, acting tools, analysis,
+renders and animated GLB export.`;
 
 function defaultPaths(file) {
   const abs = path.resolve(file);

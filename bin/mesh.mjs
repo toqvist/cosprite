@@ -20,7 +20,7 @@ const vec = (v, d = 4) => v ? v.map((x) => r(x, d)).join(', ') : '—';
 const help = `mesh <command>
   info     <file> [--json]                 bounds, triangles, nodes, materials, textures, extensions
   validate <file> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
-  render   <file> [out.png] [--views four|front,right,back,left] [--turntable N]
+  render   <file> [out.png] [--views four|front,right,back,left] [--turntable N] [--columns C]
            [--size S] [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
            Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
            --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
@@ -48,7 +48,11 @@ Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_
 KHR_texture_basisu when the optional decoders are available), plus .obj and .fbx, which are
 converted to glTF in memory. transform writes .glb for imported OBJ/FBX. Render previews to
 .studio/tmp/ so they stay out of the asset browser. The four views look along -Z (front),
--X (right), +Z (back) and +X (left).`;
+-X (right), +Z (back) and +X (left).
+
+Skills and references: mesh-handbook (references/formats.md, references/worked-example.md)
+for formats, validation and the worked mesh loop; mesh-gen (references/providers.md) for
+provider mappings, keys and generation.`;
 
 if (!cmd || cmd === 'help' || flags.help) { console.log(help); process.exit(0); }
 

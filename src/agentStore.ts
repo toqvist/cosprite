@@ -2,7 +2,7 @@ import { vget } from './vector/vstore';
 import { VM } from './vector/lib';
 import { create } from 'zustand';
 import { onEvent, sendEvent } from './lib/api';
-import { get as getStudio, set as setStudio } from './store';
+import { get as getStudio, set as setStudio, sceneSpritePath } from './store';
 import { spriteSettingsContext } from './spriteSettings';
 
 export type Provider = 'claude' | 'codex' | 'gemini' | 'opencode' | 'shell' | 'custom';
@@ -150,7 +150,7 @@ export function autoRef(): AutoRef | null {
   if (s.view === 'scene' && s.scenePath && s.scene) {
     const sel = s.scene.objects.filter((o) => s.sceneSel.includes(o.id));
     if (sel.length) {
-      const paths = [...new Set(sel.map((o) => o.sprite))];
+      const paths = [...new Set(sel.map((o) => sceneSpritePath(o.sprite, s.scenePath)))];
       return { key: 'obj:' + sel.map((o) => o.id).join(','), paths, label: sel.length === 1 ? sel[0].name : `${sel.length} objects`, note: 'scene object' + (sel.length > 1 ? 's' : '') };
     }
     return { key: 'scene:' + s.scenePath, paths: [s.scenePath], label: baseName(s.scenePath), note: `scene · ${s.scene.objects.length} objects` };

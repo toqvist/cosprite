@@ -11,11 +11,12 @@ import {
   skinnedGLB, skinnedDoc, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip,
 } from './helpers/rig3d-fixtures.js';
 import {
-  createRig3d, parseRig3d, stringifyRig3d, validateRig3d, describeRig3d,
+  createRig3d, parseRig3d, stringifyRig3d, validateRig3d, describeRig3d, validateFaceRole,
 } from '../shared/rig3d/model.js';
 import {
-  createAnim3d, parseAnim3d, stringifyAnim3d, validateAnim3d, sampleClip, clipFrame, findClip,
+  createAnim3d, parseAnim3d, stringifyAnim3d, validateAnim3d, sampleClip, clipFrame, findClip, faceRoleTarget,
 } from '../shared/rig3d/clips.js';
+import { MOTIONS, STYLES, makeMotion, applyStyle } from '../shared/rig3d/motion.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
@@ -56,6 +57,39 @@ function chainRig({ ik = [], constraints = [] } = {}) {
     meta: {},
   };
 }
+const BIPED_LANDMARKS = {
+  hips: [0, 0.6, 0], chest: [0, 0.8, 0], neck: [0, 0.9, 0], head: [0, 1.0, 0],
+  shoulder_l: [0.5, 0.8, 0], elbow_l: [0.6, 0.6, 0], wrist_l: [0.6, 0.4, 0],
+  shoulder_r: [-0.5, 0.8, 0], elbow_r: [-0.6, 0.6, 0], wrist_r: [-0.6, 0.4, 0],
+  hip_l: [0.2, 0.5, 0], knee_l: [0.2, 0.25, 0.1], ankle_l: [0.2, 0, 0], toe_l: [0.2, 0, 0.1],
+  hip_r: [-0.2, 0.5, 0], knee_r: [-0.2, 0.25, 0.1], ankle_r: [-0.2, 0, 0], toe_r: [-0.2, 0, 0.1],
+};
+
+/** A cube-based auto-rigged biped with joints, roles and leg IK, and no face roles or parameters. */
+function bipedState() {
+  const { json, bin } = cubeDoc();
+  const s = { doc: json, bin, buffers: [new Uint8Array(bin)], rig: null, anim: anim3d([]), gltfName: 'cube.glb' };
+  return applyOps(s, [{ op: 'autoRig', landmarks: BIPED_LANDMARKS }]).state;
+}
+
+/** The biped plus shape- and parameter-driven face roles for blink, talk, brows and head turn. */
+function faceRigState() {
+  return applyOps(bipedState(), [
+    { op: 'addShape', node: 'Cube', name: 'blink', move: [[0, 0, 0.1, 0]] },
+    { op: 'addShape', node: 'Cube', name: 'mouth', move: [[1, 0, 0.1, 0]] },
+    { op: 'addShape', node: 'Cube', name: 'brows', move: [[2, 0, 0.05, 0]] },
+    { op: 'addParam', id: 'blink', min: 0, max: 1, default: 0, drive: [{ target: 'shape:Cube.blink', map: [[0, 0], [1, 1]] }] },
+    { op: 'addParam', id: 'brows', min: -1, max: 1, default: 0 },
+    { op: 'addParam', id: 'head_turn', min: -1, max: 1, default: 0 },
+    { op: 'setRoles', roles: { face: {
+      blink: { target: 'param:blink', open: 0, closed: 1, half: 0.5 },
+      mouth: { target: 'shape:Cube.mouth', visemes: { rest: 0, A: 1, E: 0.6, O: 0.8, U: 0.4, MBP: 0, FV: 0.3, L: 0.5, WQ: 0.5, etc: 0.5 } },
+      brows: 'param:brows',
+      turn: 'param:head_turn',
+    } } },
+  ]).state;
+}
+
 let ffmpegAvailable = true;
 try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); } catch { ffmpegAvailable = false; }
 
@@ -1166,5 +1200,362 @@ describe('bin/rig3d.mjs CLI', () => {
     const res = runCli(['apply', glb, badJson]);
     expect(res.status).toBe(1);
     expect(res.stderr).toMatch(/error:/);
+  });
+});
+
+describe('rig3d motion library, styles and acting tools', () => {
+  it('generates role-driven motions deterministically and validates them', () => {
+    const state = faceRigState();
+    const rig = state.rig;
+    const model = loadMesh(state.doc, { buffers: state.buffers });
+    const specs = {
+      idle: {}, breathe: {}, blink: { length: 48 }, talk: { text: 'Hello there', length: 40 },
+      walk: { length: 24 }, wave: { side: 'r' }, nod: {}, headTurn: {}, shrug: {}, jump: {}, take: {}, point: { side: 'l' },
+    };
+    expect(Object.keys(MOTIONS)).toEqual(expect.arrayContaining(Object.keys(specs)));
+    const clips = [];
+    for (const [type, opts] of Object.entries(specs)) {
+      const a = makeMotion(rig, type, { fps: 24, ...opts, id: type });
+      const b = makeMotion(rig, type, { fps: 24, ...opts, id: type });
+      expect(a).toEqual(b);
+      expect(a.length).toBeGreaterThan(0);
+      expect(a.tracks.length).toBeGreaterThan(0);
+      for (const tr of a.tracks) {
+        expect(tr.target).toMatch(/^(joint:[^.]+\.(rx|ry|rz|tx|ty|tz|sx|sy|sz)|param:.+|shape:.+|switch:.+)$/);
+        expect(tr.keys.length).toBeGreaterThan(0);
+        for (const k of tr.keys) {
+          expect(Number.isFinite(k.f)).toBe(true);
+          expect(k.f).toBeGreaterThanOrEqual(0);
+          expect(k.f).toBeLessThanOrEqual(a.length);
+          expect(Object.keys(k).every((key) => ['f', 'v', 'ease', 'interp'].includes(key))).toBe(true);
+        }
+      }
+      clips.push(a);
+    }
+    expect(validateAnim3d(anim3d(clips), rig, model).errors).toEqual([]);
+    const byType = Object.fromEntries(clips.map((c) => [c.id, c]));
+    const targets = (clip) => clip.tracks.map((t) => t.target);
+
+    expect(targets(byType.idle)).toEqual(expect.arrayContaining([
+      'joint:hips.ty', 'joint:spine.sy', 'joint:head.rz', 'joint:upperarm_l.rz', 'joint:forearm_r.rz',
+    ]));
+    expect(byType.breathe.tracks.map((t) => t.target)).toEqual(targets(byType.idle));
+
+    const blink = byType.blink.tracks.find((t) => t.target === 'param:blink');
+    expect(blink.keys.some((k) => k.v === 1 && k.interp === 'linear')).toBe(true);
+    expect(blink.keys[0]).toMatchObject({ f: 0, v: 0 });
+    expect(blink.keys[blink.keys.length - 1].v).toBe(0);
+
+    expect(targets(byType.talk)).toEqual(expect.arrayContaining(['shape:Cube.mouth', 'joint:head.rx', 'param:brows']));
+    const mouth = byType.talk.tracks.find((t) => t.target === 'shape:Cube.mouth');
+    expect(mouth.keys.some((k) => k.v > 0)).toBe(true);
+    expect(mouth.keys[0].v).toBe(0);
+    expect(mouth.keys[mouth.keys.length - 1].v).toBe(0);
+
+    const walk = byType.walk;
+    expect(walk.loop).toBe(true);
+    expect(targets(walk)).toEqual(expect.arrayContaining([
+      'joint:foot_ctrl_l.tz', 'joint:foot_ctrl_l.ty', 'joint:foot_ctrl_r.tz', 'joint:foot_ctrl_r.ty',
+      'joint:hips.ty', 'joint:upperarm_l.rx', 'joint:upperarm_r.rx', 'joint:head.rz',
+    ]));
+    for (const tr of walk.tracks) expect(tr.keys[tr.keys.length - 1].v).toBeCloseTo(tr.keys[0].v, 6);
+
+    const wave = byType.wave;
+    expect(wave.length).toBe(60);
+    const upperWave = wave.tracks.find((t) => t.target === 'joint:upperarm_r.rz');
+    expect(upperWave.keys.some((k) => Math.abs(k.v - -118) < 1e-4)).toBe(true);
+    expect(wave.tracks.find((t) => t.target === 'joint:hand_r.rz').modifiers[0]).toMatchObject({ type: 'sine' });
+
+    const nod = byType.nod.tracks.find((t) => t.target === 'joint:head.rx');
+    expect(nod.keys.find((k) => k.f === 7)).toMatchObject({ v: 10, ease: 'snap' });
+
+    expect(byType.headTurn.tracks.find((t) => t.target === 'param:head_turn').keys).toEqual([
+      { f: 0, v: 0, ease: 'inOut' }, { f: 16, v: 1 },
+    ]);
+    expect(byType.headTurn.tracks.find((t) => t.target === 'joint:head.rx').keys.find((k) => k.f === 8).v).toBe(6);
+
+    const shrugL = byType.shrug.tracks.find((t) => t.target === 'joint:upperarm_l.rz');
+    const shrugR = byType.shrug.tracks.find((t) => t.target === 'joint:upperarm_r.rz');
+    expect(shrugL.keys.some((k) => k.v === 18)).toBe(true);
+    expect(shrugR.keys.some((k) => k.v === -15.3)).toBe(true);
+
+    const jumpRoot = byType.jump.tracks.find((t) => t.target === 'joint:root.ty');
+    expect(Math.max(...jumpRoot.keys.map((k) => k.v))).toBeGreaterThan(0.2);
+    expect(Math.min(...byType.jump.tracks.find((t) => t.target === 'joint:hips.ty').keys.map((k) => k.v))).toBeLessThan(-0.05);
+
+    expect(Math.min(...byType.take.tracks.find((t) => t.target === 'joint:hips.ty').keys.map((k) => k.v))).toBeLessThan(0);
+    expect(Math.max(...byType.take.tracks.find((t) => t.target === 'joint:spine.sy').keys.map((k) => k.v))).toBe(1.15);
+    expect(byType.take.tracks.some((t) => t.target === 'param:brows')).toBe(true);
+    expect(byType.take.tracks.some((t) => t.target === 'joint:forearm_r.rz')).toBe(true);
+
+    const point = byType.point.tracks.find((t) => t.target === 'joint:upperarm_l.rz');
+    expect(point.keys.some((k) => k.v === 85 && k.ease === 'overshoot')).toBe(true);
+    expect(() => makeMotion(rig, 'moonwalk')).toThrow(/unknown motion "moonwalk".*Motions:/);
+  });
+
+  it('evaluates parameter-driven blink and shape-driven talk through the rig', () => {
+    const state = faceRigState();
+    const res = applyOps(state, [
+      { op: 'motion', clip: 'blink', type: 'blink', length: 48, seed: 3, doubleChance: 0 },
+      { op: 'motion', clip: 'talk', type: 'talk', text: 'Hello Bob!', length: 36 },
+    ]);
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    expect(validateAnim3d(res.state.anim, res.state.rig, model).ok).toBe(true);
+    const blink = findClip(res.state.anim, 'blink');
+    const closed = blink.tracks[0].keys.reduce((best, k) => (k.v > best.v ? k : best), blink.tracks[0].keys[0]);
+    expect(closed.v).toBe(1);
+    const closedPose = evaluateFrame(model, res.state.rig, res.state.anim, 'blink', closed.f);
+    expect(closedPose.params.blink).toBeCloseTo(1, 6);
+    expect(closedPose.shapes['0.blink']).toBeCloseTo(1, 6);
+    const restPose = evaluateFrame(model, res.state.rig, res.state.anim, 'blink', 0);
+    expect(restPose.params.blink).toBe(0);
+    expect(restPose.shapes['0.blink'] ?? 0).toBe(0);
+    expect(closedPose.model.primitives[0].positions[1] - restPose.model.primitives[0].positions[1]).toBeCloseTo(0.1, 4);
+
+    const talk = findClip(res.state.anim, 'talk');
+    const mouth = talk.tracks.find((t) => t.target === 'shape:Cube.mouth');
+    const open = mouth.keys.reduce((best, k) => (k.v > best.v ? k : best), mouth.keys[0]);
+    expect(open.v).toBeGreaterThan(0);
+    const openPose = evaluateFrame(model, res.state.rig, res.state.anim, 'talk', open.f);
+    expect(openPose.shapes['0.mouth']).toBeGreaterThan(0);
+  });
+
+  it('runs body motions without face or parameter roles and rejects missing face roles', () => {
+    const base = bipedState();
+    const body = ['idle', 'breathe', 'walk', 'wave', 'nod', 'headTurn', 'shrug', 'jump', 'take', 'point'];
+    const ops = body.map((type) => ({ op: 'motion', clip: type, type }));
+    const res = applyOps(base, ops);
+    expect(res.results).toEqual(body);
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    expect(validateAnim3d(res.state.anim, res.state.rig, model).errors).toEqual([]);
+    for (const type of body) expect(findClip(res.state.anim, type).tracks.length).toBeGreaterThan(0);
+    expect(findClip(res.state.anim, 'headTurn').tracks.map((t) => t.target)).toEqual(expect.arrayContaining(['joint:head.ry', 'joint:head.rx']));
+    const again = applyOps(base, ops);
+    expect(JSON.stringify(again.state.anim)).toBe(JSON.stringify(res.state.anim));
+    expect(() => applyOps(base, [{ op: 'motion', clip: 'blink', type: 'blink' }])).toThrow(/blink needs roles.face.blink/);
+    expect(() => applyOps(base, [{ op: 'motion', clip: 'talk', type: 'talk' }])).toThrow(/talk needs roles.face.mouth/);
+    const bar = { doc: skinnedDoc().json, bin: null, buffers: [skinnedDoc().bin], rig: barRig(), anim: anim3d([]), gltfName: 'body.glb' };
+    expect(() => applyOps(bar, [{ op: 'motion', clip: 'w', type: 'wave' }])).toThrow(/wave needs roles.arm_r/);
+    expect(() => applyOps(bar, [{ op: 'motion', clip: 'p', type: 'point' }])).toThrow(/point needs roles.arm_r/);
+  });
+
+  it('applies the five style presets with timing, amplitude, overlap and bounce changes', () => {
+    const ops = [
+      { op: 'addClip', id: 'lim', length: 24, loop: false },
+      { op: 'setKey', clip: 'lim', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }, { f: 24, v: 0 }] },
+      { op: 'setKey', clip: 'lim', target: 'param:blink', keys: [{ f: 0, v: 0 }, { f: 12, v: 1 }, { f: 24, v: 0 }] },
+      { op: 'style', clip: 'lim', style: 'limited-tv' },
+      { op: 'addClip', id: 'full', length: 24, loop: false },
+      { op: 'setKey', clip: 'full', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }, { f: 24, v: 0 }] },
+      { op: 'style', clip: 'full', style: 'full' },
+      { op: 'addClip', id: 'snap', length: 24, loop: false },
+      { op: 'setKey', clip: 'snap', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }, { f: 24, v: 0 }] },
+      { op: 'style', clip: 'snap', style: 'snappy' },
+      { op: 'addClip', id: 'rub', length: 24, loop: false },
+      { op: 'setKey', clip: 'rub', target: 'joint:hips.ty', keys: [{ f: 0, v: 0 }, { f: 24, v: 0 }] },
+      { op: 'setKey', clip: 'rub', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }, { f: 24, v: 0 }] },
+      { op: 'style', clip: 'rub', style: 'rubber-hose' },
+      { op: 'addClip', id: 'anime', length: 24, loop: false },
+      { op: 'setKey', clip: 'anime', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }, { f: 24, v: 0 }] },
+      { op: 'style', clip: 'anime', style: 'anime-limited' },
+    ];
+    const res = applyOps(faceRigState(), ops);
+    const clip = (id) => findClip(res.state.anim, id);
+    const values = (c, target) => c.tracks.find((t) => t.target === target).keys.map((k) => k.v);
+
+    const lim = clip('lim');
+    expect(lim.step).toBe(2);
+    expect(lim.style).toBe('limited-tv');
+    expect(Math.max(...values(lim, 'joint:upperarm_r.rz'))).toBeCloseTo(60 * STYLES['limited-tv'].body, 4);
+    expect(lim.tracks.find((t) => t.target === 'joint:upperarm_r.rz').keys.some((k) => k.interp === 'step')).toBe(true);
+    expect(Math.max(...values(lim, 'param:blink'))).toBe(1);
+    expect(sampleClip(lim, 4)['joint:upperarm_r.rz']).toBe(sampleClip(lim, 5)['joint:upperarm_r.rz']);
+
+    const full = clip('full');
+    expect(full.step).toBeUndefined();
+    expect(full.style).toBe('full');
+    expect(full.tracks.map((t) => t.target)).toEqual(expect.arrayContaining([
+      'joint:upperarm_r.rz', 'joint:forearm_r.rz', 'joint:hand_r.rz',
+    ]));
+    expect(full.tracks.find((t) => t.target === 'joint:forearm_r.rz').keys.some((k) => Math.abs(k.v) > 0.5)).toBe(true);
+
+    const snap = clip('snap');
+    expect(snap.step).toBeUndefined();
+    expect(snap.style).toBe('snappy');
+    expect(Math.max(...values(snap, 'joint:upperarm_r.rz'))).toBeCloseTo(60 * STYLES.snappy.body, 4);
+    const snapKeys = snap.tracks.find((t) => t.target === 'joint:upperarm_r.rz').keys;
+    expect(snapKeys.some((k) => k.interp === 'step')).toBe(true);
+    expect(snapKeys.some((k) => k.ease === 'overshoot')).toBe(true);
+
+    const rub = clip('rub');
+    expect(rub.style).toBe('rubber-hose');
+    expect(Math.max(...values(rub, 'joint:upperarm_r.rz'))).toBeCloseTo(60 * STYLES['rubber-hose'].body, 4);
+    expect(rub.tracks.find((t) => t.target === 'joint:hips.ty').modifiers.some((m) => m.type === 'sine' && m.amp > 0)).toBe(true);
+
+    const anime = clip('anime');
+    expect(anime.step).toBe(3);
+    expect(anime.style).toBe('anime-limited');
+    expect(Math.max(...values(anime, 'joint:upperarm_r.rz'))).toBeCloseTo(60 * STYLES['anime-limited'].body, 4);
+    expect(anime.tracks.find((t) => t.target === 'joint:upperarm_r.rz').keys.some((k) => k.interp === 'step')).toBe(true);
+
+    expect(() => applyOps(faceRigState(), [{ op: 'addClip', id: 'x', length: 12 }, { op: 'style', clip: 'x', style: 'nope' }])).toThrow(/unknown style "nope"/);
+    expect(() => applyOps(faceRigState(), [{ op: 'style', clip: 'ghost', style: 'full' }])).toThrow(/unknown clip/);
+  });
+
+  it('inbetweens, overlaps and settles clips with exact key shapes', () => {
+    const s = applyOps(bipedState(), [
+      { op: 'addClip', id: 'act', length: 24, loop: false },
+      { op: 'inbetween', clip: 'act', from: { 'joint:upperarm_r.rz': 0, 'joint:upperarm_r.rx': 0 }, to: { 'joint:upperarm_r.rz': 90, 'joint:upperarm_r.rx': -30 }, f0: 0, f1: 12, spacing: 'inOut' },
+      { op: 'inbetween', clip: 'act', from: { 'joint:spine.rz': 0 }, to: { 'joint:spine.rz': 12 }, f0: 12, f1: 24, breakdown: { at: 0.5, favor: 0.7, offsets: { 'joint:spine.rz': -3 } } },
+    ]);
+    const clip = findClip(s.state.anim, 'act');
+    expect(clip.tracks.find((t) => t.target === 'joint:upperarm_r.rz').keys).toEqual([
+      { f: 0, v: 0, ease: 'inOut' }, { f: 12, v: 90 },
+    ]);
+    expect(clip.tracks.find((t) => t.target === 'joint:upperarm_r.rx').keys).toEqual([
+      { f: 0, v: 0, ease: 'inOut' }, { f: 12, v: -30 },
+    ]);
+    expect(clip.tracks.find((t) => t.target === 'joint:spine.rz').keys).toEqual([
+      { f: 12, v: 0, ease: 'slowOut' }, { f: 18, v: 5.4, ease: 'slowIn' }, { f: 24, v: 12 },
+    ]);
+    expect(clip.length).toBe(24);
+
+    const ov = applyOps(bipedState(), [
+      { op: 'addClip', id: 'ov', length: 24, loop: false },
+      { op: 'setKey', clip: 'ov', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 24, v: 60, interp: 'linear' }] },
+      { op: 'overlap', clip: 'ov', chain: ['upperarm_r', 'forearm_r', 'hand_r'], delay: 2, decay: 0.6 },
+    ]);
+    const ovClip = findClip(ov.state.anim, 'ov');
+    const fore = ovClip.tracks.find((t) => t.target === 'joint:forearm_r.rz');
+    const hand = ovClip.tracks.find((t) => t.target === 'joint:hand_r.rz');
+    expect(fore.keys.length).toBe(25);
+    expect(fore.keys.find((k) => k.f === 14).v).toBeCloseTo(-5, 4);
+    expect(hand.keys.find((k) => k.f === 14).v).toBeCloseTo(-6, 4);
+    expect(fore.keys[0].v).toBe(0);
+
+    const own = applyOps(bipedState(), [
+      { op: 'addClip', id: 'own', length: 24, loop: false },
+      { op: 'setKey', clip: 'own', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 24, v: 60, interp: 'linear' }] },
+      { op: 'setKey', clip: 'own', target: 'joint:forearm_r.rz', keys: [{ f: 0, v: 10 }, { f: 24, v: 10 }] },
+      { op: 'overlap', clip: 'own', chain: ['upperarm_r', 'forearm_r'], delay: 2, decay: 0.6 },
+    ]);
+    expect(findClip(own.state.anim, 'own').tracks.find((t) => t.target === 'joint:forearm_r.rz').keys.find((k) => k.f === 14).v).toBeCloseTo(5, 4);
+
+    const se = applyOps(bipedState(), [
+      { op: 'addClip', id: 'st', length: 12, loop: false },
+      { op: 'setKey', clip: 'st', target: 'joint:upperarm_r.rz', keys: [{ f: 0, v: 0 }, { f: 12, v: 60 }] },
+      { op: 'settle', clip: 'st', target: 'joint:upperarm_r.rz', overshoot: 0.2, frames: 8, bounces: 2 },
+    ]);
+    const stClip = findClip(se.state.anim, 'st');
+    const stTrack = stClip.tracks.find((t) => t.target === 'joint:upperarm_r.rz');
+    expect(stTrack.keys.map((k) => k.f)).toEqual([0, 12, 14.6667, 17.3333, 20]);
+    expect(stTrack.keys[1].v).toBe(72);
+    expect(stTrack.keys[1].ease).toBe('slowIn');
+    expect(stTrack.keys[2].v).toBeCloseTo(54.6, 4);
+    expect(stTrack.keys[3].v).toBeCloseTo(62.43, 4);
+    expect(stTrack.keys[4].v).toBe(60);
+    expect(stClip.length).toBe(20);
+
+    expect(() => applyOps(bipedState(), [{ op: 'addClip', id: 'x', length: 12 }, { op: 'inbetween', clip: 'x', from: { 'joint:ghost.rx': 0 }, to: {}, f0: 0, f1: 6 }])).toThrow(/unknown joint "ghost"/);
+    expect(() => applyOps(bipedState(), [{ op: 'addClip', id: 'x', length: 12 }, { op: 'overlap', clip: 'x', chain: ['upperarm_r'] }])).toThrow(/at least two/);
+    expect(() => applyOps(bipedState(), [{ op: 'addClip', id: 'x', length: 12 }, { op: 'overlap', clip: 'x', chain: ['upperarm_r', 'ghost'] }])).toThrow(/unknown chain joint "ghost"/);
+    expect(() => applyOps(bipedState(), [{ op: 'addClip', id: 'x', length: 12 }, { op: 'settle', clip: 'x', target: 'joint:ghost.rx' }])).toThrow(/unknown joint "ghost"/);
+  });
+
+  it('keeps bake deterministic across styles, modifiers and stepped timing', () => {
+    const base = applyOps(bipedState(), [
+      { op: 'motion', clip: 'walk', type: 'walk', style: 'limited-tv', length: 24 },
+      { op: 'motion', clip: 'bounce', type: 'idle', style: 'rubber-hose', length: 24 },
+    ]);
+    const bakedA = applyOps(base.state, [{ op: 'bake', clip: 'walk', every: 1 }, { op: 'bake', clip: 'bounce', every: 1 }]);
+    const bakedB = applyOps(base.state, [{ op: 'bake', clip: 'walk', every: 1 }, { op: 'bake', clip: 'bounce', every: 1 }]);
+    expect(JSON.stringify(bakedA.state.anim)).toBe(JSON.stringify(bakedB.state.anim));
+    for (const id of ['walk', 'bounce']) {
+      const pre = findClip(base.state.anim, id);
+      const post = findClip(bakedA.state.anim, id);
+      expect(post.step).toBeUndefined();
+      expect(post.tracks.every((t) => t.modifiers === undefined)).toBe(true);
+      for (let f = 0; f <= Math.round(pre.length); f++) {
+        const a = sampleClip(pre, f), b = sampleClip(post, f);
+        for (const target of Object.keys(a)) expect(b[target]).toBeCloseTo(a[target], 4);
+      }
+    }
+  });
+
+  it('validates face roles and accepts switch targets as well as parameters and shapes', () => {
+    const state = faceRigState();
+    const model = loadMesh(state.doc, { buffers: state.buffers });
+    expect(validateRig3d(state.rig, { model }).ok).toBe(true);
+    expect(faceRoleTarget({ param: 'blink' })).toBe('param:blink');
+    expect(faceRoleTarget({ shape: 'Cube.mouth' })).toBe('shape:Cube.mouth');
+    expect(faceRoleTarget({ switch: 'eyes' })).toBe('switch:eyes.active');
+    const switchRig = {
+      format: 'cosprite/rig3d@1', gltf: 'body.glb',
+      skeleton: { joints: [], roles: { face: { blink: { target: 'switch:eyes.active', open: 'open', half: 'half', closed: 'shut' } } } },
+      switches: [{ id: 'eyes', node: 1, active: 'open', variants: { open: 1, half: 2, shut: 3 } }],
+    };
+    expect(validateFaceRole(switchRig.skeleton.roles.face, switchRig)).toEqual([]);
+    const blink = makeMotion(switchRig, 'blink', { length: 48, seed: 5 });
+    expect(blink.tracks[0].target).toBe('switch:eyes.active');
+    expect(blink.tracks[0].keys.every((k) => typeof k.v === 'string')).toBe(true);
+    expect(blink.tracks[0].keys.some((k) => k.v === 'shut')).toBe(true);
+    expect(validateAnim3d(anim3d([blink]), switchRig).errors).toEqual([]);
+    const bad = { blink: { target: 'param:missing', open: 0, closed: 1 }, mouth: { target: 'shape:Cube.mouth', visemes: { A: 1 } }, brows: 5 };
+    const codes = validateFaceRole(bad, state.rig, model).map((e) => e.code);
+    expect(codes).toEqual(expect.arrayContaining(['face-target-unknown', 'bad-face-visemes', 'bad-face-target']));
+    expect(validateFaceRole({ blink: { target: 'param:blink', open: 'open', closed: 1 } }, state.rig, model).map((e) => e.code)).toContain('bad-face-value');
+    expect(() => applyOps(bipedState(), [{ op: 'setRoles', roles: { face: { blink: { target: 'param:missing', open: 0, closed: 1 } } } }])).toThrow(/unknown parameter "missing"/);
+    expect(() => applyOps(faceRigState(), [{ op: 'setRoles', roles: { face: { mouth: { target: 'shape:Cube.missing', visemes: { rest: 0 } } } } }])).toThrow(/unknown shape "Cube.missing"/);
+  });
+
+  it('lists motions and styles in ops and applies them by name through the CLI', () => {
+    const opsOut = runCli(['ops']);
+    expect(opsOut.status).toBe(0);
+    const listed = JSON.parse(opsOut.stdout);
+    expect(listed.motions).toEqual(expect.arrayContaining([
+      'idle', 'breathe', 'blink', 'talk', 'walk', 'wave', 'nod', 'headTurn', 'shrug', 'jump', 'take', 'point',
+    ]));
+    expect(Object.keys(listed.styles)).toEqual(expect.arrayContaining(['limited-tv', 'full', 'snappy', 'rubber-hose', 'anime-limited']));
+    expect(listed.styles['limited-tv']).toMatch(/Held poses/);
+    expect(listed.ops).toEqual(expect.arrayContaining(['motion', 'style', 'inbetween', 'overlap', 'settle', 'bake']));
+
+    const dir = tmp();
+    const { glb } = writeProject(dir);
+    const opsFile = path.join(dir, 'ops.json');
+    fs.writeFileSync(opsFile, JSON.stringify([
+      { op: 'motion', clip: 'idle', type: 'idle', style: 'limited-tv', length: 24 },
+      { op: 'addClip', id: 'act', length: 24, loop: false },
+      { op: 'inbetween', clip: 'act', from: { 'joint:base.rz': 0 }, to: { 'joint:base.rz': 40 }, f0: 0, f1: 12 },
+      { op: 'overlap', clip: 'act', chain: ['base', 'tip'], delay: 2, decay: 0.6 },
+      { op: 'settle', clip: 'act', target: 'joint:base.rz', frames: 4 },
+      { op: 'style', clip: 'act', style: 'snappy' },
+    ]));
+    const applied = runCli(['apply', glb, opsFile]);
+    expect(applied.status).toBe(0);
+    const out = JSON.parse(applied.stdout);
+    expect(out.checks.anim.ok).toBe(true);
+    const anim = JSON.parse(fs.readFileSync(path.join(dir, 'body.anim3d.json'), 'utf8'));
+    const idle = anim.clips.find((c) => c.id === 'idle');
+    expect(idle.style).toBe('limited-tv');
+    expect(idle.step).toBe(2);
+    expect(idle.tracks.length).toBeGreaterThan(0);
+    const act = anim.clips.find((c) => c.id === 'act');
+    expect(act.style).toBe('snappy');
+    expect(act.step).toBeUndefined();
+    expect(act.tracks.map((t) => t.target)).toEqual(expect.arrayContaining(['joint:base.rz', 'joint:tip.rz']));
+
+    const bakeFile = path.join(dir, 'bake.json');
+    fs.writeFileSync(bakeFile, JSON.stringify([{ op: 'bake', clip: 'idle', every: 1 }]));
+    const b1 = runCli(['apply', glb, bakeFile, '--dry']);
+    const b2 = runCli(['apply', glb, bakeFile, '--dry']);
+    expect(b1.status).toBe(0);
+    expect(JSON.parse(b1.stdout).ok).toBe(true);
+    expect(b2.stdout).toBe(b1.stdout);
+
+    const badFile = path.join(dir, 'bad.json');
+    fs.writeFileSync(badFile, JSON.stringify([{ op: 'motion', clip: 'x', type: 'moonwalk' }]));
+    const bad = runCli(['apply', glb, badFile]);
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toMatch(/unknown motion "moonwalk".*Motions:/);
   });
 });

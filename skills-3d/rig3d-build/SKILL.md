@@ -15,7 +15,7 @@ and the error names the op.
 
 ```sh
 {{RIG3D}} info    <model.glb> [--json]                 # skins, joints, roles, clips
-{{RIG3D}} ops                                          # list ops and eases
+{{RIG3D}} ops                                          # list ops, motions, styles and eases
 {{RIG3D}} render  <model.glb> .studio/tmp/rig.png --rig <rig3d.json> --clip idle --frame 0
 {{RIG3D}} analyze <model.glb> --rig <rig3d.json> [--anim <anim3d.json>] [--clip ID] [--json]
 ```

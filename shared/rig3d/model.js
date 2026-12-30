@@ -3,7 +3,7 @@
 // The glTF file remains the source of mesh geometry, materials, skin weights (JOINTS_0/WEIGHTS_0)
 // and inverse bind matrices. This sidecar names the joints, their parent chain and roles, and adds
 // IK, constraints and controls. Format: cosprite/rig3d@1.
-import { parseTarget } from './clips.js';
+import { parseTarget, faceRoleTarget } from './clips.js';
 
 export const RIG3D_FORMAT = 'cosprite/rig3d@1';
 export const JOINT_CHANNELS = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
@@ -131,6 +131,89 @@ function roleIds(value) {
   return null;
 }
 
+function shapeTargetExists(rig, target, model) {
+  const shapes = Array.isArray(rig?.shapes) ? rig.shapes : [];
+  return shapes.some((s) => {
+    if (!s || s.name !== target.name) return false;
+    if (String(s.node) === String(target.node)) return true;
+    if (!model) return true;
+    const a = resolveModelNodeRef(model, s.node), b = resolveModelNodeRef(model, target.node);
+    return a != null && a !== -1 && a === b;
+  });
+}
+
+function switchTargetExists(rig, target, model) {
+  const switches = Array.isArray(rig?.switches) ? rig.switches : [];
+  return switches.some((sw) => sw && (
+    sw.id === target.id || String(sw.node) === String(target.id) ||
+    (Array.isArray(model?.nodes) && sw.node != null && model.nodes[sw.node]?.name === target.id)
+  ));
+}
+
+/** Validate skeleton.roles.face against the rig's joints, parameters, shapes and switches. */
+export function validateFaceRole(role, rig, model = null) {
+  const errors = [];
+  const err = (code, path, message) => errors.push({ code, path, message });
+  if (!role || typeof role !== 'object' || Array.isArray(role)) {
+    err('bad-face', 'skeleton.roles.face', 'face role must be an object naming blink, mouth, brows or turn channels');
+    return errors;
+  }
+  const ids = new Set((rig?.skeleton?.joints || []).map((j) => j?.id).filter(Boolean));
+  const paramIds = new Set((rig?.params || []).map((p) => p?.id).filter(Boolean));
+  const checkTarget = (path, entry) => {
+    const target = faceRoleTarget(entry);
+    if (!target) { err('bad-face-target', path, 'face entry needs a channel target'); return null; }
+    const t = parseTarget(target);
+    if (!t) { err('bad-face-target', path, `bad face target "${target}"`); return null; }
+    if (t.kind === 'joint') {
+      if (!ids.has(t.joint)) err('face-target-unknown', path, `face target "${target}" references unknown joint "${t.joint}"`);
+    } else if (t.kind === 'param') {
+      if (!paramIds.has(t.id)) err('face-target-unknown', path, `face target "${target}" references unknown parameter "${t.id}"`);
+    } else if (t.kind === 'shape') {
+      if (!shapeTargetExists(rig, t, model)) err('face-target-unknown', path, `face target "${target}" references unknown shape "${t.node}.${t.name}"`);
+    } else if (t.kind === 'switch') {
+      if (!switchTargetExists(rig, t, model)) err('face-target-unknown', path, `face target "${target}" references unknown switch "${t.id}"`);
+    }
+    return t;
+  };
+  const checkValue = (path, t, value, what) => {
+    if (!t) return;
+    if (t.kind === 'switch') {
+      if (typeof value !== 'string') err('bad-face-value', path, `${what} must be a string for a switch target`);
+    } else if (!isNum(value)) err('bad-face-value', path, `${what} must be a finite number`);
+  };
+  if (role.blink != null) {
+    const path = 'skeleton.roles.face.blink';
+    if (typeof role.blink !== 'object' || Array.isArray(role.blink)) err('bad-face', path, 'blink must be an object { target, open, closed, half? }');
+    else {
+      const b = role.blink;
+      const t = checkTarget(path, b);
+      if (b.open === undefined) err('bad-face-value', path, 'blink needs open');
+      else checkValue(path, t, b.open, 'blink open');
+      if (b.closed === undefined) err('bad-face-value', path, 'blink needs closed');
+      else checkValue(path, t, b.closed, 'blink closed');
+      if (b.half != null) checkValue(path, t, b.half, 'blink half');
+    }
+  }
+  if (role.mouth != null) {
+    const path = 'skeleton.roles.face.mouth';
+    if (typeof role.mouth !== 'object' || Array.isArray(role.mouth)) err('bad-face', path, 'mouth must be an object { target, visemes }');
+    else {
+      const m = role.mouth;
+      const t = checkTarget(path, m);
+      if (!m.visemes || typeof m.visemes !== 'object' || Array.isArray(m.visemes)) err('bad-face-visemes', path, 'mouth needs a visemes object');
+      else {
+        if (!Object.prototype.hasOwnProperty.call(m.visemes, 'rest')) err('bad-face-visemes', path, 'mouth visemes need a "rest" value');
+        for (const [name, value] of Object.entries(m.visemes)) checkValue(path, t, value, `mouth viseme "${name}"`);
+      }
+    }
+  }
+  for (const key of ['brows', 'turn']) {
+    if (role[key] != null) checkTarget(`skeleton.roles.face.${key}`, role[key]);
+  }
+  return errors;
+}
+
 /**
  * Structured validation of a rig3d document. `model` (a loaded mesh) enables checks that the
  * joint node indices exist in the glTF file.
@@ -199,6 +282,7 @@ export function validateRig3d(rigInput, { model = null } = {}) {
   for (const [role, value] of Object.entries(roles)) {
     if (role === 'ground') { if (!isNum(value)) warn('bad-role', `skeleton.roles.${role}`, 'ground should be a number'); continue; }
     if (role === 'facing') continue;
+    if (role === 'face') continue;
     const list = roleIds(value);
     if (list == null) { warn('bad-role', `skeleton.roles.${role}`, `role "${role}" should name a joint or a list of joints`); continue; }
     for (const r of list) {
@@ -452,6 +536,10 @@ export function validateRig3d(rigInput, { model = null } = {}) {
         if (isNum(sp.limit) && sp.limit < 0) err('bad-spring', path, `spring "${label}" limit must be non-negative`);
       });
     }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(roles, 'face')) {
+    for (const e of validateFaceRole(roles.face, rig, model)) errors.push(e);
   }
 
   return { ok: errors.length === 0, errors, warnings };

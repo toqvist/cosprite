@@ -10,8 +10,9 @@ import {
   trsMatrix, mulMat4, invertMat4, computeWorldMatrices, transformPoint, eulerToQuat, quatToEuler,
 } from '../mesh/gltf.js';
 import { EASES, evalTrack } from '../rig/curves.js';
-import { createRig3d, parseRig3d, jointBind, RIG3D_FORMAT, JOINT_CHANNELS, CONSTRAINT_TYPES } from './model.js';
+import { createRig3d, parseRig3d, jointBind, validateFaceRole, RIG3D_FORMAT, JOINT_CHANNELS, CONSTRAINT_TYPES } from './model.js';
 import { createAnim3d, parseAnim3d, parseJointTarget, parseTarget } from './clips.js';
+import { makeMotion, applyStyle, mergeClip, inbetween as inbetweenClip, overlap as overlapClip, settle as settleClip } from './motion.js';
 import { clean, DEG } from './math.js';
 
 const EASE_NAMES = Object.keys(EASES);
@@ -68,9 +69,42 @@ function ensureAnim(state) {
 
 function needJoint(rig, id, what = 'joint') {
   if (typeof id !== 'string' || !id) throw new Error(`needs a ${what} id`);
-  const j = (rig.skeleton.joints || []).find((x) => x.id === id);
+  const j = (rig?.skeleton?.joints || []).find((x) => x.id === id);
   if (!j) throw new Error(`unknown ${what} "${id}"`);
   return j;
+}
+
+/** Check that a channel target is well formed and names a channel the rig has. */
+function assertChannelTarget(state, target) {
+  const parsed = parseTarget(target);
+  if (!parsed) throw new Error(`bad target "${target}" (use joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>, param:<id>, shape:<node>.<name> or switch:<id>.active)`);
+  const rig = state.rig;
+  if (!rig) return parsed;
+  if (parsed.kind === 'joint') needJoint(rig, parsed.joint);
+  else if (parsed.kind === 'param') {
+    if (!(rig.params || []).some((p) => p && p.id === parsed.id)) throw new Error(`unknown parameter "${parsed.id}"`);
+  } else if (parsed.kind === 'shape') {
+    let nodeIndex = -1;
+    try { nodeIndex = resolveNode(state.doc, /^\d+$/.test(parsed.node) ? Number(parsed.node) : parsed.node); } catch { nodeIndex = -1; }
+    const found = (rig.shapes || []).some((s) => s && s.name === parsed.name && (s.node === nodeIndex || String(s.node) === parsed.node));
+    if (!found) throw new Error(`unknown shape "${parsed.node}.${parsed.name}"`);
+  } else if (parsed.kind === 'switch') {
+    const nodes = state.doc?.nodes || [];
+    const found = (rig.switches || []).some((sw) => sw && (sw.id === parsed.id || String(sw.node) === parsed.id || nodes[sw.node]?.name === parsed.id));
+    if (!found) throw new Error(`unknown switch "${parsed.id}"`);
+  }
+  return parsed;
+}
+
+function clipOf(state, id, create = false, opts = {}) {
+  const anim = ensureAnim(state);
+  let clip = (anim.clips || []).find((c) => c.id === id);
+  if (!clip && create) {
+    clip = { id, length: opts.length ?? 24, loop: opts.loop ?? false, tracks: [] };
+    anim.clips.push(clip);
+  }
+  if (!clip) throw new Error(`unknown clip "${id}"`);
+  return clip;
 }
 
 function resolveNode(doc, ref) {
@@ -532,6 +566,7 @@ export const OPS = {
           rig.ik = rig.ik.filter((x) => x.id !== ik.id).concat([ik]);
           rig.controls ||= [];
           rig.controls = rig.controls.filter((x) => x.id !== ctrl).concat([{ id: ctrl, joint: ctrl }]);
+          roles['foot_ctrl_' + s] = ctrl;
         }
       }
     }
@@ -813,6 +848,12 @@ export const OPS = {
         roles[role] = value;
         continue;
       }
+      if (role === 'face') {
+        const errors = validateFaceRole(value, rig, { nodes: state.doc?.nodes || [] });
+        if (errors.length) throw new Error(errors[0].message);
+        roles[role] = value;
+        continue;
+      }
       const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null;
       if (!list || !list.length || !list.every((v) => typeof v === 'string')) throw new Error(`role "${role}" must name a joint or a list of joints`);
       for (const id of list) needJoint(rig, id, `joint for role "${role}"`);
@@ -905,25 +946,94 @@ export const OPS = {
     return o.target;
   },
 
+  /** Apply a library motion: { clip?, type, mode?: 'replace'|'add'|'new', style?, length?, loop?, ...options } */
+  motion(state, o) {
+    const anim = ensureAnim(state);
+    if (typeof o.type !== 'string' || !o.type) throw new Error('motion needs a type');
+    const id = o.clip || o.type;
+    const { op: _op, clip: _clip, type, mode, style, ...opts } = o;
+    const existing = (anim.clips || []).find((c) => c.id === id);
+    const fps = opts.fps ?? existing?.fps ?? anim.fps ?? 24;
+    const made = makeMotion(state.rig, type, { ...opts, id, fps });
+    if (!existing || mode === 'new') {
+      anim.clips = (anim.clips || []).filter((c) => c.id !== id).concat([made]);
+      if (style) applyStyle(state.rig, made, style, { fps });
+      return id;
+    }
+    mergeClip(existing, made, mode === 'add' ? 'add' : 'replace', { fps });
+    if (style) applyStyle(state.rig, existing, style, { fps });
+    return id;
+  },
+
+  /** { clip, style } */
+  style(state, o) {
+    const anim = ensureAnim(state);
+    const clip = clipOf(state, o.clip);
+    applyStyle(state.rig, clip, o.style, { fps: o.fps ?? clip.fps ?? anim.fps ?? 24 });
+    return o.clip;
+  },
+
+  /** { clip, from: { channel: value }, to: { channel: value }, f0?, f1?, spacing?, breakdown? } */
+  inbetween(state, o) {
+    if (typeof o.clip !== 'string' || !o.clip) throw new Error('inbetween needs a clip');
+    const f0 = o.f0 ?? 0, f1 = o.f1 ?? 12;
+    if (!isNum(f0) || !isNum(f1)) throw new Error('inbetween needs finite f0 and f1');
+    if (f1 < f0) throw new Error('inbetween f1 must be >= f0');
+    const from = o.from ?? {}, to = o.to ?? {};
+    for (const pose of [from, to]) {
+      if (!pose || typeof pose !== 'object' || Array.isArray(pose)) throw new Error('inbetween poses must be { channel: value } objects');
+      for (const [target, value] of Object.entries(pose)) {
+        const parsed = assertChannelTarget(state, target);
+        if (parsed.kind === 'switch') { if (typeof value !== 'string' && !isNum(value)) throw new Error(`inbetween value for "${target}" must be a string or variant index`); }
+        else if (!isNum(value)) throw new Error(`inbetween value for "${target}" must be a number`);
+      }
+    }
+    const clip = clipOf(state, o.clip, true, { length: Math.max(Math.ceil(f1), 1), loop: o.loop ?? false });
+    inbetweenClip(clip, from, to, f0, f1, o);
+    return o.clip;
+  },
+
+  /** { clip, chain: [joint ids], delay?, decay?, amount? } */
+  overlap(state, o) {
+    const clip = clipOf(state, o.clip);
+    if (!Array.isArray(o.chain) || o.chain.length < 2) throw new Error('overlap needs a chain of at least two joint ids');
+    for (const id of o.chain) needJoint(state.rig, id, 'chain joint');
+    overlapClip(state.rig, clip, o.chain, { ...o, fps: o.fps ?? clip.fps ?? state.anim?.fps ?? 24 });
+    return o.clip;
+  },
+
+  /** { clip, target, at?, overshoot?, frames?, bounces? } */
+  settle(state, o) {
+    const clip = clipOf(state, o.clip);
+    assertChannelTarget(state, o.target);
+    settleClip(clip, o.target, o);
+    return o.clip;
+  },
+
   /** Sample every track of a clip into linear keys every `every` frames, removing modifiers. */
   bake(state, o) {
     const anim = ensureAnim(state);
-    const clip = (anim.clips || []).find((c) => c.id === o.clip);
-    if (!clip) throw new Error(`unknown clip "${o.clip}"`);
+    const clip = clipOf(state, o.clip);
     const every = Math.max(1, Math.floor(o.every || 1));
     const n = Math.round(clip.length);
     const frames = [];
     for (let f = 0; f <= n; f += every) frames.push(f);
     if (frames[frames.length - 1] !== n) frames.push(n);
     const fps = clip.fps ?? anim.fps ?? 24;
+    const step = clip.step > 1 ? clip.step : 1;
     const filter = o.targets ? new Set(o.targets) : null;
     clip.tracks = (clip.tracks || []).map((tr) => {
       if (filter && !filter.has(tr.target)) {
         return { ...tr, keys: (tr.keys || []).map((k) => ({ ...k })) };
       }
-      const keys = frames.map((f) => ({ f, v: clean(evalTrack(tr, f, { fps }), 9), interp: 'linear' }));
+      const keys = frames.map((f) => {
+        const t = step > 1 ? Math.floor(f / step) * step : f;
+        const v = evalTrack(tr, t, { fps });
+        return { f, v: typeof v === 'number' ? clean(v, 9) : v, interp: typeof v === 'number' ? 'linear' : 'step' };
+      });
       return { target: tr.target, keys };
     });
+    delete clip.step;
     return clip.id;
   },
 };

@@ -1,7 +1,7 @@
 // Floating toolbar for the 3D tab: transform tools, primitive/duplicate/delete actions, fixed
 // camera views (the same four directions as bin/mesh.mjs render), grid/axes/wireframe toggles,
 // fit and the agent shortcut.
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   useM, mget, mset, mtoast, modelAddPrimitive, modelDeleteSelection, modelDuplicateSelection, modelSetTool,
   type ModelTool, type ModelView, type PrimitiveKind,
@@ -14,10 +14,10 @@ import { generateModelDialog } from './GenerateModel';
 
 const VIEWS: { id: ModelView; label: string; title: string }[] = [
   { id: 'persp', label: 'Persp', title: 'Three-quarter view' },
-  { id: 'front', label: 'Front', title: 'Front view: camera at +Z looking -Z (matches mesh render)' },
-  { id: 'right', label: 'Right', title: 'Right view: camera at +X looking -X (matches mesh render)' },
-  { id: 'back', label: 'Back', title: 'Back view: camera at -Z looking +Z (matches mesh render)' },
-  { id: 'left', label: 'Left', title: 'Left view: camera at -X looking +X (matches mesh render)' },
+  { id: 'front', label: 'Front', title: 'Front view (1): camera at +Z looking -Z (matches mesh render)' },
+  { id: 'right', label: 'Right', title: 'Right view (2): camera at +X looking -X (matches mesh render)' },
+  { id: 'back', label: 'Back', title: 'Back view (3): camera at -Z looking +Z (matches mesh render)' },
+  { id: 'left', label: 'Left', title: 'Left view (4): camera at -X looking +X (matches mesh render)' },
 ];
 
 const Svg = ({ children, size = 17 }: { children: React.ReactNode; size?: number }) => (
@@ -39,11 +39,6 @@ const PRIMITIVES: { id: PrimitiveKind; label: string; icon: (p: { size?: number 
   { id: 'plane', label: 'Plane', icon: (p) => <Svg {...p}><path d="M3 15l6-5h12l-6 5z" /></Svg> },
 ];
 
-const isTyping = (e: KeyboardEvent) => {
-  const t = e.target as HTMLElement | null;
-  return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable || !!t.closest?.('.xterm'));
-};
-
 export function ModelToolbar() {
   const view = useM((s) => s.view);
   const grid = useM((s) => s.grid), axes = useM((s) => s.axes), wireframe = useM((s) => s.wireframe);
@@ -57,28 +52,6 @@ export function ModelToolbar() {
   const hasTextures = !!model?.materials?.some((m: any) => !!m.baseColorTexture);
   const hasRig = !!(rig?.skeleton?.joints || []).length;
   const ask = () => { setApp({ agentOpen: true }); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 60); };
-
-  useEffect(() => {
-    const kd = (e: KeyboardEvent) => {
-      if (isTyping(e) || mget().format === 'scene3d') return;
-      const mod = e.metaKey || e.ctrlKey;
-      const k = e.key.toLowerCase();
-      if (mod) {
-        if (k === 'd') { e.preventDefault(); modelDuplicateSelection(); }
-        return;
-      }
-      if (e.altKey) return;
-      if (e.key === 'Escape') { mset({ sel: [], tool: 'select' }); return; }
-      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); modelDeleteSelection(); return; }
-      if (k === 'q') modelSetTool('select');
-      else if (k === 'w') modelSetTool('move');
-      else if (k === 'e') modelSetTool('rotate');
-      else if (k === 'r') modelSetTool('scale');
-      else if (k === 'd') { e.preventDefault(); modelDuplicateSelection(); }
-    };
-    window.addEventListener('keydown', kd);
-    return () => window.removeEventListener('keydown', kd);
-  }, []);
 
   return (
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
@@ -98,7 +71,7 @@ export function ModelToolbar() {
             ))}
           </div>
           <span className="tbar-sep" />
-          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
+          <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDuplicateSelection()} title="Duplicate selected node (D or ⌘D)" aria-label="Duplicate selected node"><I.duplicate size={17} /></button>
           <button className="tbar-btn" disabled={!sel.length} onClick={() => modelDeleteSelection()} title="Delete selected node (Delete)" aria-label="Delete selected node"><I.trash size={17} /></button>
           <span className="tbar-sep" />
         </>
@@ -109,13 +82,13 @@ export function ModelToolbar() {
         ))}
       </div>
       <span className="tbar-sep" />
-      <button className={'tbar-btn tbar-txt ' + (grid ? 'on' : '')} onClick={() => mset({ grid: !grid })} title="Show the ground grid" aria-pressed={grid}><I.grid size={15} />Grid</button>
-      <button className={'tbar-btn tbar-txt ' + (axes ? 'on' : '')} onClick={() => mset({ axes: !axes })} title="Show the X/Y/Z axes at the origin" aria-pressed={axes}>Axes</button>
-      <button className={'tbar-btn tbar-txt ' + (wireframe ? 'on' : '')} onClick={() => mset({ wireframe: !wireframe })} title="Wireframe" aria-pressed={wireframe}><I.cube size={15} />Wire</button>
-      <button className={'tbar-btn tbar-txt ' + (textures ? 'on' : '')} onClick={() => mset({ textures: !textures })} disabled={!hasTextures} title={hasTextures ? 'Show base colour textures. Turn off to shade with flat material colours.' : 'This model has no textures'} aria-pressed={textures}>Textures</button>
+      <button className={'tbar-btn tbar-txt ' + (grid ? 'on' : '')} onClick={() => mset({ grid: !grid })} title="Show the ground grid (G)" aria-pressed={grid}><I.grid size={15} />Grid</button>
+      <button className={'tbar-btn tbar-txt ' + (axes ? 'on' : '')} onClick={() => mset({ axes: !axes })} title="Show the X/Y/Z axes at the origin (A)" aria-pressed={axes}>Axes</button>
+      <button className={'tbar-btn tbar-txt ' + (wireframe ? 'on' : '')} onClick={() => mset({ wireframe: !wireframe })} title="Wireframe (Z)" aria-pressed={wireframe}><I.cube size={15} />Wire</button>
+      <button className={'tbar-btn tbar-txt ' + (textures ? 'on' : '')} onClick={() => mset({ textures: !textures })} disabled={!hasTextures} title={hasTextures ? 'Show base colour textures (T). Turn off to shade with flat material colours.' : 'This model has no textures'} aria-pressed={textures}>Textures</button>
       <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show bones' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
       <span className="tbar-sep" />
-      <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view" aria-label="Fit to view"><I.fit size={16} /></button>
+      <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view (F)" aria-label="Fit to view"><I.fit size={16} /></button>
       <button className="tbar-btn tbar-txt" onClick={() => generateModelDialog()} title="Generate a 3D model from a prompt or project image"><I.sparkle size={15} />Generate</button>
       <button className="tbar-ai" onClick={ask} title="Ask the agent to edit or inspect this model (⌘K)"><I.sparkle size={15} />Ask</button>
     </div>

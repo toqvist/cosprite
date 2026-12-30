@@ -7,6 +7,7 @@ import { I } from './Icons';
 import { exportPNG, exportSheet, exportGIF } from '../actions';
 import { newVector } from '../vector/vstore';
 import { setView } from '../store';
+import { MODEL_SHORTCUT_HELP } from '../model3d/keys';
 
 type NewKind = 'sprite' | 'vector' | 'scene' | 'folder';
 const VSIZES: [string, number, number][] = [['Square 1080', 1080, 1080], ['Portrait 9:16', 1080, 1920], ['Landscape 16:9', 1920, 1080], ['Icon 512', 512, 512]];
@@ -136,7 +137,8 @@ function Export({ close }: { close: () => void }) {
 }
 
 export function shortcutsDialog() {
-  const rows: [string, string][] = [
+  const is3D = get().view === 'model';
+  const rows: readonly [string, string][] = is3D ? MODEL_SHORTCUT_HELP : [
     ['B / E / G', 'Pencil, eraser, fill'], ['L / U / O', 'Line, rectangle, ellipse'], ['I or Alt-click', 'Eyedropper'], ['M / V / H', 'Select, move, hand'],
     ['Space + drag', 'Pan'], ['⌘ + scroll, pinch', 'Zoom'], ['0', 'Fit to screen'], ['[ ]', 'Brush size'], ['X', 'Swap colours'], ['Right-click', 'Draw with secondary colour'],
     ['Shift (shapes)', 'Square / 45° line'], ['Shift (fill)', 'Replace colour everywhere'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['⌘C ⌘X ⌘V', 'Copy, cut, paste'], ['⌘A / ⌘D', 'Select all / deselect'],
@@ -144,7 +146,7 @@ export function shortcutsDialog() {
   ];
   return showDialog((close) => (
     <div>
-      <h2>Keyboard shortcuts</h2>
+      <h2>Keyboard shortcuts{is3D ? ' · 3D view' : ''}</h2>
       <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 18px', margin: '14px 0' }}>
         {rows.map(([k, v]) => <React.Fragment key={k}><span className="mono" style={{ color: 'var(--text)' }}>{k}</span><span className="muted">{v}</span></React.Fragment>)}
       </div>

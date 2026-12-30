@@ -262,11 +262,11 @@ app.post('/api/gen/providers', wrap(async (req, res) => {
   res.json(await saveProvider(String(id || ''), { key, image, edit, video, defaultFor }));
 }));
 
-// 3D model providers (BYOK): Tripo or fal Hyper3D text/image to GLB.
+// 3D model providers (BYOK): built-in Tripo/fal Hyper3D plus user-connected custom providers.
 app.get('/api/gen/model-providers', wrap(async (_req, res) => res.json(listModelProviders())));
 app.post('/api/gen/model-providers', wrap(async (req, res) => {
-  const { id, key, model, mode, defaultFor } = req.body || {};
-  res.json(await saveModelProvider(String(id || ''), { key, model, mode, defaultFor }));
+  const { id, key, model, mode, defaultFor, name, protocol, baseUrl, env, mapping, remove } = req.body || {};
+  res.json(await saveModelProvider(String(id || ''), { key, model, mode, defaultFor, name, protocol, baseUrl, env, mapping, remove }));
 }));
 
 const GEN = { image: gen.genImage, sheet: gen.genSheet, turnaround: gen.genTurnaround, animate: gen.genAnimation, 'from-image': gen.fromImage, 'from-video': gen.fromVideo, 'edit-frame': gen.editFrame, model: genModel };

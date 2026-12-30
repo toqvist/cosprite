@@ -276,6 +276,28 @@ describe('AI generation API', () => {
     expect(r.status).not.toBe(404);
     expect((await r.json()).error).toMatch(/unknown model provider/);
   });
+  it('connects and removes a custom 3D model provider without returning its key', async () => {
+    const created = await post('/api/gen/model-providers', {
+      id: 'meshy', name: 'Meshy', protocol: 'http', baseUrl: 'https://api.meshy.ai', model: 'meshy-4',
+      key: 'meshy_secret_1234', env: 'MESHY_KEY',
+      mapping: { text: { path: '/openapi/v2/text-to-3d', body: { prompt: '{{prompt}}', ai_model: '{{model}}' } }, poll: { path: '/openapi/v2/text-to-3d/{{taskId}}', statusPath: 'status', success: ['SUCCEEDED'], failure: ['FAILED'], resultPath: 'model_urls.glb' } },
+    });
+    expect(created.status).toBe(200);
+    const saved = await created.json();
+    expect(saved.providers.find((p) => p.id === 'meshy')).toMatchObject({
+      name: 'Meshy', custom: true, protocol: 'http', baseUrl: 'https://api.meshy.ai', model: 'meshy-4',
+      configured: true, hint: '…1234', source: 'settings', env: ['MESHY_KEY'],
+    });
+    expect(saved.providers.find((p) => p.id === 'meshy').mapping.poll.resultPath).toBe('model_urls.glb');
+    expect(JSON.stringify(saved)).not.toContain('meshy_secret');
+    const text = await (await api('/api/gen/model-providers')).text();
+    expect(text).not.toContain('meshy_secret');
+    const picked = await (await post('/api/gen/model-providers', { id: 'meshy', defaultFor: 'model' })).json();
+    expect(picked.defaults.model).toBe('meshy');
+    const removed = await (await post('/api/gen/model-providers', { id: 'meshy', remove: true })).json();
+    expect(removed.providers.find((p) => p.id === 'meshy')).toBeUndefined();
+    expect(removed.defaults.model).toBeNull();
+  });
   it('turns a sheet image in the project into a sprite and reports progress on the socket', async () => {
     const { fakeSheet } = await import('./helpers/fake-sheet.js');
     const { encodeRGBA } = await import('../server/gen/media.mjs');

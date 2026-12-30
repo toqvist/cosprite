@@ -10,7 +10,7 @@ import { cubeGLB } from './helpers/mesh-fixtures.js';
 
 let P3, G3, home;
 const saved = {};
-const ENV = ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL', 'COSPRITE_HOME'];
+const ENV = ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL', 'MESHY_TEST_KEY', 'BROKEN_TEST_KEY', 'COSPRITE_HOME'];
 const APP = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const GLB = cubeGLB();
 const BASE = 'https://openapi.tripo3d.ai/v3';
@@ -24,18 +24,18 @@ const freshRoot = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'c
 const ctxFor = (root, onStatus) => ({ root, folders: { models: 'models' }, onStatus });
 
 /** A fake Tripo v3 API: create task, poll N times as running, then succeed with a GLB download. */
-function fakeTripo({ polls = 2, taskId = 'task-123', glb = GLB, taskStatus = 'success', output = null, createError = null } = {}) {
+function fakeTripo({ polls = 2, taskId = 'task-123', glb = GLB, taskStatus = 'success', output = null, createError = null, base = BASE } = {}) {
   const calls = [];
   let pollCount = 0;
   const impl = async (url, init = {}) => {
     calls.push({ url: String(url), init });
     const u = String(url);
-    if (u === `${BASE}/files`) return json({ code: 0, data: { file_token: 'file-token-1' } });
-    if (u === `${BASE}/generation/text-to-model` || u === `${BASE}/generation/image-to-model`) {
+    if (u === `${base}/files`) return json({ code: 0, data: { file_token: 'file-token-1' } });
+    if (u === `${base}/generation/text-to-model` || u === `${base}/generation/image-to-model`) {
       if (createError) return json(createError.body, createError.status || 400);
       return json({ code: 0, status: 'success', data: { task_id: taskId, status: 'queued' } });
     }
-    if (u === `${BASE}/tasks/${encodeURIComponent(taskId)}`) {
+    if (u === `${base}/tasks/${encodeURIComponent(taskId)}`) {
       pollCount++;
       if (taskStatus !== 'success' || pollCount <= polls) {
         return json({ code: 0, data: { task_id: taskId, status: taskStatus === 'success' ? 'running' : taskStatus, progress: pollCount * 25, ...(taskStatus === 'failed' ? { error: { message: 'geometry failed' } } : {}) } });
@@ -51,10 +51,10 @@ function fakeTripo({ polls = 2, taskId = 'task-123', glb = GLB, taskStatus = 'su
 }
 
 /** A fake fal queue API: submit, poll status until COMPLETED, fetch the result JSON and download its GLB. */
-function fakeFal({ polls = 1, requestId = 'fal-req-123', glb = GLB, result = null, failed = null, pollError = null, submitError = null } = {}) {
+function fakeFal({ polls = 1, requestId = 'fal-req-123', glb = GLB, result = null, failed = null, pollError = null, submitError = null, base = FAL_QUEUE } = {}) {
   const calls = [];
-  const statusUrl = `${FAL_QUEUE}/requests/${requestId}/status`;
-  const responseUrl = `${FAL_QUEUE}/requests/${requestId}`;
+  const statusUrl = `${base}/requests/${requestId}/status`;
+  const responseUrl = `${base}/requests/${requestId}`;
   let statusPolls = 0;
   const impl = async (url, init = {}) => {
     const u = String(url);
@@ -88,7 +88,7 @@ beforeAll(async () => {
 });
 afterEach(() => {
   P3.setFetch(null);
-  for (const k of ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL']) delete process.env[k];
+  for (const k of ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL', 'MESHY_TEST_KEY', 'BROKEN_TEST_KEY']) delete process.env[k];
   fs.rmSync(P3.CONFIG_FILE, { force: true });
 });
 afterAll(() => {
@@ -496,6 +496,186 @@ describe('fal Hyper3D generation', () => {
   });
 });
 
+describe('custom 3D providers', () => {
+  it('connects and removes custom providers without exposing keys', async () => {
+    await expect(P3.saveModelProvider('broken', { name: 'Broken', baseUrl: 'not a url', model: 'm' })).rejects.toThrow(/not a valid URL/);
+    await expect(P3.saveModelProvider('broken2', { name: 'Broken', baseUrl: 'https://api.example.test' })).rejects.toThrow(/needs a default model/);
+    await expect(P3.saveModelProvider('broken3', { name: 'Broken', baseUrl: 'https://api.example.test', model: 'm', mapping: '{bad' })).rejects.toThrow(/API mapping is not valid JSON/);
+    await expect(P3.saveModelProvider('broken4', { name: 'Broken', baseUrl: 'https://api.example.test', model: 'm', mapping: {} })).rejects.toThrow(/needs a text and\/or image request/);
+    await expect(P3.saveModelProvider('broken5', { name: 'Broken', baseUrl: 'https://api.example.test', model: 'm', protocol: 'nope' })).rejects.toThrow(/unknown protocol/);
+    await expect(P3.saveModelProvider('Bad Id', { name: 'Bad', baseUrl: 'https://api.example.test', model: 'm' })).rejects.toThrow(/provider id/);
+    await expect(P3.saveModelProvider('openai', { name: 'OpenAI', baseUrl: 'https://api.example.test', model: 'm' })).rejects.toThrow(/reserved/);
+
+    const info = await P3.saveModelProvider('meshy', {
+      name: 'Meshy', protocol: 'http', baseUrl: 'https://api.meshy.test/', model: 'meshy-4',
+      key: 'meshy-secret-1234', env: 'MESHY_TEST_KEY',
+      mapping: { text: { path: '/v2/text', body: { prompt: '{{prompt}}', model: '{{model}}' } }, poll: { path: '/v2/text/{{taskId}}' } },
+    });
+    expect(row(info, 'meshy')).toMatchObject({
+      name: 'Meshy', custom: true, protocol: 'http', baseUrl: 'https://api.meshy.test',
+      model: 'meshy-4', defaultModel: 'meshy-4', mode: null, modes: [], configured: true, source: 'settings', hint: '…1234', env: ['MESHY_TEST_KEY'],
+    });
+    expect(row(info, 'meshy').mapping.poll.path).toBe('/v2/text/{{taskId}}');
+    expect(JSON.stringify(info)).not.toContain('meshy-secret');
+    expect(P3.resolveModelTarget({ provider: 'meshy' })).toMatchObject({ id: 'meshy', key: 'meshy-secret-1234', model: 'meshy-4', mode: null, baseUrl: 'https://api.meshy.test' });
+
+    process.env.MESHY_TEST_KEY = 'meshy-env-9999';
+    expect(row(P3.listModelProviders(), 'meshy')).toMatchObject({ configured: true, source: 'MESHY_TEST_KEY', hint: '…9999' });
+    delete process.env.MESHY_TEST_KEY;
+
+    let next = await P3.saveModelProvider('meshy', { model: 'meshy-5', defaultFor: 'model' });
+    expect(next.defaults.model).toBe('meshy');
+    expect(P3.resolveModelTarget({}).id).toBe('meshy');
+    expect(row(next, 'meshy')).toMatchObject({ model: 'meshy-5', protocol: 'http', baseUrl: 'https://api.meshy.test' });
+    await expect(P3.saveModelProvider('meshy', { model: '' })).rejects.toThrow(/needs a default model/);
+    await expect(P3.saveModelProvider('tripo', { remove: true })).rejects.toThrow(/cannot remove built-in/);
+
+    next = await P3.saveModelProvider('meshy', { remove: true });
+    expect(row(next, 'meshy')).toBeUndefined();
+    expect(next.defaults.model).toBeNull();
+    expect(row(next, 'tripo')).toBeDefined();
+  });
+
+  it('maps text and image requests, polls a generic HTTP API and writes provenance', async () => {
+    const base = 'https://api.meshy.test';
+    await P3.saveModelProvider('meshy', {
+      name: 'Meshy', protocol: 'http', baseUrl: base, model: 'meshy-4', key: 'meshy-secret-1234',
+      mapping: {
+        taskIdPath: 'result',
+        text: { path: '/v2/text', body: { prompt: '{{prompt}}', model: '{{model}}', target_polycount: '{{faceLimit}}', texture: '{{texture}}' }, poll: { path: '/v2/text/{{taskId}}' } },
+        image: { path: '/v2/image', body: { image_url: '{{image_data_url}}', model: '{{model}}', prompt: '{{prompt}}' }, poll: { path: '/v2/image/{{taskId}}' } },
+        poll: { statusPath: 'status', success: ['SUCCEEDED'], failure: ['FAILED'], resultPath: 'model_urls.glb', errorPath: 'error.message', progressPath: 'progress' },
+      },
+    });
+    const calls = [];
+    let textPolls = 0;
+    P3.setFetch(async (url, init = {}) => {
+      const u = String(url);
+      calls.push({ url: u, init });
+      if (init.method === 'POST' && u === `${base}/v2/text`) return json({ result: 'http-text-1' });
+      if (init.method === 'POST' && u === `${base}/v2/image`) return json({ result: 'http-image-2' });
+      if (u === `${base}/v2/text/http-text-1`) {
+        textPolls++;
+        return textPolls < 2 ? json({ status: 'RUNNING', progress: 30 }) : json({ status: 'SUCCEEDED', model_urls: { glb: `${base}/files/text.glb?sig=secret` } });
+      }
+      if (u === `${base}/v2/image/http-image-2`) return json({ status: 'SUCCEEDED', model_urls: { glb: `${base}/files/image.glb?sig=secret` } });
+      if (u.startsWith(`${base}/files/`)) return new Response(GLB, { headers: { 'content-type': 'model/gltf-binary' } });
+      throw new Error('unexpected request ' + u);
+    });
+
+    const root = freshRoot();
+    const statuses = [];
+    const r = await G3.genModel(ctxFor(root, (s) => statuses.push(s)), { prompt: 'a stone well', provider: 'meshy', faceLimit: 4000, pollEvery: 1 });
+    expect(r).toMatchObject({ path: 'models/a-stone-well.glb', source: 'models/a-stone-well.source.json', provider: 'meshy', model: 'meshy-4', size: GLB.length, triangles: 12 });
+    expect(r.mode).toBeUndefined();
+    const submit = calls.find((c) => c.url === `${base}/v2/text`);
+    expect(submit.init.headers.Authorization).toBe('Bearer meshy-secret-1234');
+    expect(JSON.parse(submit.init.body)).toEqual({ prompt: 'a stone well', model: 'meshy-4', target_polycount: 4000, texture: true });
+    expect(calls.filter((c) => c.url === `${base}/v2/text/http-text-1`)).toHaveLength(2);
+    expect(statuses.some((s) => /Meshy RUNNING.*30/.test(s))).toBe(true);
+    const download = calls.find((c) => c.url === `${base}/files/text.glb?sig=secret`);
+    expect(download.init.headers).toBeUndefined();
+    expect(fs.readFileSync(path.join(root, r.path)).equals(GLB)).toBe(true);
+    expect(fs.readFileSync(path.join(root, r.raw)).equals(GLB)).toBe(true);
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source).toMatchObject({
+      format: 'cosprite/source@1', kind: 'model', provider: 'meshy', model: 'meshy-4', prompt: 'a stone well',
+      taskId: 'http-text-1', raw: r.raw, params: { texture: true, pbr: true, face_limit: 4000 },
+    });
+    expect(source.checks.ok).toBe(true);
+    expect(JSON.stringify(source)).not.toMatch(/meshy-secret|files\/text\.glb|sig=secret/);
+
+    const imgRoot = freshRoot();
+    fs.mkdirSync(path.join(imgRoot, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(imgRoot, 'refs', 'concept.png'), PNG_1X1);
+    const r2 = await G3.genModel(ctxFor(imgRoot), { ref: 'refs/concept.png', name: 'well concept', provider: 'meshy', pollEvery: 1 });
+    expect(r2).toMatchObject({ path: 'models/well-concept.glb', provider: 'meshy', model: 'meshy-4', triangles: 12 });
+    const imageSubmit = calls.find((c) => c.url === `${base}/v2/image`);
+    expect(JSON.parse(imageSubmit.init.body)).toEqual({
+      image_url: `data:image/png;base64,${PNG_1X1.toString('base64')}`, model: 'meshy-4',
+    });
+    const imageSource = JSON.parse(fs.readFileSync(path.join(imgRoot, r2.source), 'utf8'));
+    expect(imageSource).toMatchObject({ provider: 'meshy', model: 'meshy-4', ref: 'refs/concept.png', taskId: 'http-image-2' });
+    expect(imageSource.prompt).toBeUndefined();
+    expect(calls.find((c) => c.url === `${base}/files/image.glb?sig=secret`).init.headers).toBeUndefined();
+  });
+
+  it('surfaces missing keys, missing mappings, failed polls and missing results without writing files', async () => {
+    const base = 'https://api.mini.test';
+    await P3.saveModelProvider('mini', {
+      name: 'Mini', protocol: 'http', baseUrl: base, model: 'mini-1', env: 'BROKEN_TEST_KEY',
+      mapping: {
+        text: { path: '/make', body: { prompt: '{{prompt}}' } },
+        poll: { path: '/jobs/{{taskId}}', statusPath: 'state', success: ['ready'], failure: ['bad'], resultPath: 'url' },
+      },
+    });
+    let called = false;
+    P3.setFetch(async () => { called = true; throw new Error('must not call'); });
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a tiny well', provider: 'mini', pollEvery: 1 })).rejects.toThrow(/Mini has no API key[\s\S]*BROKEN_TEST_KEY/);
+    expect(called).toBe(false);
+
+    process.env.BROKEN_TEST_KEY = 'mini-key-1234';
+    const refRoot = freshRoot();
+    fs.mkdirSync(path.join(refRoot, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(refRoot, 'refs', 'concept.png'), PNG_1X1);
+    await expect(G3.genModel(ctxFor(refRoot), { ref: 'refs/concept.png', provider: 'mini', pollEvery: 1 })).rejects.toThrow(/Mini has no image-to-3D request mapping/);
+    expect(called).toBe(false);
+
+    let root = freshRoot();
+    P3.setFetch(async (url, init = {}) => {
+      if (init.method === 'POST') return json({ id: 'mini-job-1' });
+      if (String(url) === `${base}/jobs/mini-job-1`) return json({ state: 'bad', error: { message: 'geometry exploded' } });
+      throw new Error('unexpected request ' + url);
+    });
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a tiny well', provider: 'mini', pollEvery: 1 })).rejects.toThrow(/Mini task bad: geometry exploded[\s\S]*mini-job-1 was already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(async () => json({ ok: true }));
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a tiny well', provider: 'mini', pollEvery: 1 })).rejects.toThrow(/response has no task id at "id" or model URL at "url"/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(async (url, init = {}) => init.method === 'POST' ? json({ id: 'mini-ok-1' }) : json({ state: 'ready' }));
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a tiny well', provider: 'mini', pollEvery: 1 })).rejects.toThrow(/Mini task succeeded but returned no model URL at "url"/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(async (url, init = {}) => init.method === 'POST' ? json({ url: `${base}/files/direct.glb` }) : new Response(GLB, { headers: { 'content-type': 'model/gltf-binary' } }));
+    const direct = await G3.genModel(ctxFor(root), { prompt: 'a tiny direct well', provider: 'mini', pollEvery: 1 });
+    expect(direct).toMatchObject({ provider: 'mini', model: 'mini-1', triangles: 12 });
+    const directSource = JSON.parse(fs.readFileSync(path.join(root, direct.source), 'utf8'));
+    expect(directSource.taskId).toBe('direct');
+  });
+
+  it('reuses the Tripo and fal protocols for custom providers', async () => {
+    const tripoBase = 'https://tripo.example.test/v3';
+    await P3.saveModelProvider('my-tripo', { name: 'My Tripo', protocol: 'tripo', baseUrl: tripoBase, model: 'v9', key: 'tripo-custom-secret' });
+    const tripoFake = fakeTripo({ base: tripoBase, polls: 0 });
+    P3.setFetch(tripoFake.impl);
+    const r1 = await G3.genModel(ctxFor(freshRoot()), { prompt: 'a custom tripo well', provider: 'my-tripo', pollEvery: 1 });
+    expect(r1).toMatchObject({ provider: 'my-tripo', model: 'v9', triangles: 12 });
+    const tripoSubmit = tripoFake.calls.find((c) => c.url === `${tripoBase}/generation/text-to-model`);
+    expect(tripoSubmit.init.headers.Authorization).toBe('Bearer tripo-custom-secret');
+    expect(JSON.parse(tripoSubmit.init.body)).toMatchObject({ prompt: 'a custom tripo well', model: 'v9' });
+
+    const falBase = 'https://queue.example.test';
+    await P3.saveModelProvider('my-fal', { name: 'My fal', protocol: 'fal', baseUrl: falBase, model: 'owner/custom-3d', key: 'fal-custom-secret' });
+    const falFake = fakeFal({ base: falBase, polls: 0 });
+    P3.setFetch(falFake.impl);
+    const falRoot = freshRoot();
+    const r2 = await G3.genModel(ctxFor(falRoot), { prompt: 'a custom fal well', provider: 'my-fal', pollEvery: 1 });
+    expect(r2).toMatchObject({ provider: 'my-fal', model: 'owner/custom-3d', triangles: 12 });
+    const falSubmit = falFake.calls.find((c) => c.init.method === 'POST');
+    expect(falSubmit.url).toBe(`${falBase}/owner/custom-3d`);
+    expect(falSubmit.init.headers.Authorization).toBe('Key fal-custom-secret');
+    const s2 = JSON.parse(fs.readFileSync(path.join(falRoot, r2.source), 'utf8'));
+    expect(s2).toMatchObject({ provider: 'my-fal', model: 'owner/custom-3d', taskId: 'fal-req-123' });
+    expect(JSON.stringify(s2)).not.toContain('fal-custom-secret');
+  });
+});
+
 describe('mesh CLI 3D generation', () => {
   it('lists providers and saves a key without echoing it', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-'));
@@ -613,6 +793,73 @@ describe('mesh CLI 3D generation', () => {
       const download = requests.find((q) => q.url === '/model.glb');
       expect(download.auth).toBeUndefined();
       expect(out).not.toContain('cli-fal-key-7777');
+    } finally {
+      await new Promise((ok) => server.close(ok));
+    }
+  });
+
+  it('connects a custom provider and generates through a local HTTP endpoint', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-custom-'));
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => { body += d; });
+      req.on('end', () => {
+        const base = `http://127.0.0.1:${server.address().port}`;
+        requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        if (req.method === 'POST' && req.url === '/v1/generate') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 'acme-1' }));
+        } else if (req.url === '/v1/jobs/acme-1') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'done', model: `${base}/model.glb` }));
+        } else if (req.url === '/model.glb') {
+          res.writeHead(200, { 'content-type': 'model/gltf-binary' });
+          res.end(GLB);
+        } else {
+          res.writeHead(404); res.end('{}');
+        }
+      });
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      fs.writeFileSync(path.join(dir, 'mapping.json'), JSON.stringify({
+        text: { path: '/v1/generate', body: { prompt: '{{prompt}}', model: '{{model}}' } },
+        poll: { path: '/v1/jobs/{{taskId}}', statusPath: 'status', success: ['done'], failure: ['failed'], resultPath: 'model' },
+      }));
+      const env = { ...process.env, COSPRITE_HOME: dir, TRIPO_API_KEY: '', FAL_KEY: '', FAL_API_KEY: '', ACME_KEY: '' };
+      const run = (args, extra = {}) => execFileSync(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), ...args], {
+        cwd: dir, encoding: 'utf8', env: { ...env, ...extra },
+      });
+      let out = run(['providers', 'add', 'acme', '--name', 'Acme 3D', '--protocol', 'http', '--base-url', base, '--model', 'acme-v1', '--env', 'ACME_KEY', '--key', 'acme-secret-5555', '--mapping', '@mapping.json']);
+      expect(out).toContain('✓ acme');
+      expect(out).toContain('Acme 3D');
+      expect(out).toContain(base);
+      expect(out).not.toContain('acme-secret-5555');
+      let cfg = JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8'));
+      expect(cfg.modelProviders.acme).toMatchObject({ name: 'Acme 3D', protocol: 'http', baseUrl: base, model: 'acme-v1', env: 'ACME_KEY', key: 'acme-secret-5555' });
+      expect(cfg.modelProviders.acme.mapping.poll.resultPath).toBe('model');
+
+      const { stdout: genOut } = await execFileP(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), 'gen', 'a tiny acme crate', '--provider', 'acme', '--json'], {
+        cwd: dir, encoding: 'utf8', env,
+      });
+      const r = JSON.parse(genOut);
+      expect(r).toMatchObject({ path: 'models/a-tiny-acme-crate.glb', source: 'models/a-tiny-acme-crate.source.json', provider: 'acme', model: 'acme-v1', triangles: 12 });
+      expect(fs.existsSync(path.join(dir, r.path))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.source))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.raw))).toBe(true);
+      const submit = requests.find((q) => q.method === 'POST' && q.url === '/v1/generate');
+      expect(submit.auth).toBe('Bearer acme-secret-5555');
+      expect(JSON.parse(submit.body)).toEqual({ prompt: 'a tiny acme crate', model: 'acme-v1' });
+      expect(requests.find((q) => q.url === '/v1/jobs/acme-1').auth).toBe('Bearer acme-secret-5555');
+      expect(requests.find((q) => q.url === '/model.glb').auth).toBeUndefined();
+      expect(genOut).not.toContain('acme-secret-5555');
+
+      out = run(['providers', 'remove', 'acme']);
+      expect(out).not.toContain('✓ acme');
+      cfg = JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8'));
+      expect(cfg.modelProviders.acme).toBeUndefined();
     } finally {
       await new Promise((ok) => server.close(ok));
     }

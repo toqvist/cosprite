@@ -31,13 +31,17 @@ const help = `mesh <command>
 
 3D generation (BYOK; each call spends the user's provider credits)
   providers                                              list 3D model providers, keys, default model and mode
-  providers set <tripo|fal> [--key K] [--model M] [--mode MODE]  save a key, model and/or mode (never echoed)
-  gen <prompt> [out.glb] [--provider tripo|fal] [--mode standard|low-poly] [--model M]
+  providers set <id> [--key K] [--model M] [--mode MODE]  save a key, model and/or mode (never echoed)
+  providers add <id> --name NAME --protocol http|tripo|fal --base-url URL --model MODEL
+            [--key K] [--env VAR] [--mapping JSON|@file]  connect a custom provider for any 3D API
+  providers remove <id>                                  remove a custom provider
+  gen <prompt> [out.glb] [--provider ID] [--mode standard|low-poly] [--model M]
             [--ref image.png] [--texture|--no-texture] [--face-limit N] [--json]
-            Providers: tripo (Tripo H3.5); fal (Hyper3D Rodin, or --mode low-poly for Hyper3D
-            Low Poly, $0.20 per generation). Writes the GLB plus <name>.source.json provenance
-            under the project's models folder (or out.glb), keeping the raw download in generated/.
-            One paid generation per request.
+            Providers: built-in tripo (Tripo H3.5) and fal (Hyper3D Rodin, or --mode low-poly
+            for Hyper3D Low Poly, $0.20 per generation), or any custom provider added with
+            providers add (Tripo/fal-compatible API or a generic HTTP JSON mapping). Writes the
+            GLB plus <name>.source.json provenance under the project's models folder (or out.glb),
+            keeping the raw download in generated/. One paid generation per request.
   help
 
 Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_compression /
@@ -176,13 +180,42 @@ if (cmd === 'info') {
         mode: typeof flags.mode === 'string' ? flags.mode : undefined,
       });
     } catch (e) { die(`error: ${e.message}`); }
+  } else if (pos[0] === 'add') {
+    const id = pos[1] || die('providers add <id> --name NAME --protocol http|tripo|fal --base-url URL --model MODEL');
+    let mapping;
+    if (flags.mapping !== undefined) {
+      if (flags.mapping === true) die('error: --mapping needs JSON or @file');
+      const raw = String(flags.mapping);
+      if (raw.startsWith('@')) {
+        try { mapping = fs.readFileSync(raw.slice(1), 'utf8'); }
+        catch (e) { die(`error: cannot read mapping file ${raw.slice(1)}: ${e.message}`); }
+      } else mapping = raw;
+    }
+    try {
+      await P.saveModelProvider(id, {
+        name: typeof flags.name === 'string' ? flags.name : undefined,
+        protocol: typeof flags.protocol === 'string' ? flags.protocol : undefined,
+        baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
+        model: typeof flags.model === 'string' ? flags.model : undefined,
+        key: typeof flags.key === 'string' ? flags.key : undefined,
+        env: typeof flags.env === 'string' ? flags.env : undefined,
+        mapping,
+      });
+    } catch (e) { die(`error: ${e.message}`); }
+  } else if (pos[0] === 'remove') {
+    const id = pos[1] || die('providers remove <id>');
+    try { await P.saveModelProvider(id, { remove: true }); } catch (e) { die(`error: ${e.message}`); }
   }
   const info = P.listModelProviders();
   if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
   for (const p of info.providers) {
-    console.log(`${p.configured ? '✓' : '·'} ${p.id.padEnd(8)} ${p.configured ? `key from ${p.source} (${p.hint})` : `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`}`);
+    const keyState = p.configured ? `key from ${p.source} (${p.hint})`
+      : p.env.length ? `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`
+      : `no key (mesh providers set ${p.id} --key …)`;
+    const label = p.custom ? `${p.id.padEnd(8)} (${p.name})` : p.id.padEnd(8);
+    console.log(`${p.configured ? '✓' : '·'} ${label} ${keyState}`);
     const modes = p.modes.length ? ` · mode ${p.mode} (${p.modes.map((m) => m.id).join(', ')})` : '';
-    console.log(`    model ${p.model}${modes} · ${p.site}`);
+    console.log(`    model ${p.model}${modes} · ${p.custom ? `${p.protocol} ${p.baseUrl}` : p.site}`);
   }
   console.log(`default 3D model provider: ${info.defaults.model || 'none'}`);
 } else if (cmd === 'gen') {

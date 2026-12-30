@@ -1,9 +1,12 @@
-// 3D model generation connectors (BYOK). Each provider in MODEL_PROVIDERS carries its own
-// metadata, key lookup and request/poll handlers; pipeline3d.mjs runs the shared flow (validate
-// input, create task, poll, download GLB, write raw copy and provenance). Keys come from the
-// environment or from the same ~/.cosprite/providers.json the image providers use (written by
-// the app's settings, mode 600). Keys never leave this machine except to their provider, and the
-// browser only ever sees which provider is ready and the last four characters of its key.
+// 3D model generation connectors (BYOK). Built-in providers and custom providers configured in
+// ~/.cosprite/providers.json each carry their own metadata, key lookup and request/poll handlers;
+// pipeline3d.mjs runs the shared flow (validate input, create task, poll, download GLB, write raw
+// copy and provenance). A custom provider uses a Tripo-compatible API, a fal queue API or a
+// generic HTTP JSON mapping, so any 3D provider can be added without code changes. Keys come
+// from the environment or from the same ~/.cosprite/providers.json the image providers use
+// (written by the app's settings, mode 600). Keys never leave this machine except to their
+// provider, and the browser only ever sees which provider is ready and the last four characters
+// of its key.
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -55,6 +58,92 @@ export const MODEL_PROVIDERS = {
   },
 };
 
+const CUSTOM_PROTOCOLS = ['http', 'tripo', 'fal'];
+const PROTOCOL_LABELS = { http: 'Generic HTTP', tripo: 'Tripo API', fal: 'fal queue' };
+const RESERVED_PROVIDER_IDS = new Set(['openai', 'gemini', 'codex', 'replicate']);
+const DEFAULT_HTTP_MAPPING = {
+  taskIdPath: 'id',
+  text: { path: '/text-to-3d', body: { prompt: '{{prompt}}', model: '{{model}}' } },
+  image: { path: '/image-to-3d', body: { image_url: '{{image_data_url}}', model: '{{model}}' } },
+  poll: { path: '/tasks/{{taskId}}', statusPath: 'status', success: ['succeeded'], failure: ['failed'], resultPath: 'result.url' },
+};
+
+function customProvider(id, entry) {
+  const protocol = entry.protocol || 'http';
+  const baseUrl = String(entry.baseUrl || '').replace(/\/+$/, '');
+  const p = {
+    name: entry.name || id,
+    env: entry.env ? [entry.env] : [],
+    site: '',
+    baseUrl,
+    model: entry.model || '',
+    blurb: `Custom ${PROTOCOL_LABELS[protocol] || protocol} provider. Each generation spends that provider's credits.`,
+    custom: true,
+    protocol,
+    mapping: protocol === 'http' ? (entry.mapping || null) : null,
+  };
+  if (protocol === 'tripo') { p.createTask = tripoCreateTask; p.pollTask = tripoPollTask; }
+  else if (protocol === 'fal') { p.createTask = falCreateTask; p.pollTask = falPollTask; }
+  else { p.createTask = httpCreateTask; p.pollTask = httpPollTask; }
+  return p;
+}
+
+function providerDefs(cfg = readConfig()) {
+  const defs = { ...MODEL_PROVIDERS };
+  for (const [id, entry] of Object.entries(cfg.modelProviders || {})) {
+    if (!defs[id]) defs[id] = customProvider(id, entry);
+  }
+  return defs;
+}
+
+function providerDef(id, cfg = readConfig()) {
+  if (MODEL_PROVIDERS[id]) return MODEL_PROVIDERS[id];
+  const entry = cfg.modelProviders?.[id];
+  return entry ? customProvider(id, entry) : null;
+}
+
+const knownProviderIds = (cfg) => Object.keys(providerDefs(cfg));
+
+function validateCustomId(id) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) throw new Error(`provider id "${id}" must be 1-32 lowercase letters, digits, hyphens or underscores`);
+  if (MODEL_PROVIDERS[id] || RESERVED_PROVIDER_IDS.has(id)) throw new Error(`provider id "${id}" is reserved by a built-in provider`);
+}
+
+function parseJsonMapping(value, who) {
+  if (value == null || value === '') return null;
+  let mapping = value;
+  if (typeof value === 'string') {
+    try { mapping = JSON.parse(value); } catch (e) { throw new Error(`${who}: API mapping is not valid JSON: ${e.message}`); }
+  }
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) throw new Error(`${who}: API mapping must be a JSON object`);
+  const pathField = (v, name) => { if (typeof v !== 'string' || !v.trim()) throw new Error(`${who}: ${name} must be a non-empty string`); };
+  const statusList = (v, name) => { if (!Array.isArray(v) || !v.length || v.some((x) => typeof x !== 'string' || !x.trim())) throw new Error(`${who}: ${name} must be a non-empty list of status strings`); };
+  const checkPoll = (poll, name) => {
+    if (!poll || typeof poll !== 'object' || Array.isArray(poll)) throw new Error(`${who}: ${name} must be an object`);
+    for (const k of ['path', 'statusPath', 'resultPath', 'errorPath', 'progressPath']) if (poll[k] !== undefined) pathField(poll[k], `${name}.${k}`);
+    for (const k of ['success', 'failure']) if (poll[k] !== undefined) statusList(poll[k], `${name}.${k}`);
+  };
+  if (mapping.auth !== undefined) {
+    if (!mapping.auth || typeof mapping.auth !== 'object' || Array.isArray(mapping.auth)) throw new Error(`${who}: API mapping auth must be an object`);
+    if (mapping.auth.header !== undefined && (typeof mapping.auth.header !== 'string' || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(mapping.auth.header))) throw new Error(`${who}: API mapping auth.header must be an HTTP header name`);
+    if (mapping.auth.prefix !== undefined && typeof mapping.auth.prefix !== 'string') throw new Error(`${who}: API mapping auth.prefix must be a string`);
+  }
+  if (mapping.taskIdPath !== undefined) pathField(mapping.taskIdPath, 'mapping.taskIdPath');
+  if (mapping.poll !== undefined) checkPoll(mapping.poll, 'mapping.poll');
+  let kinds = 0;
+  for (const kind of ['text', 'image']) {
+    const spec = mapping[kind];
+    if (spec === undefined) continue;
+    kinds++;
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error(`${who}: mapping.${kind} must be an object`);
+    pathField(spec.path, `mapping.${kind}.path`);
+    if (spec.body !== undefined && (!spec.body || typeof spec.body !== 'object')) throw new Error(`${who}: mapping.${kind}.body must be a JSON object or array`);
+    if (spec.poll !== undefined) checkPoll(spec.poll, `mapping.${kind}.poll`);
+  }
+  if (!kinds) throw new Error(`${who}: API mapping needs a text and/or image request`);
+  return mapping;
+}
+
 export function readConfig() {
   try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return { providers: {}, defaults: {} }; }
 }
@@ -67,18 +156,19 @@ async function writeConfig(cfg) {
 
 /** The API key for a model provider: the environment first, then the saved settings. */
 export function modelKeyFor(id, cfg = readConfig()) {
-  const p = MODEL_PROVIDERS[id];
+  const p = providerDef(id, cfg);
   if (!p) return { key: null, source: null };
-  const saved = cfg.providers?.[id]?.key;
+  const saved = p.custom ? cfg.modelProviders?.[id]?.key : cfg.providers?.[id]?.key;
   for (const e of p.env) if (process.env[e]) return { key: process.env[e], source: e };
   if (saved) return { key: saved, source: 'settings' };
   return { key: null, source: null };
 }
 
-/** Base URL for a provider, overridable with its baseUrlEnv (for tests or a regional site). */
-export function modelBaseUrl(id) {
-  const p = MODEL_PROVIDERS[id];
-  if (!p) throw new Error(`unknown model provider "${id}" (one of ${Object.keys(MODEL_PROVIDERS).join(', ')})`);
+/** Base URL for a provider; built-ins may override it with their baseUrlEnv. */
+export function modelBaseUrl(id, cfg = readConfig()) {
+  const p = providerDef(id, cfg);
+  if (!p) throw new Error(`unknown model provider "${id}" (one of ${knownProviderIds(cfg).join(', ')})`);
+  if (p.custom) return String(p.baseUrl || '').replace(/\/+$/, '');
   const fromEnv = p.baseUrlEnv ? process.env[p.baseUrlEnv] : null;
   return String(fromEnv || p.baseUrl).replace(/\/+$/, '');
 }
@@ -90,16 +180,16 @@ function providerMode(p, wanted) {
 }
 
 function providerSettings(id, p, cfg) {
-  const saved = cfg.providers?.[id] || {};
+  const saved = p.custom ? (cfg.modelProviders?.[id] || {}) : (cfg.providers?.[id] || {});
   const { mode, defaultModel } = providerMode(p, saved.mode);
   return { saved, mode, defaultModel, model: saved.model || defaultModel };
 }
 
-function pickDefaultProvider(cfg) {
+function pickDefaultProvider(cfg, defs = providerDefs(cfg)) {
   const ready = [];
   let wanted = null;
   const want = cfg.defaults?.model;
-  for (const [id] of Object.entries(MODEL_PROVIDERS)) {
+  for (const id of Object.keys(defs)) {
     const configured = !!modelKeyFor(id, cfg).key;
     if (configured) ready.push(id);
     if (id === want && configured) wanted = id;
@@ -110,40 +200,102 @@ function pickDefaultProvider(cfg) {
 /** What the app may see: which model providers are ready, modes and model defaults. Never the keys. */
 export function listModelProviders() {
   const cfg = readConfig();
-  const list = Object.entries(MODEL_PROVIDERS).map(([id, p]) => {
+  const defs = providerDefs(cfg);
+  const list = Object.entries(defs).map(([id, p]) => {
     const { key, source } = modelKeyFor(id, cfg);
     const { mode, defaultModel, model } = providerSettings(id, p, cfg);
-    return {
+    const row = {
       id, name: p.name, blurb: p.blurb, site: p.site, env: p.env,
       configured: !!key, source, hint: key ? '…' + key.slice(-4) : null,
       model, defaultModel, mode,
       modes: (p.modes || []).map((m) => ({ id: m.id, name: m.name, model: m.model })),
+      custom: !!p.custom,
     };
+    if (p.custom) { row.protocol = p.protocol; row.baseUrl = p.baseUrl; row.mapping = p.mapping || null; }
+    return row;
   });
-  return { providers: list, defaults: { model: pickDefaultProvider(cfg) }, configFile: CONFIG_FILE };
+  return { providers: list, defaults: { model: pickDefaultProvider(cfg, defs) }, configFile: CONFIG_FILE };
 }
 
-/** Save a key, default model and/or mode for a model provider. An empty string removes a field. */
+/** Save a built-in provider's settings or a custom provider definition. An empty key removes the saved key. */
 export async function saveModelProvider(id, patch = {}) {
-  const p = MODEL_PROVIDERS[id];
-  if (!p) throw new Error(`unknown model provider "${id}" (one of ${Object.keys(MODEL_PROVIDERS).join(', ')})`);
+  const cleanId = String(id || '').trim();
   const cfg = readConfig();
   cfg.providers = cfg.providers || {};
-  const cur = { ...(cfg.providers[id] || {}) };
-  if (typeof patch.key === 'string') { if (patch.key.trim()) cur.key = patch.key.trim(); else delete cur.key; }
-  if (typeof patch.mode === 'string') {
-    const mode = patch.mode.trim();
-    if (!mode) delete cur.mode;
+  cfg.modelProviders = cfg.modelProviders || {};
+  const builtIn = MODEL_PROVIDERS[cleanId];
+  const existingCustom = cfg.modelProviders[cleanId];
+  const creatingCustom = !builtIn && !existingCustom && ['name', 'protocol', 'baseUrl', 'mapping'].some((k) => patch[k] !== undefined);
+  if (!builtIn && !existingCustom && !creatingCustom) {
+    throw new Error(`unknown model provider "${cleanId}" (one of ${knownProviderIds(cfg).join(', ')})`);
+  }
+  if (patch.remove) {
+    if (builtIn) throw new Error(`cannot remove built-in model provider "${cleanId}"`);
+    delete cfg.modelProviders[cleanId];
+    if (cfg.defaults?.model === cleanId) delete cfg.defaults.model;
+    await writeConfig(cfg);
+    return listModelProviders();
+  }
+  if (builtIn) {
+    const p = builtIn;
+    const cur = { ...(cfg.providers[cleanId] || {}) };
+    if (typeof patch.key === 'string') { if (patch.key.trim()) cur.key = patch.key.trim(); else delete cur.key; }
+    if (typeof patch.mode === 'string') {
+      const mode = patch.mode.trim();
+      if (!mode) delete cur.mode;
+      else {
+        if (!p.modes?.some((m) => m.id === mode)) throw new Error(`${p.name} has no mode "${mode}"${p.modes?.length ? ` (one of ${p.modes.map((m) => m.id).join(', ')})` : ''}`);
+        // Switching away from a mode's default model should follow the new mode unless a model is set explicitly.
+        if (typeof patch.model !== 'string' && p.modes.some((m) => m.model === cur.model)) delete cur.model;
+        cur.mode = mode;
+      }
+    }
+    if (typeof patch.model === 'string') { if (patch.model.trim()) cur.model = patch.model.trim(); else delete cur.model; }
+    cfg.providers[cleanId] = cur;
+    if (patch.defaultFor === 'model') { cfg.defaults = cfg.defaults || {}; cfg.defaults.model = cleanId; }
+    await writeConfig(cfg);
+    return listModelProviders();
+  }
+  if (!existingCustom) validateCustomId(cleanId);
+  const cur = { ...(existingCustom || {}) };
+  const who = cur.name || cleanId;
+  if (typeof patch.name === 'string') { const name = patch.name.trim(); if (name) cur.name = name; else delete cur.name; }
+  if (typeof patch.protocol === 'string') {
+    const protocol = patch.protocol.trim();
+    if (!CUSTOM_PROTOCOLS.includes(protocol)) throw new Error(`${cur.name || cleanId}: unknown protocol "${protocol}" (one of ${CUSTOM_PROTOCOLS.join(', ')})`);
+    cur.protocol = protocol;
+  }
+  if (typeof patch.baseUrl === 'string') {
+    const raw = patch.baseUrl.trim().replace(/\/+$/, '');
+    if (!raw) delete cur.baseUrl;
     else {
-      if (!p.modes?.some((m) => m.id === mode)) throw new Error(`${p.name} has no mode "${mode}"${p.modes?.length ? ` (one of ${p.modes.map((m) => m.id).join(', ')})` : ''}`);
-      // Switching away from a mode's default model should follow the new mode unless a model is set explicitly.
-      if (typeof patch.model !== 'string' && p.modes.some((m) => m.model === cur.model)) delete cur.model;
-      cur.mode = mode;
+      let u;
+      try { u = new URL(raw); } catch { throw new Error(`${cur.name || cleanId}: base URL "${raw}" is not a valid URL`); }
+      if (!/^https?:$/.test(u.protocol)) throw new Error(`${cur.name || cleanId}: base URL must start with http:// or https://`);
+      cur.baseUrl = raw;
     }
   }
   if (typeof patch.model === 'string') { if (patch.model.trim()) cur.model = patch.model.trim(); else delete cur.model; }
-  cfg.providers[id] = cur;
-  if (patch.defaultFor === 'model') { cfg.defaults = cfg.defaults || {}; cfg.defaults.model = id; }
+  if (typeof patch.key === 'string') { if (patch.key.trim()) cur.key = patch.key.trim(); else delete cur.key; }
+  if (typeof patch.env === 'string') {
+    const env = patch.env.trim();
+    if (!env) delete cur.env;
+    else {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(env)) throw new Error(`${cur.name || cleanId}: environment variable "${env}" is not a valid name`);
+      cur.env = env;
+    }
+  }
+  if (patch.mapping !== undefined) {
+    const mapping = parseJsonMapping(patch.mapping, `custom provider "${who}"`);
+    if (mapping) cur.mapping = mapping; else delete cur.mapping;
+  }
+  if (!cur.name) cur.name = cleanId;
+  if (!cur.protocol) cur.protocol = 'http';
+  if (!CUSTOM_PROTOCOLS.includes(cur.protocol)) throw new Error(`${cur.name}: unknown protocol "${cur.protocol}" (one of ${CUSTOM_PROTOCOLS.join(', ')})`);
+  if (!cur.baseUrl) throw new Error(`custom provider "${cur.name}" needs a base URL`);
+  if (!cur.model) throw new Error(`custom provider "${cur.name}" needs a default model or endpoint id`);
+  cfg.modelProviders[cleanId] = cur;
+  if (patch.defaultFor === 'model') { cfg.defaults = cfg.defaults || {}; cfg.defaults.model = cleanId; }
   await writeConfig(cfg);
   return listModelProviders();
 }
@@ -153,11 +305,12 @@ export async function saveModelProvider(id, patch = {}) {
  * naming the provider and the missing key or environment variable.
  */
 export function resolveModelTarget({ provider, model, mode } = {}, cfg = readConfig()) {
-  const id = provider || pickDefaultProvider(cfg) || 'tripo';
-  const p = MODEL_PROVIDERS[id];
-  if (!p) throw new Error(`unknown model provider "${id}" (one of ${Object.keys(MODEL_PROVIDERS).join(', ')})`);
+  const defs = providerDefs(cfg);
+  const id = provider || pickDefaultProvider(cfg, defs) || 'tripo';
+  const p = defs[id];
+  if (!p) throw new Error(`unknown model provider "${id}" (one of ${Object.keys(defs).join(', ')})`);
   const { key, source } = modelKeyFor(id, cfg);
-  if (!key) throw new Error(`${p.name} has no API key. Add one in cosprite under Providers → 3D model providers, or set ${p.env.join(' or ')}.`);
+  if (!key) throw new Error(`${p.name} has no API key. Add one in cosprite under Providers → 3D model providers${p.env.length ? `, or set ${p.env.join(' or ')}` : ''}.`);
   const settings = providerSettings(id, p, cfg);
   let selectedMode = settings.mode;
   if (p.modes?.length) {
@@ -170,7 +323,7 @@ export function resolveModelTarget({ provider, model, mode } = {}, cfg = readCon
   const { defaultModel } = providerMode(p, selectedMode);
   const modeChanged = mode && mode !== settings.mode;
   const selectedModel = model || (!modeChanged ? settings.saved.model : null) || defaultModel || p.model;
-  return { id, provider: p, key, source, model: selectedModel, mode: selectedMode, baseUrl: modelBaseUrl(id) };
+  return { id, provider: p, key, source, model: selectedModel, mode: selectedMode, baseUrl: modelBaseUrl(id, cfg) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -266,7 +419,9 @@ function falResult(result) {
 async function falCreateTask({ provider: p, key, baseUrl, prompt, ref, model, mode, texture, pbr, faceLimit, status, f }) {
   const lowPoly = mode === 'low-poly';
   if (!lowPoly && faceLimit != null) {
-    const err = new Error(`${p.name} supports --face-limit only in low-poly mode (use --mode low-poly)`);
+    const err = new Error(p.modes?.some((m) => m.id === 'low-poly')
+      ? `${p.name} supports --face-limit only in low-poly mode (use --mode low-poly)`
+      : `${p.name} does not support --face-limit`);
     err.stage = 'prepare';
     throw err;
   }
@@ -308,6 +463,167 @@ async function falPollTask({ provider: p, key, taskId, state, f }) {
   if (s?.status === 'IN_QUEUE') return { status: 'pending', state: 'queued' };
   if (s?.status === 'IN_PROGRESS') return { status: 'pending', state: 'running' };
   return { status: 'unexpected', state: s?.status };
+}
+
+// ---------------------------------------------------------------------------------------
+// Generic HTTP handlers (custom providers with JSON templates)
+
+const OMIT = Symbol('omit');
+
+function jsonPath(obj, path) {
+  if (!path) return obj;
+  let cur = obj;
+  for (const seg of String(path).match(/[^.[\]]+/g) || []) {
+    if (cur == null) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+function renderTemplate(value, vars) {
+  if (Array.isArray(value)) {
+    return value.map((v) => renderTemplate(v, vars)).filter((v) => v !== OMIT);
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const rendered = renderTemplate(v, vars);
+      if (rendered !== OMIT) out[k] = rendered;
+    }
+    return out;
+  }
+  if (typeof value !== 'string') return value;
+  const whole = value.match(/^\{\{\s*([\w]+)\s*\}\}$/);
+  if (whole) {
+    const v = vars[whole[1]];
+    return v === undefined || v === null || v === '' ? OMIT : v;
+  }
+  return value.replace(/\{\{\s*([\w]+)\s*\}\}/g, (_, k) => {
+    const v = vars[k];
+    return v === undefined || v === null ? '' : String(v);
+  });
+}
+
+function renderUrl(template, vars) {
+  return String(template).replace(/\{\{\s*([\w]+)\s*\}\}/g, (_, k) => encodeURIComponent(vars[k] == null ? '' : String(vars[k])));
+}
+
+function resolveEndpoint(baseUrl, pathOrUrl) {
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  return `${baseUrl}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+}
+
+function resolveResultUrl(baseUrl, raw) {
+  if (typeof raw !== 'string') return null;
+  const url = raw.trim();
+  if (!url) return null;
+  if (/^https?:\/\//i.test(url)) return url;
+  try { return new URL(url, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/').toString(); } catch { return null; }
+}
+
+function httpMapping(p) {
+  const m = p.mapping;
+  if (!m) {
+    return {
+      auth: { header: 'Authorization', prefix: 'Bearer ' },
+      taskIdPath: DEFAULT_HTTP_MAPPING.taskIdPath,
+      text: DEFAULT_HTTP_MAPPING.text,
+      image: DEFAULT_HTTP_MAPPING.image,
+      poll: DEFAULT_HTTP_MAPPING.poll,
+    };
+  }
+  return {
+    auth: { header: 'Authorization', prefix: 'Bearer ', ...(m.auth || {}) },
+    taskIdPath: m.taskIdPath || 'id',
+    text: m.text,
+    image: m.image,
+    poll: { ...DEFAULT_HTTP_MAPPING.poll, ...(m.poll || {}) },
+  };
+}
+
+function httpPollConfig(p, kind) {
+  const mapping = httpMapping(p);
+  const kindConfig = mapping[kind] || {};
+  return { ...mapping.poll, ...(kindConfig.poll || {}) };
+}
+
+function authHeaders(auth, key) {
+  if (!key || !auth?.header) return {};
+  return { [auth.header]: `${auth.prefix || ''}${key}` };
+}
+
+function httpFailureMessage(response, poll) {
+  const picked = poll.errorPath ? jsonPath(response, poll.errorPath)
+    : (jsonPath(response, 'error') ?? jsonPath(response, 'message') ?? jsonPath(response, 'detail'));
+  if (picked == null) return '';
+  if (typeof picked === 'string') return picked;
+  if (typeof picked.message === 'string') return picked.message;
+  return JSON.stringify(picked);
+}
+
+async function httpCreateTask({ provider: p, key, baseUrl, prompt, ref, model, texture, pbr, faceLimit, status, f }) {
+  const mapping = httpMapping(p);
+  const kind = ref ? 'image' : 'text';
+  const spec = mapping[kind];
+  if (!spec?.path) {
+    const err = new Error(`${p.name} has no ${kind}-to-3D request mapping`);
+    err.stage = 'prepare';
+    throw err;
+  }
+  const vars = {
+    prompt: prompt || undefined,
+    model: model || undefined,
+    texture: !!texture,
+    pbr: !!pbr,
+    faceLimit: faceLimit ?? undefined,
+    image_data_url: ref ? dataUri(ref) : undefined,
+    image_base64: ref ? Buffer.from(ref.bytes).toString('base64') : undefined,
+    image_mime: ref?.mime,
+    image_name: ref?.name,
+  };
+  const body = renderTemplate(spec.body ?? {}, vars);
+  const headers = { 'content-type': 'application/json', ...authHeaders(mapping.auth, key) };
+  const url = resolveEndpoint(baseUrl, renderUrl(spec.path, vars));
+  status(`asking ${p.name} (${model || spec.path})`);
+  const created = await responseJson(await f(url, { method: 'POST', headers, body: JSON.stringify(body) }), p.name);
+  const params = { texture, pbr, ...(faceLimit != null ? { face_limit: faceLimit } : {}) };
+  const taskId = jsonPath(created, mapping.taskIdPath);
+  if (taskId == null || String(taskId).trim() === '') {
+    const poll = httpPollConfig(p, kind);
+    const direct = resolveResultUrl(baseUrl, jsonPath(created, poll.resultPath));
+    if (direct) {
+      return { taskId: 'direct', model, params, result: { status: 'success', resultUrl: direct, missing: `no model URL at "${poll.resultPath}"`, expired: false } };
+    }
+    throw apiError(`${p.name}: response has no task id at "${mapping.taskIdPath}" or model URL at "${poll.resultPath}"`);
+  }
+  return { taskId: String(taskId), model, params, poll: { kind } };
+}
+
+async function httpPollTask({ provider: p, key, baseUrl, taskId, state, model, f }) {
+  const mapping = httpMapping(p);
+  const kind = state?.kind || 'text';
+  const poll = httpPollConfig(p, kind);
+  const url = resolveEndpoint(baseUrl, renderUrl(poll.path, { taskId, model: model || undefined }));
+  const response = await responseJson(await f(url, { headers: authHeaders(mapping.auth, key) }), p.name);
+  const rawStatus = jsonPath(response, poll.statusPath);
+  const statusText = rawStatus == null ? '' : String(rawStatus);
+  const norm = statusText.toLowerCase();
+  const successes = (poll.success || []).map((s) => String(s).toLowerCase());
+  const failures = (poll.failure || []).map((s) => String(s).toLowerCase());
+  if (successes.includes(norm)) {
+    return { status: 'success', resultUrl: resolveResultUrl(baseUrl, jsonPath(response, poll.resultPath)), missing: `no model URL at "${poll.resultPath}"`, expired: false };
+  }
+  if (failures.includes(norm)) {
+    const why = httpFailureMessage(response, poll);
+    return { status: 'failed', message: `${statusText}${why ? `: ${why}` : ''}` };
+  }
+  let progress;
+  if (poll.progressPath) {
+    const raw = jsonPath(response, poll.progressPath);
+    const num = Number(raw);
+    if (Number.isFinite(num)) progress = num;
+  }
+  return { status: 'pending', state: statusText || 'running', ...(progress != null ? { progress } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------

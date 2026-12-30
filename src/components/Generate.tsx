@@ -5,7 +5,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { showDialog } from './Menu';
 import { get, set, refreshTree, openSprite, toast } from '../store';
-import { api, onEvent, type ModelProviderInfo } from '../lib/api';
+import { api, onEvent, type ModelProviderInfo, type ModelProviderRow } from '../lib/api';
 import { uid } from '../../shared/spritefmt.js';
 import { I } from './Icons';
 import { MODES, useSpriteSettings, setSpriteSettings, type GenMode, type SpriteSettings } from '../spriteSettings';
@@ -162,8 +162,8 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
   const [info, setInfo] = useState<ProviderInfo | null>(null);
   const [mInfo, setMInfo] = useState<ModelProviderInfo | null>(null);
   const [edit, setEdit] = useState<Record<string, { key?: string; image?: string; edit?: string; video?: string }>>({});
-  const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string }>>({});
   const ref3d = useRef<HTMLHeadingElement>(null);
+  const [mEdit, setMEdit] = useState<Record<string, { key?: string; model?: string; mode?: string }>>({});
   useEffect(() => {
     loadProviders().then(setInfo).catch((e) => toast(e.message));
     loadModelProviders().then(setMInfo).catch((e) => toast(e.message));
@@ -173,7 +173,11 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
   }, [focus3d, info, mInfo]);
   if (!info || !mInfo) return <div><h2>Image, video & 3D providers</h2><p className="muted">Loading…</p></div>;
   const field = (id: string, k: 'key' | 'image' | 'edit' | 'video', v: string) => setEdit({ ...edit, [id]: { ...edit[id], [k]: v } });
-  const mField = (id: string, k: 'key' | 'model', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
+  const mField = (id: string, k: 'key' | 'model' | 'mode', v: string) => setMEdit({ ...mEdit, [id]: { ...mEdit[id], [k]: v } });
+  const mMode = (p: ModelProviderRow, mode: string) => {
+    const def = p.modes.find((m) => m.id === mode)?.model || '';
+    setMEdit({ ...mEdit, [p.id]: { ...mEdit[p.id], mode, model: def } });
+  };
   const saveAll = async () => {
     try {
       let next = info, nextM = mInfo;
@@ -188,6 +192,7 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
     } catch (e) { toast((e as Error).message); }
   };
   const setDefault = async (kind: 'image' | 'video', id: string) => setInfo({ ...info, ...(await api.post<ProviderInfo>('/api/gen/providers', { id, defaultFor: [kind] })) });
+  const setDefaultModel = async (id: string) => setMInfo({ ...mInfo, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id, defaultFor: 'model' })) });
   return (
     <div className="providers">
       <h2>Image & video providers</h2>
@@ -218,7 +223,7 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
         </div>
       ))}
       <h2 ref={ref3d}>3D model providers</h2>
-      <p className="faint">Text or image to a GLB through your own Tripo key. Each generation spends your Tripo credits (about 30–40 for the default H3.5 model).</p>
+      <p className="faint">Text or image to a GLB through your own Tripo or fal Hyper3D key. Each generation spends that provider’s credits: Tripo about 30–40 for the default H3.5 model, fal Hyper3D Low Poly $0.20.</p>
       {mInfo.providers.map((p) => (
         <div key={p.id} className={'prov ' + (p.configured ? 'on' : '')}>
           <div className="prov-h">
@@ -232,10 +237,14 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
             <div className="field"><input type="password" autoComplete="off" placeholder={p.configured ? 'Replace key…' : `Paste key (or set ${p.env[0]})`} value={mEdit[p.id]?.key ?? ''} onChange={(e) => mField(p.id, 'key', e.target.value)} /></div>
           </div>
           <div className="row models">
+            {p.modes.length > 0 && <div className="field"><span className="k">Mode</span><select value={mEdit[p.id]?.mode ?? p.mode ?? p.modes[0]?.id ?? ''} onChange={(e) => mMode(p, e.target.value)}>
+              {p.modes.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select></div>}
             <div className="field"><span className="k">Model</span><input value={mEdit[p.id]?.model ?? p.model} onChange={(e) => mField(p.id, 'model', e.target.value)} /></div>
           </div>
-          {p.configured && p.source === 'settings' && <div className="prov-defaults">
-            <button className="link danger" onClick={async () => setMInfo({ ...mInfo, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id: p.id, key: '' })) })}>Remove key</button>
+          {p.configured && <div className="prov-defaults">
+            <label className="check"><input type="radio" name="dmodel" checked={mInfo.defaults.model === p.id} onChange={() => setDefaultModel(p.id)} /> Default for 3D</label>
+            {p.source === 'settings' && <button className="link danger" onClick={async () => setMInfo({ ...mInfo, ...(await api.post<ModelProviderInfo>('/api/gen/model-providers', { id: p.id, key: '' })) })}>Remove key</button>}
           </div>}
         </div>
       ))}

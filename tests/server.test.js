@@ -254,11 +254,21 @@ describe('AI generation API', () => {
     expect(JSON.parse(text)).toHaveProperty('ffmpeg');
     await post('/api/gen/providers', { id: 'replicate', key: '' });
   });
-  it('lists and saves 3D model providers without returning the key, and routes model generation', async () => {
+  it('lists and saves 3D model providers without returning keys, and routes model generation', async () => {
     const saved = await (await post('/api/gen/model-providers', { id: 'tripo', key: 'trip_secret_wxyz', model: 'v3.1-20260211' })).json();
     expect(saved.providers.find((p) => p.id === 'tripo')).toMatchObject({ configured: true, hint: '…wxyz', source: 'settings', model: 'v3.1-20260211' });
+    const withFal = await (await post('/api/gen/model-providers', { id: 'fal', key: 'fal_secret_abcd', mode: 'low-poly', defaultFor: 'model' })).json();
+    expect(withFal.providers.find((p) => p.id === 'tripo')).toMatchObject({ configured: true, hint: '…wxyz', source: 'settings' });
+    expect(withFal.providers.find((p) => p.id === 'fal')).toMatchObject({
+      configured: true, hint: '…abcd', source: 'settings', mode: 'low-poly', model: 'hyper3d/lowpoly',
+      modes: [{ id: 'standard' }, { id: 'low-poly' }],
+    });
+    expect(withFal.defaults.model).toBe('fal');
     const text = await (await api('/api/gen/model-providers')).text();
     expect(text).not.toContain('trip_secret');
+    expect(text).not.toContain('fal_secret');
+    await post('/api/gen/model-providers', { id: 'fal', key: '', model: '', mode: '' });
+    expect((await (await api('/api/gen/model-providers')).json()).providers.find((p) => p.id === 'fal').configured).toBe(false);
     await post('/api/gen/model-providers', { id: 'tripo', key: '', model: '' });
     expect((await (await api('/api/gen/model-providers')).json()).providers.find((p) => p.id === 'tripo').configured).toBe(false);
     // The model op is wired into the generation route (an unknown provider is rejected by the pipeline, not as a missing op).

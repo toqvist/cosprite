@@ -30,12 +30,14 @@ const help = `mesh <command>
                                               output format follows the output extension
 
 3D generation (BYOK; each call spends the user's provider credits)
-  providers                                              list 3D model providers, keys, default model
-  providers set tripo [--key K] [--model M]              save a key and/or model id (never echoed)
-  gen <prompt> [out.glb] [--provider tripo] [--model M] [--ref image.png]
-            [--texture|--no-texture] [--face-limit N] [--json]
-            Writes the GLB plus <name>.source.json provenance under the project's models folder
-            (or out.glb), keeping the raw download in generated/. One paid generation per request.
+  providers                                              list 3D model providers, keys, default model and mode
+  providers set <tripo|fal> [--key K] [--model M] [--mode MODE]  save a key, model and/or mode (never echoed)
+  gen <prompt> [out.glb] [--provider tripo|fal] [--mode standard|low-poly] [--model M]
+            [--ref image.png] [--texture|--no-texture] [--face-limit N] [--json]
+            Providers: tripo (Tripo H3.5); fal (Hyper3D Rodin, or --mode low-poly for Hyper3D
+            Low Poly, $0.20 per generation). Writes the GLB plus <name>.source.json provenance
+            under the project's models folder (or out.glb), keeping the raw download in generated/.
+            One paid generation per request.
   help
 
 Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_compression /
@@ -171,6 +173,7 @@ if (cmd === 'info') {
       await P.saveModelProvider(id, {
         key: typeof flags.key === 'string' ? flags.key : undefined,
         model: typeof flags.model === 'string' ? flags.model : undefined,
+        mode: typeof flags.mode === 'string' ? flags.mode : undefined,
       });
     } catch (e) { die(`error: ${e.message}`); }
   }
@@ -178,7 +181,8 @@ if (cmd === 'info') {
   if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
   for (const p of info.providers) {
     console.log(`${p.configured ? '✓' : '·'} ${p.id.padEnd(8)} ${p.configured ? `key from ${p.source} (${p.hint})` : `no key (set ${p.env[0]} or: mesh providers set ${p.id} --key …)`}`);
-    console.log(`    model ${p.model} · ${p.site}`);
+    const modes = p.modes.length ? ` · mode ${p.mode} (${p.modes.map((m) => m.id).join(', ')})` : '';
+    console.log(`    model ${p.model}${modes} · ${p.site}`);
   }
   console.log(`default 3D model provider: ${info.defaults.model || 'none'}`);
 } else if (cmd === 'gen') {
@@ -198,6 +202,7 @@ if (cmd === 'info') {
       name: typeof flags.name === 'string' ? flags.name : undefined,
       provider: typeof flags.provider === 'string' ? flags.provider : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,
+      mode: typeof flags.mode === 'string' ? flags.mode : undefined,
       texture: !flags['no-texture'],
       faceLimit: flags['face-limit'],
     });
@@ -205,7 +210,7 @@ if (cmd === 'info') {
   if (flags.json) console.log(JSON.stringify(r, null, 2));
   else {
     console.log(`wrote ${r.path} (+ ${r.source})`);
-    console.log(`  ${r.provider} ${r.model}: ${r.triangles} triangles, ${(r.size / 1024).toFixed(1)} kB, raw ${r.raw}`);
+    console.log(`  ${r.provider} ${r.model}${r.mode ? ` (${r.mode})` : ''}: ${r.triangles} triangles, ${(r.size / 1024).toFixed(1)} kB, raw ${r.raw}`);
     const c = r.checks;
     console.log(c.ok ? `  validation ok (${c.warnings.length} warning(s))` : `  validation reported ${c.errors.length} error(s), ${c.warnings.length} warning(s)`);
     for (const e of c.errors) console.log(`    error ${e.code} [${e.path}]: ${e.message}`);

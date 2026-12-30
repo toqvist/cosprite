@@ -36,7 +36,8 @@ export interface TreeNode { name: string; path: string; type: 'dir' | 'file'; ki
 export interface EngineDef { name: string; blurb: string; folders: Record<string, string>; extra: string[]; notes: string }
 export interface ProjectInfo { path: string; name: string; engine: string; layout?: EngineDef }
 export interface ProviderInfo { id: string; name: string; path: string | null; version: string | null; available: boolean }
-export interface ModelProviderRow { id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; model: string }
+export interface ModelProviderMode { id: string; name: string; model: string }
+export interface ModelProviderRow { id: string; name: string; blurb: string; site: string; env: string[]; configured: boolean; source: string | null; hint: string | null; model: string; defaultModel: string; mode: string | null; modes: ModelProviderMode[]; custom?: boolean; protocol?: string | null; baseUrl?: string | null; mapping?: unknown }
 export interface ModelProviderInfo { providers: ModelProviderRow[]; defaults: { model: string | null }; configFile: string }
 export interface ModelCheckIssue { code?: string; path?: string; message?: string; count?: number }
 export interface ModelGenResult {

@@ -202,8 +202,9 @@ node "${meshCli}" render   <model.glb|gltf|obj|fbx> [out.png] [--views four|fron
 node "${meshCli}" transform <model.glb|gltf|obj|fbx> [out] [--scale S|x,y,z] [--rotate x,y,z]
                            [--translate x,y,z] [--pivot origin|feet|center]
                            # OBJ/FBX default output is <stem>.glb
-node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--face-limit N]
-                           # BYOK Tripo: spends the user's credits, one call per ask
+node "${meshCli}" gen "<prompt>" [out.glb] [--provider tripo|fal] [--mode standard|low-poly]
+                           [--ref image.png] [--no-texture] [--face-limit N] [--model M]
+                           # BYOK Tripo or fal Hyper3D: spends the user's credits, one call per ask
 \`\`\`
 Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
 extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
@@ -211,7 +212,7 @@ back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. 
 textures (PNG or JPEG through \`TEXCOORD_0\`) render by default; \`--no-texture\` shades flat with
 \`baseColorFactor\`, and a missing texture falls back with one warning on stderr. Read the PNG to
 check the model before finishing. Generated models keep their raw download in \`generated/\` and a
-\`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
+\`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, mode, task id, checks).
 The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
 
 ## 3D rigs and animation (\`.rig3d.json\`, \`.anim3d.json\`)

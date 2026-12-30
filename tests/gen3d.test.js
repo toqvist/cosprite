@@ -1,4 +1,4 @@
-// 3D generation pipeline against a fake Tripo API (no network, no credits spent).
+// 3D generation pipeline against fake Tripo, fal Hyper3D and custom provider APIs (no network, no credits spent).
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,10 +10,12 @@ import { cubeGLB } from './helpers/mesh-fixtures.js';
 
 let P3, G3, home;
 const saved = {};
-const ENV = ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'COSPRITE_HOME'];
+const ENV = ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL', 'COSPRITE_HOME'];
 const APP = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const GLB = cubeGLB();
 const BASE = 'https://openapi.tripo3d.ai/v3';
+const FAL_QUEUE = 'https://queue.fal.run';
+const FAL_FILE = 'https://fal.media/files/test/model.glb?sign=secret-sig';
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 
 const execFileP = promisify(execFile);
@@ -48,6 +50,35 @@ function fakeTripo({ polls = 2, taskId = 'task-123', glb = GLB, taskStatus = 'su
   return { impl, calls };
 }
 
+/** A fake fal queue API: submit, poll status until COMPLETED, fetch the result JSON and download its GLB. */
+function fakeFal({ polls = 1, requestId = 'fal-req-123', glb = GLB, result = null, failed = null, pollError = null, submitError = null } = {}) {
+  const calls = [];
+  const statusUrl = `${FAL_QUEUE}/requests/${requestId}/status`;
+  const responseUrl = `${FAL_QUEUE}/requests/${requestId}`;
+  let statusPolls = 0;
+  const impl = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, init });
+    if (init.method === 'POST') {
+      if (submitError) return json(submitError.body, submitError.status || 400);
+      return json({ request_id: requestId, status_url: statusUrl, response_url: responseUrl, queue_position: 0 });
+    }
+    if (u === statusUrl) {
+      statusPolls++;
+      if (pollError) throw new Error(pollError);
+      if (failed) return json({ status: 'COMPLETED', error: failed });
+      if (statusPolls <= polls) return json({ status: statusPolls === 1 ? 'IN_QUEUE' : 'IN_PROGRESS' });
+      return json({ status: 'COMPLETED', response_url: responseUrl });
+    }
+    if (u === responseUrl) return json(result || { model_mesh: { url: FAL_FILE }, textures: [] });
+    if (u === FAL_FILE) return new Response(glb, { headers: { 'content-type': 'model/gltf-binary' } });
+    throw new Error('unexpected request ' + u);
+  };
+  return { impl, calls, statusUrl, responseUrl };
+}
+
+const row = (info, id) => info.providers.find((p) => p.id === id);
+
 beforeAll(async () => {
   for (const k of ENV) { saved[k] = process.env[k]; delete process.env[k]; }
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-gen3d-home-'));
@@ -55,39 +86,81 @@ beforeAll(async () => {
   P3 = await import('../server/gen/providers3d.mjs');
   G3 = await import('../server/gen/pipeline3d.mjs');
 });
-afterEach(() => { P3.setFetch(null); delete process.env.TRIPO_API_KEY; delete process.env.TRIPO_BASE_URL; });
+afterEach(() => {
+  P3.setFetch(null);
+  for (const k of ['TRIPO_API_KEY', 'TRIPO_BASE_URL', 'FAL_KEY', 'FAL_API_KEY', 'FAL_BASE_URL']) delete process.env[k];
+  fs.rmSync(P3.CONFIG_FILE, { force: true });
+});
 afterAll(() => {
   P3.setFetch(null);
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
 });
 
 describe('3D model providers', () => {
-  it('reports Tripo as not configured, then picks up env and saved keys without exposing them', async () => {
+  it('lists Tripo and fal Hyper3D, then picks up Tripo env and saved keys without exposing them', async () => {
     let info = P3.listModelProviders();
-    expect(info.providers).toHaveLength(1);
-    expect(info.providers[0]).toMatchObject({ id: 'tripo', name: 'Tripo', env: ['TRIPO_API_KEY'], configured: false, source: null, hint: null, model: 'v3.5-20261108' });
+    expect(info.providers.map((p) => p.id)).toEqual(['tripo', 'fal']);
+    expect(row(info, 'tripo')).toMatchObject({ id: 'tripo', name: 'Tripo', env: ['TRIPO_API_KEY'], configured: false, source: null, hint: null, model: 'v3.5-20261108', defaultModel: 'v3.5-20261108', mode: null, modes: [] });
+    expect(row(info, 'fal')).toMatchObject({
+      id: 'fal', name: 'fal Hyper3D', env: ['FAL_KEY', 'FAL_API_KEY'], site: 'https://fal.ai/dashboard/keys',
+      configured: false, source: null, hint: null, model: 'fal-ai/hyper3d/rodin/v2.5', defaultModel: 'fal-ai/hyper3d/rodin/v2.5',
+      mode: 'standard', modes: [
+        { id: 'standard', name: 'Hyper3D Rodin', model: 'fal-ai/hyper3d/rodin/v2.5' },
+        { id: 'low-poly', name: 'Hyper3D Low Poly', model: 'hyper3d/lowpoly' },
+      ],
+    });
     expect(info.defaults.model).toBeNull();
     expect(info.configFile).toBe(P3.CONFIG_FILE);
 
     process.env.TRIPO_API_KEY = 'tripo-env-secret-1234';
     info = P3.listModelProviders();
-    expect(info.providers[0]).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', hint: '…1234' });
+    expect(row(info, 'tripo')).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', hint: '…1234' });
     expect(info.defaults.model).toBe('tripo');
     expect(JSON.stringify(info)).not.toContain('tripo-env-secret');
 
     info = await P3.saveModelProvider('tripo', { key: 'tp-saved-secret-9999', model: 'v3.1-20260211' });
-    expect(info.providers[0]).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', model: 'v3.1-20260211' });
+    expect(row(info, 'tripo')).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', model: 'v3.1-20260211' });
     expect(JSON.stringify(info)).not.toContain('tp-saved-secret');
     expect((fs.statSync(P3.CONFIG_FILE).mode & 0o777).toString(8)).toBe('600');
 
     delete process.env.TRIPO_API_KEY;
     info = P3.listModelProviders();
-    expect(info.providers[0]).toMatchObject({ configured: true, source: 'settings', hint: '…9999', model: 'v3.1-20260211' });
+    expect(row(info, 'tripo')).toMatchObject({ configured: true, source: 'settings', hint: '…9999', model: 'v3.1-20260211' });
 
     info = await P3.saveModelProvider('tripo', { key: '', model: '' });
-    expect(info.providers[0]).toMatchObject({ configured: false, source: null, hint: null, model: 'v3.5-20261108' });
+    expect(row(info, 'tripo')).toMatchObject({ configured: false, source: null, hint: null, model: 'v3.5-20261108' });
     expect(info.defaults.model).toBeNull();
     await expect(P3.saveModelProvider('nope', {})).rejects.toThrow(/unknown model provider/);
+  });
+
+  it('tracks fal Hyper3D modes and key independently from Tripo without exposing either key', async () => {
+    process.env.TRIPO_API_KEY = 'tripo-env-secret-1234';
+    process.env.FAL_KEY = 'fal-env-secret-5678';
+    let info = P3.listModelProviders();
+    expect(row(info, 'tripo')).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', hint: '…1234' });
+    expect(row(info, 'fal')).toMatchObject({ configured: true, source: 'FAL_KEY', hint: '…5678', mode: 'standard', model: 'fal-ai/hyper3d/rodin/v2.5' });
+    expect(JSON.stringify(info)).not.toContain('fal-env-secret');
+
+    delete process.env.FAL_KEY;
+    info = await P3.saveModelProvider('fal', { key: 'fal-saved-secret-0000', mode: 'low-poly', defaultFor: 'model' });
+    expect(row(info, 'fal')).toMatchObject({ configured: true, source: 'settings', hint: '…0000', mode: 'low-poly', model: 'hyper3d/lowpoly' });
+    expect(row(info, 'tripo')).toMatchObject({ configured: true, source: 'TRIPO_API_KEY', model: 'v3.5-20261108' });
+    expect(info.defaults.model).toBe('fal');
+    expect(JSON.stringify(info)).not.toContain('fal-saved-secret');
+
+    info = await P3.saveModelProvider('fal', { mode: 'standard' });
+    expect(row(info, 'fal')).toMatchObject({ mode: 'standard', model: 'fal-ai/hyper3d/rodin/v2.5' });
+    info = await P3.saveModelProvider('fal', { model: 'fal-ai/hyper3d/rodin', mode: 'standard' });
+    expect(row(info, 'fal')).toMatchObject({ mode: 'standard', model: 'fal-ai/hyper3d/rodin' });
+    info = await P3.saveModelProvider('fal', { model: '', mode: 'low-poly' });
+    expect(row(info, 'fal')).toMatchObject({ mode: 'low-poly', model: 'hyper3d/lowpoly' });
+    await expect(P3.saveModelProvider('fal', { mode: 'nope' })).rejects.toThrow(/fal Hyper3D has no mode "nope" \(one of standard, low-poly\)/);
+
+    process.env.FAL_API_KEY = 'fal-api-secret-7777';
+    expect(row(P3.listModelProviders(), 'fal')).toMatchObject({ source: 'FAL_API_KEY', hint: '…7777' });
+    delete process.env.FAL_API_KEY;
+    info = await P3.saveModelProvider('fal', { key: '', model: '', mode: '' });
+    expect(row(info, 'fal')).toMatchObject({ configured: false, source: null, hint: null, mode: 'standard', model: 'fal-ai/hyper3d/rodin/v2.5' });
   });
 
   it('refuses generation without a key and names TRIPO_API_KEY', async () => {
@@ -98,6 +171,21 @@ describe('3D model providers', () => {
     process.env.TRIPO_API_KEY = 'k';
     await expect(G3.genModel(ctxFor(freshRoot()), { prompt: '' })).rejects.toThrow(/prompt or a reference image/);
     await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'x', provider: 'nope' })).rejects.toThrow(/unknown model provider/);
+  });
+
+  it('refuses fal generation without a key and names fal Hyper3D and FAL_KEY', async () => {
+    let called = false;
+    P3.setFetch(async () => { called = true; throw new Error('must not call'); });
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest', provider: 'fal' })).rejects.toThrow(/fal Hyper3D has no API key[\s\S]*FAL_KEY/);
+    expect(called).toBe(false);
+    process.env.TRIPO_API_KEY = 'tripo-only-key-1234';
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest', provider: 'fal' })).rejects.toThrow(/fal Hyper3D has no API key[\s\S]*FAL_KEY/);
+    expect(called).toBe(false);
+    delete process.env.TRIPO_API_KEY;
+    process.env.FAL_KEY = 'fal-key-1234';
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest', provider: 'fal', mode: 'nope' })).rejects.toThrow(/fal Hyper3D has no mode "nope"/);
+    await expect(G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest', provider: 'fal', faceLimit: 100 })).rejects.toThrow(/only in low-poly mode/);
+    expect(called).toBe(false);
   });
 });
 
@@ -263,22 +351,176 @@ describe('image-to-model through Tripo', () => {
   });
 });
 
+describe('fal Hyper3D generation', () => {
+  it('generates text-to-model in low-poly mode, polls the queue and writes provenance', async () => {
+    process.env.FAL_KEY = 'fal-test-key-0001';
+    const root = freshRoot();
+    const fake = fakeFal({ polls: 2 });
+    P3.setFetch(fake.impl);
+    const statuses = [];
+    const r = await G3.genModel(ctxFor(root, (s) => statuses.push(s)), {
+      prompt: 'a low-poly wooden crate', provider: 'fal', mode: 'low-poly', faceLimit: 4000, pollEvery: 1,
+    });
+
+    expect(r).toMatchObject({
+      path: 'models/a-low-poly-wooden-crate.glb',
+      source: 'models/a-low-poly-wooden-crate.source.json',
+      provider: 'fal',
+      model: 'hyper3d/lowpoly/text-to-3d',
+      mode: 'low-poly',
+      size: GLB.length,
+      triangles: 12,
+    });
+    expect(r.raw).toMatch(/^generated\/a-low-poly-wooden-crate-\d{12}\.glb$/);
+    expect(r.checks.ok).toBe(true);
+
+    const submit = fake.calls.find((c) => c.init.method === 'POST');
+    expect(submit.url).toBe(`${FAL_QUEUE}/hyper3d/lowpoly/text-to-3d`);
+    expect(submit.init.headers.Authorization).toBe('Key fal-test-key-0001');
+    expect(JSON.parse(submit.init.body)).toEqual({
+      geometry_file_format: 'glb', material: 'PBR', prompt: 'a low-poly wooden crate', face_count: 4000,
+    });
+    expect(fake.calls.filter((c) => c.url === fake.statusUrl)).toHaveLength(3);
+    expect(statuses.some((s) => /asking fal Hyper3D \(hyper3d\/lowpoly\/text-to-3d\)/.test(s))).toBe(true);
+    expect(statuses.some((s) => /queued/.test(s))).toBe(true);
+    expect(statuses.some((s) => /running/.test(s))).toBe(true);
+    expect(statuses.some((s) => /saved models\/a-low-poly-wooden-crate\.glb/.test(s))).toBe(true);
+    const download = fake.calls.find((c) => c.url === FAL_FILE);
+    expect(download.init.headers).toBeUndefined();
+
+    expect(fs.readFileSync(path.join(root, r.path)).equals(GLB)).toBe(true);
+    expect(fs.readFileSync(path.join(root, r.raw)).equals(GLB)).toBe(true);
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source).toMatchObject({
+      format: 'cosprite/source@1', kind: 'model', provider: 'fal', model: 'hyper3d/lowpoly/text-to-3d', mode: 'low-poly',
+      prompt: 'a low-poly wooden crate', taskId: 'fal-req-123', raw: r.raw, params: { texture: true, pbr: true, face_count: 4000 },
+    });
+    expect(source.checks.ok).toBe(true);
+    const sidecarText = JSON.stringify(source);
+    expect(sidecarText).not.toContain('fal-test-key');
+    expect(sidecarText).not.toContain('fal.media');
+    expect(sidecarText).not.toContain('secret-sig');
+  });
+
+  it('generates image-to-model in low-poly mode with a data-URI reference and no prompt', async () => {
+    process.env.FAL_KEY = 'fal-test-key-0001';
+    const root = freshRoot();
+    fs.mkdirSync(path.join(root, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'refs', 'concept.png'), PNG_1X1);
+    const fake = fakeFal({ polls: 1 });
+    P3.setFetch(fake.impl);
+    const r = await G3.genModel(ctxFor(root), {
+      ref: 'refs/concept.png', name: 'crate from concept', provider: 'fal', mode: 'low-poly', faceLimit: 2000, pollEvery: 1,
+    });
+
+    expect(r.path).toBe('models/crate-from-concept.glb');
+    const submit = fake.calls.find((c) => c.init.method === 'POST');
+    expect(submit.url).toBe(`${FAL_QUEUE}/hyper3d/lowpoly/image-to-3d`);
+    expect(submit.init.headers.Authorization).toBe('Key fal-test-key-0001');
+    expect(JSON.parse(submit.init.body)).toEqual({
+      geometry_file_format: 'glb',
+      material: 'PBR',
+      image_urls: [`data:image/png;base64,${PNG_1X1.toString('base64')}`],
+      face_count: 2000,
+    });
+    const source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source).toMatchObject({ provider: 'fal', model: 'hyper3d/lowpoly/image-to-3d', mode: 'low-poly', ref: 'refs/concept.png', taskId: 'fal-req-123' });
+    expect(source.prompt).toBeUndefined();
+  });
+
+  it('supports standard mode, model overrides and no-texture material', async () => {
+    process.env.FAL_KEY = 'fal-test-key-0001';
+    const root = freshRoot();
+    let fake = fakeFal({ polls: 0 });
+    P3.setFetch(fake.impl);
+    const r = await G3.genModel(ctxFor(root), { prompt: 'a knight', provider: 'fal', mode: 'standard', texture: false, pollEvery: 1 });
+    expect(r).toMatchObject({ provider: 'fal', model: 'fal-ai/hyper3d/rodin/v2.5', mode: 'standard' });
+    let submit = fake.calls.find((c) => c.init.method === 'POST');
+    expect(submit.url).toBe(`${FAL_QUEUE}/fal-ai/hyper3d/rodin/v2.5`);
+    expect(JSON.parse(submit.init.body)).toEqual({ geometry_file_format: 'glb', material: 'None', prompt: 'a knight' });
+    let source = JSON.parse(fs.readFileSync(path.join(root, r.source), 'utf8'));
+    expect(source).toMatchObject({ provider: 'fal', model: 'fal-ai/hyper3d/rodin/v2.5', mode: 'standard', params: { texture: false, pbr: false } });
+
+    fake = fakeFal({ polls: 0 });
+    P3.setFetch(fake.impl);
+    const r2 = await G3.genModel(ctxFor(freshRoot()), { prompt: 'a knight', provider: 'fal', mode: 'standard', model: 'fal-ai/hyper3d/rodin', pbr: false, pollEvery: 1 });
+    expect(r2.model).toBe('fal-ai/hyper3d/rodin');
+    submit = fake.calls.find((c) => c.init.method === 'POST');
+    expect(submit.url).toBe(`${FAL_QUEUE}/fal-ai/hyper3d/rodin`);
+    expect(JSON.parse(submit.init.body)).toEqual({ geometry_file_format: 'glb', material: 'Shaded', prompt: 'a knight' });
+  });
+
+  it('uses the configured default provider when no provider is passed', async () => {
+    await P3.saveModelProvider('tripo', { key: 'tripo-saved-key' });
+    await P3.saveModelProvider('fal', { key: 'fal-saved-key', mode: 'low-poly', defaultFor: 'model' });
+    const fake = fakeFal({ polls: 0 });
+    P3.setFetch(fake.impl);
+    const r = await G3.genModel(ctxFor(freshRoot()), { prompt: 'a chest', pollEvery: 1 });
+    expect(r).toMatchObject({ provider: 'fal', mode: 'low-poly', model: 'hyper3d/lowpoly/text-to-3d' });
+    expect(fake.calls.find((c) => c.init.method === 'POST').init.headers.Authorization).toBe('Key fal-saved-key');
+  });
+
+  it('surfaces submit, task, polling, missing-result and bad-download failures without writing files', async () => {
+    process.env.FAL_KEY = 'fal-test-key-0001';
+    let root = freshRoot();
+    P3.setFetch(fakeFal({ submitError: { status: 401, body: { detail: 'Invalid API key' } } }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', provider: 'fal', mode: 'low-poly', pollEvery: 1 }))
+      .rejects.toThrow(/creating the fal Hyper3D task failed: fal Hyper3D: HTTP 401 Invalid API key/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(fakeFal({ failed: 'safety check failed', requestId: 'fal-fail-1' }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', provider: 'fal', mode: 'low-poly', pollEvery: 1 }))
+      .rejects.toThrow(/fal Hyper3D task failed: safety check failed[\s\S]*fal-fail-1 was already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(fakeFal({ pollError: 'socket hang up', requestId: 'fal-net-1' }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', provider: 'fal', mode: 'low-poly', pollEvery: 1 }))
+      .rejects.toThrow(/socket hang up[\s\S]*fal-net-1 was already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'generated'))).toBe(false);
+
+    root = freshRoot();
+    P3.setFetch(fakeFal({ polls: 0, result: { model_mesh: {} } }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', provider: 'fal', mode: 'low-poly', pollEvery: 1 }))
+      .rejects.toThrow(/no model_mesh URL[\s\S]*already submitted/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+
+    P3.setFetch(fakeFal({ polls: 0, glb: Buffer.from('not a glb at all') }).impl);
+    await expect(G3.genModel(ctxFor(root), { prompt: 'a chest', provider: 'fal', mode: 'low-poly', pollEvery: 1 }))
+      .rejects.toThrow(/not a valid GLB/);
+    expect(fs.existsSync(path.join(root, 'models'))).toBe(false);
+  });
+});
+
 describe('mesh CLI 3D generation', () => {
   it('lists providers and saves a key without echoing it', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-'));
     const run = (args, extraEnv = {}) => execFileSync(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), ...args], {
-      cwd: dir, encoding: 'utf8', env: { ...process.env, COSPRITE_HOME: dir, TRIPO_API_KEY: '', ...extraEnv },
+      cwd: dir, encoding: 'utf8', env: { ...process.env, COSPRITE_HOME: dir, TRIPO_API_KEY: '', FAL_KEY: '', FAL_API_KEY: '', ...extraEnv },
     });
     let out = run(['providers']);
     expect(out).toContain('· tripo');
     expect(out).toContain('TRIPO_API_KEY');
+    expect(out).toContain('· fal');
+    expect(out).toContain('FAL_KEY');
+    expect(out).toContain('standard, low-poly');
     out = run(['providers', 'set', 'tripo', '--key', 'tp-cli-secret-4321', '--model', 'v3.1-20260211']);
     expect(out).toContain('✓ tripo');
     expect(out).toContain('…4321');
     expect(out).not.toContain('tp-cli-secret-4321');
     expect(out).toContain('v3.1-20260211');
+    out = run(['providers', 'set', 'fal', '--key', 'fal-cli-secret-9876', '--mode', 'low-poly']);
+    expect(out).toContain('✓ fal');
+    expect(out).toContain('…9876');
+    expect(out).not.toContain('fal-cli-secret-9876');
+    expect(out).toContain('hyper3d/lowpoly');
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8'));
     expect(cfg.providers.tripo).toEqual({ key: 'tp-cli-secret-4321', model: 'v3.1-20260211' });
+    expect(cfg.providers.fal).toEqual({ key: 'fal-cli-secret-9876', mode: 'low-poly' });
   });
 
   it('generates through a local Tripo-compatible endpoint and prints the saved paths', async () => {
@@ -320,6 +562,57 @@ describe('mesh CLI 3D generation', () => {
       expect(requests.find((q) => q.url === '/generation/text-to-model').auth).toBe('Bearer cli-test-key-7777');
       expect(JSON.parse(requests.find((q) => q.url === '/generation/text-to-model').body)).toMatchObject({ prompt: 'a tiny sea chest', model: 'v3.5-20261108' });
       expect(out).not.toContain('cli-test-key-7777');
+    } finally {
+      await new Promise((ok) => server.close(ok));
+    }
+  });
+
+  it('generates through a local fal-compatible queue in low-poly mode', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-fal-'));
+    const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cos-cli3d-fal-home-'));
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => { body += d; });
+      req.on('end', () => {
+        const base = `http://127.0.0.1:${server.address().port}`;
+        requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+        if (req.method === 'POST' && req.url === '/hyper3d/lowpoly/text-to-3d') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ request_id: 'cli-fal-1', status_url: `${base}/requests/cli-fal-1/status`, response_url: `${base}/requests/cli-fal-1` }));
+        } else if (req.url === '/requests/cli-fal-1/status') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'COMPLETED', request_id: 'cli-fal-1', response_url: `${base}/requests/cli-fal-1` }));
+        } else if (req.url === '/requests/cli-fal-1') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ model_mesh: { url: `${base}/model.glb` }, textures: [] }));
+        } else if (req.url === '/model.glb') {
+          res.writeHead(200, { 'content-type': 'model/gltf-binary' });
+          res.end(GLB);
+        } else {
+          res.writeHead(404); res.end('{}');
+        }
+      });
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    try {
+      const port = server.address().port;
+      const { stdout: out } = await execFileP(process.execPath, [path.join(APP, 'bin', 'mesh.mjs'), 'gen', 'a tiny low-poly crate', '--provider', 'fal', '--mode', 'low-poly', '--face-limit', '4000', '--json'], {
+        cwd: dir, encoding: 'utf8',
+        env: { ...process.env, COSPRITE_HOME: home2, FAL_KEY: 'cli-fal-key-7777', FAL_API_KEY: '', FAL_BASE_URL: `http://127.0.0.1:${port}`, TRIPO_API_KEY: '' },
+      });
+      const r = JSON.parse(out);
+      expect(r).toMatchObject({ path: 'models/a-tiny-low-poly-crate.glb', source: 'models/a-tiny-low-poly-crate.source.json', provider: 'fal', model: 'hyper3d/lowpoly/text-to-3d', mode: 'low-poly', triangles: 12 });
+      expect(fs.existsSync(path.join(dir, r.path))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.source))).toBe(true);
+      expect(fs.existsSync(path.join(dir, r.raw))).toBe(true);
+      const submit = requests.find((q) => q.method === 'POST' && q.url === '/hyper3d/lowpoly/text-to-3d');
+      expect(submit.auth).toBe('Key cli-fal-key-7777');
+      expect(JSON.parse(submit.body)).toMatchObject({ prompt: 'a tiny low-poly crate', material: 'PBR', geometry_file_format: 'glb', face_count: 4000 });
+      expect(requests.filter((q) => q.url.startsWith('/requests/')).every((q) => q.auth === 'Key cli-fal-key-7777')).toBe(true);
+      const download = requests.find((q) => q.url === '/model.glb');
+      expect(download.auth).toBeUndefined();
+      expect(out).not.toContain('cli-fal-key-7777');
     } finally {
       await new Promise((ok) => server.close(ok));
     }

@@ -2,7 +2,7 @@
 // and limits -> glTF skinning (JOINTS_0/WEIGHTS_0 + inverse bind matrices) and rigid node poses.
 // Pure ESM, deterministic: the same mesh, rig, clip and frame always give the same vertices.
 import {
-  trsMatrix, mulMat4, transformPoint, normalMatrix, transformNormal, nodeLocalMatrix,
+  trsMatrix, mulMat4, transformPoint, normalMatrix, transformNormalPreserveLength, nodeLocalMatrix,
 } from '../mesh/gltf.js';
 import { meshBounds } from '../mesh/model.js';
 import { parseRig3d, jointBind, Rig3dError } from './model.js';
@@ -238,7 +238,7 @@ export function poseModel(ctx, world) {
           const p = transformPoint(fallback, [localPos[i * 3], localPos[i * 3 + 1], localPos[i * 3 + 2]]);
           positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
           if (normals && localNrm) {
-            const n = transformNormal(normalMatrix(fallback), [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
+            const n = transformNormalPreserveLength(normalMatrix(fallback), [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
             normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
           }
           continue;
@@ -253,7 +253,7 @@ export function poseModel(ctx, world) {
         const p = transformPoint(M, [localPos[i * 3], localPos[i * 3 + 1], localPos[i * 3 + 2]]);
         positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
         if (normals && localNrm) {
-          const n = transformNormal(normalMatrix(M), [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
+          const n = transformNormalPreserveLength(normalMatrix(M), [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
           normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
         }
       }
@@ -264,7 +264,7 @@ export function poseModel(ctx, world) {
         const p = transformPoint(w, [localPos[i * 3], localPos[i * 3 + 1], localPos[i * 3 + 2]]);
         positions[i * 3] = p[0]; positions[i * 3 + 1] = p[1]; positions[i * 3 + 2] = p[2];
         if (normals && localNrm) {
-          const n = transformNormal(n3, [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
+          const n = transformNormalPreserveLength(n3, [localNrm[i * 3], localNrm[i * 3 + 1], localNrm[i * 3 + 2]]);
           normals[i * 3] = n[0]; normals[i * 3 + 1] = n[1]; normals[i * 3 + 2] = n[2];
         }
       }

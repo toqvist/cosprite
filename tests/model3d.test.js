@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import { PNG } from 'pngjs';
 import { cubeGLB, cubeGLTF, cubeExternalGLTF, cubeOBJ, cubeMTL, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
@@ -13,7 +16,7 @@ import {
   beginModelGesture, endModelGesture, setSceneViewDistance,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
-import { kindOfPath, isScene3dPath, isGltfPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
+import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
 import { trsMatrix, eulerToQuat } from '../shared/mesh/gltf.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
@@ -22,6 +25,8 @@ import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
 import { boneOverlaySegments, createBoneOverlayObject } from '../src/lib/model3d.ts';
 import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
+
+const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
 // A tiny in-memory project behind the file API: GET /api/file serves `served`, PUT records writes.
 let served;
@@ -929,12 +934,20 @@ describe('3D scene routing helpers', () => {
     expect(isScene3dPath('models/rooftop.glb')).toBe(false);
     expect(isGltfPath('models/rooftop.glb')).toBe(true);
     expect(isGltfPath('models/rooftop.gltf')).toBe(true);
+    expect(isGltfPath('models/rooftop.obj')).toBe(false);
     expect(isGltfPath('models/rooftop.scene3d.json')).toBe(false);
+    expect(isMeshModelPath('models/rooftop.obj')).toBe(true);
+    expect(isMeshModelPath('models/rooftop.fbx')).toBe(true);
+    expect(isMeshModelPath('models/rooftop.scene3d.json')).toBe(false);
     expect(model3dKindOfPath('models/rooftop.scene3d.json')).toBe('scene3d');
     expect(model3dKindOfPath('models/rooftop.glb')).toBe('gltf');
+    expect(model3dKindOfPath('models/rooftop.obj')).toBe('mesh');
+    expect(model3dKindOfPath('models/rooftop.fbx')).toBe('mesh');
     expect(model3dKindOfPath('models/level.scene.json')).toBeNull();
     expect(opensIn3DView('models/rooftop.scene3d.json')).toBe(true);
     expect(opensIn3DView('models/rooftop.glb')).toBe(true);
+    expect(opensIn3DView('models/rooftop.obj')).toBe(true);
+    expect(opensIn3DView('models/rooftop.fbx')).toBe(true);
     expect(opensIn3DView('sprites/hero.sprite.json')).toBe(false);
     expect(kindOfPath('models/rooftop.scene3d.json')).toBe('model');
     expect(kindOfPath('models/level.scene.json')).toBe('scene');
@@ -1013,6 +1026,30 @@ describe('3D scene loading and preview helpers', () => {
     expect(await openModel('models/plain.glb')).toBe(true);
     expect(mget().format).toBe('glb');
     expect(mget().scene).toBeNull();
+  });
+
+  it('loads OBJ and FBX models referenced by a browser 3D scene', async () => {
+    served.set('scenes/models/cube.obj', { text: cubeOBJ() });
+    served.set('scenes/models/cube.fbx', { bytes: new Uint8Array(fs.readFileSync(path.join(FIXTURES, 'cube.fbx'))) });
+    served.set('scenes/mixed.scene3d.json', {
+      text: JSON.stringify({
+        format: 'cosprite/scene3d@1',
+        instances: [
+          { id: 'obj', model: 'models/cube.obj' },
+          { id: 'fbx', model: 'models/cube.fbx', transform: { p: [2, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] } },
+        ],
+      }),
+    });
+    expect(await openModel('scenes/mixed.scene3d.json')).toBe(true);
+    const s = mget();
+    expect(s.error).toBeNull();
+    expect(s.format).toBe('scene3d');
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.errors).toEqual([]);
+    expect(s.scene.summary.counts.instances).toBe(2);
+    expect(s.scene.summary.counts.triangles).toBe(24);
+    expect(s.scene.summary.instances.map((i) => i.modelRef)).toEqual(['models/cube.obj', 'models/cube.fbx']);
+    expect(s.model.primitives).toHaveLength(2);
   });
 
   it('resolves rigs relative to the scene folder and reports a missing rig clearly', async () => {

@@ -11,6 +11,9 @@ generation through that provider's account at its own prices; cosprite has no ra
 estimate for the provider, so check the provider's pricing when the user asks about cost. Treat
 each call as a paid action.
 
+Full provider, mapping, template and CLI reference:
+[`references/providers.md`](references/providers.md).
+
 ## Connecting a 3D provider
 
 A provider is an HTTP JSON API added without changing code. Add one in the app
@@ -21,51 +24,37 @@ A provider is an HTTP JSON API added without changing code. Add one in the app
   [--key K] [--env VAR] [--mapping JSON|@file]
 {{MESH}} providers set <id> [--key K] [--model M]
 {{MESH}} providers remove <id>
+{{MESH}} providers
 ```
 
-- `--mapping` connects any asynchronous JSON API: a JSON object with `text` and/or `image`
-  request templates (`path`, optional `body`), an optional `taskIdPath` (default `id`) and a
-  `poll` description (`path`, `statusPath`, `success`, `failure`, `resultPath`, optional
-  `errorPath` and `progressPath`). The mapping may be inline JSON or a file passed as
-  `@path.json`. Without a mapping, it defaults to `/text-to-3d` and `/image-to-3d`, polling
-  `/tasks/{{taskId}}`, success `succeeded`, failure `failed` and result `result.url`.
-  Templates can use `{{prompt}}`, `{{model}}`, `{{faceLimit}}`, `{{texture}}`, `{{pbr}}`,
-  `{{image_data_url}}`, `{{image_base64}}`, `{{image_mime}}` and `{{image_name}}`; `path` and
-  `poll.path` may use `{{taskId}}`. Values are dropped from a request body when empty or missing.
-  `poll` and `auth` override the defaults (default auth is header `Authorization` with prefix
-  `Bearer `; set `prefix: ""` and another header name for keys sent in another header).
-- Example mapping:
+`--mapping` accepts inline JSON or `@path.json` with `text` and/or `image` request templates
+(`path`, optional `body`), optional `taskIdPath` (default `id`) and `poll` (`path`,
+`statusPath`, `success`, `failure`, `resultPath`, optional `errorPath` and `progressPath`).
+Templates use `{{prompt}}`, `{{model}}`, `{{faceLimit}}`, `{{texture}}`, `{{pbr}}`,
+`{{image_data_url}}`, `{{image_base64}}`, `{{image_mime}}`, `{{image_name}}`, and `poll.path` may
+use `{{taskId}}`. Empty values are dropped from request bodies. Without a mapping, the default is
+`/text-to-3d` and `/image-to-3d`, polling `/tasks/{{taskId}}`, success `succeeded`, failure
+`failed`, result `result.url`. `auth` overrides the default `Authorization: Bearer <key>` header.
+
+Example mapping:
 
 ```json
 {
   "taskIdPath": "job.id",
-  "text": {
-    "path": "/v1/generate",
-    "body": { "prompt": "{{prompt}}", "model": "{{model}}", "texture": "{{texture}}" }
-  },
-  "image": {
-    "path": "/v1/generate-from-image",
-    "body": { "image": "{{image_data_url}}", "prompt": "{{prompt}}", "model": "{{model}}" }
-  },
-  "poll": {
-    "path": "/v1/jobs/{{taskId}}",
-    "statusPath": "state",
-    "success": ["done"],
-    "failure": ["failed"],
-    "resultPath": "output.glb"
-  }
+  "text": { "path": "/v1/generate", "body": { "prompt": "{{prompt}}", "model": "{{model}}" } },
+  "image": { "path": "/v1/generate-from-image", "body": { "image": "{{image_data_url}}", "prompt": "{{prompt}}" } },
+  "poll": { "path": "/v1/jobs/{{taskId}}", "statusPath": "state", "success": ["done"],
+            "failure": ["failed"], "resultPath": "output.glb" }
 }
 ```
 
 ## The keys
 
-- The user adds each key once, either in the app (Providers → 3D model provider) or with
-  `{{MESH}} providers add <id> … --key …` / `{{MESH}} providers set <id> --key …`. Keys are stored
-  in the user's own `~/.cosprite/providers.json` (mode 600), or the user can name an optional
-  environment variable with `--env VAR` and set it in their environment.
-- Never ask the user to paste a key into chat, never write a key into a project file, a skill, a
-  source sidecar or a report, and never echo it in output. The CLI only prints the last four
-  characters as a hint.
+- The user adds each key once in the app or with `providers add … --key …` /
+  `providers set <id> --key …`. Keys are stored in the user's own `~/.cosprite/providers.json`
+  (mode 600), or an optional environment variable named with `--env VAR`. Never ask the user to
+  paste a key into chat, never write one into a project file, skill, source sidecar or report,
+  and never echo it; the CLI prints only the last four characters as a hint.
 - `{{MESH}} providers` lists whether each provider is ready, its default model and base URL.
   `--model` overrides the provider's model or endpoint id; the default for 3D can be picked in the
   settings.
@@ -83,16 +72,17 @@ submitted, report the task id and error to the user instead of submitting again.
 {{MESH}} gen "a treasure chest" models/chest.glb --provider <id> --model endpoint-or-model --no-texture
 ```
 
-- `--provider ID` chooses a connected provider. Without it, the configured default for 3D is used
+- `--provider ID` chooses a connected provider; without it the configured default for 3D is used
   (or the first ready provider).
 - `--ref <image>` sends a project image (PNG, JPEG or WebP, max 20 MB) to the provider's image
-  request; without it the prompt goes to the text request.
-- `--no-texture` asks for geometry without textures (`texture=false` and `pbr=false`);
-  `--face-limit N` asks for a lower polycount (sent as `face_limit`). Whether a provider honours
-  them depends on its mapping.
+  request; without it the prompt goes to the text request. The reference path is recorded in the
+  sidecar, not embedded in it.
+- `--texture` (default) and `--no-texture` choose textured or untextured geometry (`texture=false` and `pbr=false`);
+  `--face-limit N` asks for a lower polycount (`face_limit`). Whether a provider honours them
+  depends on its mapping. For low-poly output, use a provider or `--model` configured for it.
 - Output goes to the project's models folder for its engine layout unless an out path is given.
-  An existing file is never overwritten: a second run gets `-2` in its name.
-- The raw download is kept in `generated/` so the paid result is never lost.
+  An existing file is never overwritten: a second run gets `-2` in its name. The raw download is
+  kept in `generated/` so the paid result is never lost.
 
 ## Check the result before finishing
 

@@ -188,82 +188,157 @@ its parents, so a scene copied in from another project keeps finding its sprites
 
 ## 3D models (\`.glb\`, \`.gltf\`, \`.obj\`, \`.fbx\`)
 3D assets are glTF 2.0 files: binary \`.glb\` (preferred) or \`.gltf\` JSON with an embedded
-\`data:\` buffer or a sibling \`.bin\`. OBJ (with optional MTL and base-colour texture) and FBX
-(7.0+ binary/ASCII) import into the same internal model; edits and transforms of them save as
-GLB. Sparse glTF accessors decode directly; Draco-compressed geometry and Basis/KTX2 textures
-decode when their optional decoders are installed (the Node CLI loads \`draco3d\` and three's
-Basis transcoder automatically when needed, and reports a clear error with install hints if
-one is missing). Put models in the project's models folder (shown in the folder list above)
+\`data:\` buffer or a sibling \`.bin\`. OBJ (with optional \`.mtl\` and base-colour texture) and FBX
+(7.0+ binary/ASCII) import into the same internal model; edits and \`transform\` save as GLB.
+Sparse glTF accessors decode directly; Draco-compressed geometry (\`KHR_draco_mesh_compression\`)
+and Basis/KTX2 textures (\`KHR_texture_basisu\`, or uncompressed KTX2 via \`ktx-parse\`) decode when
+their optional decoders are installed (the Node CLI loads \`draco3d\` and three's bundled Basis
+transcoder automatically; a missing decoder reports \`decoder-unavailable\` with install hints).
+\`.vox\` is preview-only in the editor. Put models in the project's models folder (shown above)
 and keep preview renders in \`.studio/tmp/\`.
 \`\`\`sh
-node "${meshCli}" info     <model.glb|gltf|obj|fbx> [--json]                  # bounds, triangles, nodes, materials
-node "${meshCli}" validate <model.glb|gltf|obj|fbx> [--watertight] [--json]   # exits 1 on errors
-node "${meshCli}" render   <model.glb|gltf|obj|fbx> [out.png] [--views four|front,right,back,left]
-                           [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
-                           [--texture|--no-texture]
+node "${meshCli}" info      <model.glb|gltf|obj|fbx> [--json]
+node "${meshCli}" validate  <model.glb|gltf|obj|fbx> [--watertight] [--json]   # exits 1 on errors
+node "${meshCli}" render    <model.glb|gltf|obj|fbx> [out.png] [--views four|front,right,back,left]
+                            [--turntable N] [--columns C] [--size S]
+                            [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
 node "${meshCli}" transform <model.glb|gltf|obj|fbx> [out] [--scale S|x,y,z] [--rotate x,y,z]
-                           [--translate x,y,z] [--pivot origin|feet|center]
-                           # OBJ/FBX default output is <stem>.glb
-node "${meshCli}" gen "<prompt>" [out.glb] [--provider ID]
-                           [--ref image.png] [--no-texture] [--face-limit N] [--model M]
-                           # generic 3D provider: one paid call per ask, billed at the provider's own prices
-                           # (cosprite has no cost estimate for it; check the provider's pricing)
-node "${meshCli}" providers add <id> --name NAME
-                           --base-url URL --model M [--env VAR] [--key K] [--mapping JSON|@file]
-                           # connect any 3D provider; generic HTTP mapping defines requests and polling
-node "${meshCli}" providers remove <id>   # remove a 3D provider
+                            [--translate x,y,z] [--pivot origin|feet|center]
+                            # OBJ/FBX default output is <stem>.glb; glTF output follows extension
+node "${meshCli}" providers                                                # list connected providers
+node "${meshCli}" providers set <id> [--key K] [--model M]
+node "${meshCli}" providers add <id> --name NAME --base-url URL --model M
+                            [--key K] [--env VAR] [--mapping JSON|@file]
+node "${meshCli}" providers remove <id>                                    # remove a provider
+node "${meshCli}" gen "<prompt>" [out.glb] [--provider ID] [--model M]
+                            [--ref image.png] [--texture|--no-texture] [--face-limit N] [--json]
+                            # one paid provider call per ask; billed at the provider's own prices
+                            # (cosprite has no cost estimate; check the provider's pricing)
 \`\`\`
-Validation checks scale, pivot (bottom centre at the origin), normals, UVs, manifold edges and
-extensions. Rendering is deterministic: the default four-view sheet is arranged front, right /
-back, left (glTF +Y up), and \`--turntable N\` writes an N-frame contact sheet. Base colour
-textures (PNG or JPEG through \`TEXCOORD_0\`) render by default; \`--no-texture\` shades flat with
-\`baseColorFactor\`, and a missing texture falls back with one warning on stderr. Read the PNG to
-check the model before finishing. Generated models keep their raw download in \`generated/\` and a
-\`<name>.source.json\` provenance sidecar (prompt or reference, provider, model, task id, checks).
-3D providers are saved in \`~/.cosprite/providers.json\` as generic HTTP JSON mappings for any async
-text/image-to-3D API. Keys never go in provenance.
-The \`mesh-handbook\` and \`mesh-gen\` skills explain the workflows.
+\`info\` prints bounds/size/pivot offset, triangles/vertices, nodes, materials, textures and
+extensions. \`validate\` checks scale (finite non-zero bounds and metre hint), pivot (bottom centre
+within 1% of the largest dimension), unit normals, UVs (missing warns, textured without UVs is
+an error, outside 0..1 warns), manifold edges (errors for >2 faces, boundary warnings; errors
+with \`--watertight\`), degenerate/repeated indices and extensions. \`render\` is deterministic:
+the default four-view sheet is front, right / back, left with glTF +Y up; \`--turntable N\` writes
+N yawed views; base-colour PNG/JPEG textures render through \`TEXCOORD_0\` by default, \`--no-texture\`
+shades with \`baseColorFactor\`, a missing/undecodable image or missing UVs warns on stderr and
+falls back to base colour. \`transform\` scales, rotates (degrees), translates and sets the pivot
+(\`origin|feet|center\`), turning root \`matrix\` nodes into TRS. Read the PNG to check the model
+before finishing.
+
+3D generation uses generic HTTP JSON providers saved in \`~/.cosprite/providers.json\` (mode 600);
+keys come from that file or an environment variable (\`--env VAR\`), are never written to project
+files or provenance, and \`providers set\` updates a key/model. \`--mapping\` (inline JSON or
+\`@file.json\`) defines text/image request templates, polling, task id/status/result paths and
+auth; templates may use \`{{prompt}}\`, \`{{model}}\`, \`{{faceLimit}}\`, \`{{texture}}\`, \`{{pbr}}\`,
+\`{{image_data_url}}\`, \`{{image_base64}}\`, \`{{image_mime}}\`, \`{{image_name}}\` and \`{{taskId}}\`.
+Without a mapping it defaults to \`/text-to-3d\` and \`/image-to-3d\`, polling \`/tasks/{{taskId}}\`,
+success \`succeeded\`, failure \`failed\`, result \`result.url\`. \`gen\` saves the GLB plus a
+\`<name>.source.json\` provenance sidecar (format \`cosprite/source@1\`: provider, model, prompt or
+reference, task id, raw path, options, validation checks) and keeps the raw download in
+\`generated/\`; existing output names get \`-2\`. One generation per request, never blind retry.
+The \`mesh-handbook\` skill covers formats and the mesh loop (\`references/formats.md\`,
+\`references/worked-example.md\`); \`mesh-gen\` covers providers and generation
+(\`references/providers.md\`).
 
 ## 3D rigs and animation (\`.rig3d.json\`, \`.anim3d.json\`)
-Rig and clip data live in sidecars next to the model: \`<model>.rig3d.json\` (\`cosprite/rig3d@1\`) and
-\`<model>.anim3d.json\` (\`cosprite/anim3d@1\`). The \`.glb\` keeps the mesh and skin weights; the rig
-sidecar holds joints, roles, two-bone IK, limits and controls; the clips sidecar holds keyed joint
-channels (\`joint:<id>.rx|ry|rz|tx|ty|tz|sx|sy|sz\`).
+Rig and clip data live in sidecars next to the model: \`<model>.rig3d.json\` (\`cosprite/rig3d@1\`)
+and \`<model>.anim3d.json\` (\`cosprite/anim3d@1\`). The \`.glb\` keeps the mesh, materials and skin
+weights (\`JOINTS_0\`/\`WEIGHTS_0\` + inverse bind matrices); the rig sidecar holds joints (parent
+chains, roles, controls), any-chain IK, \`aim\`/\`limit\`/\`copy\`/\`transform\` constraints, springs,
+parameters, blend shapes and node switches. Older sidecars without optional parts stay readable.
+Clips hold per-frame tracks with targets \`joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>\`, \`param:<id>\`,
+\`shape:<node>.<name>\` and \`switch:<id>.active\`, plus modifiers (stepped, delay, cycle, noise,
+wiggle, sine, scale, clamp), eases and optional \`clip.step\` (twos/threes).
 \`\`\`sh
-node "${rig3dCli}" info    <model.glb|gltf> [--json]
-node "${rig3dCli}" apply   <model.glb|gltf> <ops.json> [--rig rig3d.json] [--anim anim3d.json] [--out out.glb] [--dry]
-node "${rig3dCli}" analyze <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] [--clip ID] [--json]
-node "${rig3dCli}" render  <model.glb|gltf> [out.png] [--rig rig3d.json] [--anim anim3d.json]
-                           [--clip ID] [--frame N|--sheets|--turntable N] [--size S]
+node "${rig3dCli}" info    <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] [--json]
+node "${rig3dCli}" ops                                              # ops, motions, styles, eases
+node "${rig3dCli}" apply   <model.glb|gltf> <ops.json|-> [--rig rig3d.json] [--anim anim3d.json]
+                           [--out out.glb] [--dry]
+node "${rig3dCli}" analyze <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json]
+                           [--clip ID] [--ground Y] [--json]
+node "${rig3dCli}" render  <model.glb|gltf> [out.png|out.gif|out.mp4|out/] [--rig rig3d.json]
+                           [--anim anim3d.json] [--clip ID] [--frame N|--from A --to B] [--fps F]
+                           [--view front|right|back|left] [--views four|front,right,back,left]
+                           [--sheets [--every N] [--columns C]] [--turntable N]
+                           [--onion [--before N] [--after N] [--every N] [--ghost-every N]]
+                           [--trails [--from A] [--to B] [--every N] [--joints id1,id2]]
+                           [--size S] [--background transparent|#rrggbb] [--wireframe]
                            [--texture|--no-texture]
 node "${rig3dCli}" export  <model.glb|gltf> <out.glb> [--rig rig3d.json] [--anim anim3d.json]
                            [--clip ID]... [--json]
 \`\`\`
-Ops are atomic: a failing op changes no file. Use \`autoRig\` with landmarks or \`addJoint\`/\`bindJoint\`
-to build a skeleton, \`addIK\` for two-bone IK, \`addClip\`/\`setKey\` for animation, and \`bake\` to
-sample IK into keys. \`analyze\` reports skeleton validity, unweighted vertices, weight sums, pops,
-root motion, foot slide and loop seams. \`export\` bakes selected clips (all by default) through the
-evaluator into glTF 2.0 animations for glTF viewers, preserving the mesh, skin, materials, textures
-and node structure; a rig and at least one clip are required, and static exports are unchanged.
-The \`rig3d-build\` and \`rig3d-animate\` skills explain the workflows.
+Ops are atomic: a failing op changes no file and names the op index; \`apply\` works on a deep
+copy of the model, rig and anim docs. Ops: \`addJoint\`, \`bindJoint\`, \`bind\`, \`autoRig\`, \`addIK\`,
+\`addConstraint\`, \`addSpring\`, \`addParam\`, \`addShape\`, \`addSwitch\`, \`setRoles\`, \`addClip\`,
+\`removeClip\`, \`setKey\`, \`motion\`, \`style\`, \`inbetween\`, \`overlap\`, \`settle\`, \`bake\`. Use
+\`autoRig\` with landmarks (or \`addJoint\`/\`bindJoint\`) for a skeleton, \`bind\` for rigid or smooth
+weights, \`addIK\` for any parent-to-child chain of 2+ joints (analytic for two, iterative with a
+bend hint and limits for longer chains), \`addConstraint\` for \`limit\`/\`aim\`/\`copy\`/\`transform\`,
+\`addSpring\`/\`addParam\`/\`addShape\`/\`addSwitch\` for secondary motion and drives. Motion presets:
+\`idle\`, \`breathe\`, \`blink\`, \`talk\`, \`walk\`, \`wave\`, \`nod\`, \`headTurn\`, \`shrug\`, \`jump\`,
+\`take\`, \`point\`; styles: \`limited-tv\`, \`full\`, \`snappy\`, \`rubber-hose\`, \`anime-limited\`;
+acting ops: \`inbetween\`, \`overlap\`, \`settle\`, \`bake\`. \`bake\` flattens modifiers and clip
+stepping into plain keys; IK, constraints, parameters and springs are evaluated at sample time
+and baked into joint TRS by \`export\`.
+\`analyze\` exits 1 on rig/anim errors and reports rig parts, skin weight sums, unweighted
+vertices, loop seams (pose and velocity), pops, root motion/drift, foot contacts and slide,
+twinning (left/right limbs in sync or mirror) and IK reach (including any-chain solvers).
+\`render\` uses the same evaluator: PNG stills (\`--views\` picks views for stills; \`--view\` chooses
+the single view for video, onion and trails), \`--sheets\` contact sheets, \`--turntable N\`,
+\`.gif\` (gifenc, no ffmpeg), \`.mp4\` (ffmpeg), or a folder/\`out/\` of \`frame_0000.png\` frames;
+\`--onion\` ghosts frames before/after a frame and \`--trails\` draws joint paths, and both compose
+with \`--sheets\`/\`--views\`/\`--columns\`. \`export\` bakes selected clips (all by default; frames
+\`0..length\` inclusive) through the evaluator into glTF 2.0 animations on the preserved mesh,
+skin, materials, textures and node tree; it requires a rig and at least one clip. Animated GLB
+previews are separate from the static scene merge below.
+The \`rig3d-build\` skill (\`references/rig-and-ops.md\`) and \`rig3d-animate\` skill
+(\`references/animation-and-render.md\`) explain the full workflows.
 
 ## 3D prefabs and export (\`.scene3d.json\`)
-A prefab or scene is a \`*.scene3d.json\` file (\`cosprite/scene3d@1\`) that places model instances
-(model, optional rig/clip, \`transform:{p,r,s}\`, visible), defines collision shapes (box, sphere or
-convex) and lists LOD levels with distances. Model references (\`.glb\`, \`.gltf\`, \`.obj\` or \`.fbx\`)
-are relative to the scene3d file.
+A prefab or scene is a \`*.scene3d.json\` (\`cosprite/scene3d@1\`) that places model instances:
+\`{ id, name?, model, rig?, clip?, transform: { p, r, s }, visible? }\`, with model references
+(\`.glb\`, \`.gltf\`, \`.obj\`, \`.fbx\`) relative to the scene file folder (or \`--root DIR\`). It lists
+collision shapes (\`box\`, \`sphere\`, \`convex\`, defined in instance-local space; box size
+and centre default from mesh bounds, sphere radius from the farthest vertex, convex from points
+or mesh vertices) and LOD levels (\`{ id, instance?,
+model, maxDistance? }\` grouped by instance or \`default\`; first level covering a distance wins,
+else the last). \`units\` defaults to \`"m"\` (other values warn). \`rig\` and \`clip\` references are
+validated but previews and merging are static (rest pose).
 \`\`\`sh
-node "${scene3dCli}" info      <scene3d.json> [--json]
-node "${scene3dCli}" validate  <scene3d.json> [--json]        # references, transforms, shapes, LODs; exits 1 on errors
-node "${scene3dCli}" collision <scene3d.json> [--fail-on-overlap] [--json]
-node "${scene3dCli}" lod       <scene3d.json> [--distance D] [--json]
-node "${scene3dCli}" render    <scene3d.json> [out.png] [--view front|right|back|left] [--turntable N] [--size S]
+node "${scene3dCli}" info      <scene3d.json> [--root DIR] [--json]
+node "${scene3dCli}" validate  <scene3d.json> [--root DIR] [--json]       # exits 1 on errors
+node "${scene3dCli}" collision <scene3d.json> [--root DIR] [--fail-on-overlap] [--json]
+node "${scene3dCli}" lod       <scene3d.json> [--root DIR] [--distance D] [--json]
+node "${scene3dCli}" render    <scene3d.json> [out.png] [--root DIR] [--view front|right|back|left]
+                               [--views four|front,right,back,left] [--turntable N] [--columns C]
+                               [--size S] [--background transparent|#rrggbb] [--wireframe]
                                [--texture|--no-texture]
-node "${scene3dCli}" export    <scene3d.json> <out.glb|out-dir> [--engine none|godot|unity|unreal|gamemaker|phaser]
+node "${scene3dCli}" export    <scene3d.json> <out.glb|out-dir>
+                               [--engine none|godot|unity|unreal|gamemaker|phaser] [--root DIR]
+                               [--dry] [--json]
 \`\`\`
-Exporting to a folder writes the merged GLB into the engine's models folder and a
-\`<name>.scene3d.export.json\` manifest into its scenes folder. The \`scene3d-export\` skill explains
-the workflow.
+\`collision\` computes world bounds and box/sphere/convex colliders and checks pairwise overlaps
+between different instances using GJK; with \`--fail-on-overlap\` any overlap exits 1 (otherwise
+overlaps print but exit 0). \`lod\` reports triangle counts and selected levels at
+\`[0, 1, 5, 10, 20, 50, 100]\` or one \`--distance D\`. \`render\` writes a deterministic four-view
+sheet (or \`--view\`/\`--views\`/\`--turntable\`) of the visible instances; pass \`.studio/tmp/...\` as
+the output to keep previews out of the asset tree.
+\`export <scene3d.json> <out.glb>\` merges visible instances into one GLB: a shared mesh per
+unique model reference, one node per visible instance with non-identity TRS, normals/UVs/
+positions/indices, and materials and base-colour PNG/JPEG textures preserved and deduplicated
+by content hash, sampler and material definition (including \`baseColorFactor\`, \`alphaMode\`,
+\`doubleSided\` and \`KHR_texture_transform\`). Metallic/roughness, normal, occlusion and emissive
+maps, skins, rigs and animations are not carried into the static merge. Exporting to a folder
+(\`--engine\`, default \`none\`) writes the merged GLB into the engine's models folder and
+\`<name>.scene3d.export.json\` (\`cosprite/scene3d-export@1\` manifest with nodes, collision, LODs
+and stats; e.g. Godot \`art/models/\` + \`art/layouts/\`, Unity \`Assets/Art/Models/\` +
+\`Assets/Art/Layouts/\`, Unreal \`Content/Art/Models/\` + \`Content/Art/Layouts/\`, GameMaker \`models/\`
++ \`rooms/layouts/\`, Phaser \`public/assets/models/\` + \`src/levels/\`, none \`models/\` + \`scenes/\`).
+\`--dry\` runs validation and assembly without writing. The \`scene3d-export\` skill
+(\`references/scene-and-export.md\`) covers validation codes, shape defaults, merge rules and the
+manifest.
 
 ## Helper CLI
 Use the bundled CLI instead of hand-writing large pixel grids where it helps:

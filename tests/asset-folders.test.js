@@ -1,11 +1,12 @@
 // Request: "cosprite: add folder collapsing to the asset viewer. start folders collapsed, save the folder state between launches".
+// Follow-up request: "for the cosprite chevrons: clicking a folder should expand it also".
 import { describe, it, expect, beforeEach } from 'vitest';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listTree } from '../server/workspace.mjs';
 import {
-  assetFoldersKey, flatAssets, folderPaths, folderRows, loadExpandedFolders,
-  saveExpandedFolders, toggleExpandedFolder,
+  assetFoldersKey, expandedAfterFolderClick, flatAssets, folderPaths, folderRows,
+  loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder,
 } from '../src/lib/assetFolders.ts';
 
 const SAMPLE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'samples', 'neon-rooftop');
@@ -42,6 +43,23 @@ describe('folder tree rows', () => {
     expect(rows.find((r) => r.path === 'characters/demon-knight')).toMatchObject({ depth: 1, count: 2 });
     expect(rows.some((r) => r.path === 'audio/ambience')).toBe(false);
     expect(folderPaths(tree)).toContain('audio/ambience');
+  });
+
+  it('expands a folder when its row is clicked and collapses it on a second click', () => {
+    const characters = folderRows(tree, new Set()).find((r) => r.path === 'characters');
+    expect(characters).toMatchObject({ hasChildren: true });
+
+    const opened = expandedAfterFolderClick(new Set(), characters);
+    expect([...opened]).toEqual(['characters']);
+    expect(folderRows(tree, opened).some((r) => r.path === 'characters/ninja')).toBe(true);
+
+    const closed = expandedAfterFolderClick(opened, characters);
+    expect([...closed]).toEqual([]);
+    expect(folderRows(tree, closed).some((r) => r.path === 'characters/ninja')).toBe(false);
+
+    const leaf = folderRows(tree, opened).find((r) => r.path === 'characters/ninja');
+    expect(leaf).toMatchObject({ hasChildren: false });
+    expect([...expandedAfterFolderClick(opened, leaf)]).toEqual(['characters']);
   });
 
   it('counts only asset files inside a folder', () => {

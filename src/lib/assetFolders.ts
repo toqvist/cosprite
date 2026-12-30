@@ -42,6 +42,11 @@ export function toggleExpandedFolder(expanded: ReadonlySet<string>, path: string
   return next;
 }
 
+/** Clicking a folder row selects it and toggles its children; leaf folders only select. */
+export function expandedAfterFolderClick(expanded: ReadonlySet<string>, row: Pick<FolderRow, 'path' | 'hasChildren'>): Set<string> {
+  return row.hasChildren ? toggleExpandedFolder(expanded, row.path) : new Set(expanded);
+}
+
 export function folderRows(nodes: TreeNode[], expanded: ReadonlySet<string>, depth = 0, out: FolderRow[] = []): FolderRow[] {
   for (const n of nodes) {
     if (n.type !== 'dir') continue;

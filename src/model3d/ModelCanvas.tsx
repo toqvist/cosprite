@@ -9,6 +9,7 @@ import { GL, MM } from './lib';
 import { createTextureCache } from './load';
 import type { TextureCache } from './load';
 import { I } from '../components/Icons';
+import { handleModelKey, hasOpenDialog, isTypingTarget, modelShortcutPreventDefault } from './keys';
 
 export default function ModelCanvas() {
   const path = useM((s) => s.path);
@@ -42,6 +43,21 @@ export default function ModelCanvas() {
   const gestureRef = useRef<{ baseDoc: any; changed: boolean; pivot: [number, number, number]; mode: string } | null>(null);
   const [ready, setReady] = useState(0);
   const [glError, setGlError] = useState('');
+
+  // Mount shortcuts with the viewport rather than the toolbar, which Tab hides.
+  useEffect(() => {
+    const kd = (e: KeyboardEvent) => {
+      const action = handleModelKey({
+        key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey,
+        typing: isTypingTarget(e.target),
+        dialogOpen: hasOpenDialog(),
+        readOnly: mget().format === 'scene3d',
+      });
+      if (action && modelShortcutPreventDefault(action)) e.preventDefault();
+    };
+    window.addEventListener('keydown', kd);
+    return () => window.removeEventListener('keydown', kd);
+  }, []);
 
   // Texture cache lives for one opened file (and its reloads); dispose it on close.
   useEffect(() => () => {

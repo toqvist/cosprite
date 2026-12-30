@@ -31,6 +31,7 @@ import {
   initialModelGenJob, canSubmitModelGen, reduceModelGenJob, applyModelGenEvent,
   modelGenWarnings, modelGenErrors,
 } from '../src/model3d/generate.ts';
+import { modelShortcut, handleModelKey, exportShortcutTarget, MODEL_SHORTCUT_HELP, isTypingTarget } from '../src/model3d/keys.ts';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -1239,5 +1240,203 @@ describe('3D model generation helpers', () => {
     const result = { path: 'models/x.glb', checks: { ok: false, warnings: ['w'], errors: [{ code: 'missing-normals', message: 'primitive has no NORMAL attribute' }, 'bad index'] } };
     expect(modelGenWarnings(result)).toEqual(['w']);
     expect(modelGenErrors(result)).toEqual(['primitive has no NORMAL attribute', 'bad index']);
+  });
+});
+
+describe('3D keyboard shortcuts', () => {
+  const key = (k, extra = {}) => ({ key: k, ...extra });
+
+  it('maps view, display, playback and tool keys to 3D actions', () => {
+    expect(modelShortcut(key('1'))).toEqual({ kind: 'view', view: 'front' });
+    expect(modelShortcut(key('2'))).toEqual({ kind: 'view', view: 'right' });
+    expect(modelShortcut(key('3'))).toEqual({ kind: 'view', view: 'back' });
+    expect(modelShortcut(key('4'))).toEqual({ kind: 'view', view: 'left' });
+    expect(modelShortcut(key('g'))).toEqual({ kind: 'toggle', prop: 'grid' });
+    expect(modelShortcut(key('A'))).toEqual({ kind: 'toggle', prop: 'axes' });
+    expect(modelShortcut(key('z'))).toEqual({ kind: 'toggle', prop: 'wireframe' });
+    expect(modelShortcut(key('t'))).toEqual({ kind: 'toggle', prop: 'textures' });
+    expect(modelShortcut(key('f'))).toEqual({ kind: 'fit' });
+    expect(modelShortcut(key('Enter'))).toEqual({ kind: 'playPause' });
+    expect(modelShortcut(key(','))).toEqual({ kind: 'frame', delta: -1 });
+    expect(modelShortcut(key('.'))).toEqual({ kind: 'frame', delta: 1 });
+    expect(modelShortcut(key('ArrowLeft'))).toEqual({ kind: 'frame', delta: -1 });
+    expect(modelShortcut(key('ArrowRight'))).toEqual({ kind: 'frame', delta: 1 });
+    expect(modelShortcut(key('q'))).toEqual({ kind: 'tool', tool: 'select' });
+    expect(modelShortcut(key('w'))).toEqual({ kind: 'tool', tool: 'move' });
+    expect(modelShortcut(key('e'))).toEqual({ kind: 'tool', tool: 'rotate' });
+    expect(modelShortcut(key('r'))).toEqual({ kind: 'tool', tool: 'scale' });
+    expect(modelShortcut(key('d'))).toEqual({ kind: 'duplicate' });
+    expect(modelShortcut(key('d', { metaKey: true }))).toEqual({ kind: 'duplicate' });
+    expect(modelShortcut(key('D', { ctrlKey: true }))).toEqual({ kind: 'duplicate' });
+    expect(modelShortcut(key('Delete'))).toEqual({ kind: 'delete' });
+    expect(modelShortcut(key('Backspace'))).toEqual({ kind: 'delete' });
+    expect(modelShortcut(key('Escape'))).toEqual({ kind: 'escape' });
+  });
+
+  it('does not claim global shortcuts or fire while typing, in dialogs, or with Alt', () => {
+    for (const ev of [
+      key('z', { metaKey: true }), key('z', { metaKey: true, shiftKey: true }), key('y', { metaKey: true }), key('s', { metaKey: true }),
+      key('j', { metaKey: true }), key('k', { metaKey: true }), key('g', { metaKey: true }), key('1', { metaKey: true }), key('2', { metaKey: true }), key('b', { metaKey: true }),
+      key('c', { metaKey: true }), key('x', { metaKey: true }), key('v', { metaKey: true }), key('a', { metaKey: true }),
+      key('e', { metaKey: true }), key('E', { metaKey: true, shiftKey: true }), key('Tab'), key('?'),
+    ]) expect(modelShortcut(ev)).toBeNull();
+
+    expect(modelShortcut(key('1', { typing: true }))).toBeNull();
+    expect(modelShortcut(key('g', { dialogOpen: true }))).toBeNull();
+    expect(modelShortcut(key('d', { metaKey: true, typing: true }))).toBeNull();
+    expect(modelShortcut(key('Delete', { dialogOpen: true }))).toBeNull();
+    expect(modelShortcut(key('1', { altKey: true }))).toBeNull();
+    expect(modelShortcut(key('d', { metaKey: true, altKey: true }))).toBeNull();
+  });
+
+  it('keeps view and display shortcuts alive in a read-only scene but blocks editing keys', () => {
+    for (const k of ['q', 'w', 'e', 'r', 'd', 'Delete', 'Backspace', 'Escape']) {
+      expect(modelShortcut(key(k, { readOnly: true }))).toBeNull();
+    }
+    expect(modelShortcut(key('d', { metaKey: true, readOnly: true }))).toBeNull();
+    expect(modelShortcut(key('1', { readOnly: true }))).toEqual({ kind: 'view', view: 'front' });
+    expect(modelShortcut(key('g', { readOnly: true }))).toEqual({ kind: 'toggle', prop: 'grid' });
+    expect(modelShortcut(key('f', { readOnly: true }))).toEqual({ kind: 'fit' });
+    expect(modelShortcut(key('Enter', { readOnly: true }))).toEqual({ kind: 'playPause' });
+    expect(modelShortcut(key('.', { readOnly: true }))).toEqual({ kind: 'frame', delta: 1 });
+  });
+
+  it('routes shift-command-E to the model export dialog only from the 3D view', () => {
+    const exportKey = { key: 'E', metaKey: true, shiftKey: true };
+    expect(exportShortcutTarget({ ...exportKey, view: 'model' })).toBe('model');
+    expect(exportShortcutTarget({ ...exportKey, view: 'sprite' })).toBe('sprite');
+    expect(exportShortcutTarget({ ...exportKey, view: 'vector' })).toBe('vector');
+    expect(exportShortcutTarget({ key: 'E', ctrlKey: true, shiftKey: true, view: 'model' })).toBe('model');
+    expect(exportShortcutTarget({ ...exportKey, view: 'scene' })).toBeNull();
+    expect(exportShortcutTarget({ ...exportKey, view: 'image' })).toBeNull();
+    expect(exportShortcutTarget({ ...exportKey, view: 'model', typing: true })).toBeNull();
+    expect(exportShortcutTarget({ ...exportKey, view: 'model', dialogOpen: true })).toBeNull();
+    expect(exportShortcutTarget({ ...exportKey, view: 'model', altKey: true })).toBeNull();
+    expect(exportShortcutTarget({ key: 'e', metaKey: true, view: 'model' })).toBeNull();
+    expect(exportShortcutTarget({ key: 'e', shiftKey: true, view: 'model' })).toBeNull();
+    expect(exportShortcutTarget({ key: 's', metaKey: true, shiftKey: true, view: 'model' })).toBeNull();
+  });
+
+  it('lists the 3D bindings for the ? dialog and detects typing targets', () => {
+    const help = MODEL_SHORTCUT_HELP.map(([k, v]) => k + ' ' + v).join('\n');
+    for (const label of [
+      'Select, move, rotate, scale', 'Front, right, back, left view', 'Grid / axes', 'Wireframe / textures', 'Fit to view',
+      'Play / pause clip', 'Previous / next frame', 'Duplicate selected node', 'Delete selected node', 'Export model',
+    ]) expect(help).toContain(label);
+    expect(MODEL_SHORTCUT_HELP.some(([k]) => k.includes('⇧⌘E'))).toBe(true);
+
+    expect(isTypingTarget({ tagName: 'INPUT' })).toBe(true);
+    expect(isTypingTarget({ tagName: 'TEXTAREA' })).toBe(true);
+    expect(isTypingTarget({ tagName: 'SELECT' })).toBe(true);
+    expect(isTypingTarget({ tagName: 'DIV', isContentEditable: true })).toBe(true);
+    expect(isTypingTarget({ tagName: 'DIV', closest: (sel) => sel === '.xterm' })).toBe(true);
+    expect(isTypingTarget({ tagName: 'DIV', closest: () => null })).toBe(false);
+    expect(isTypingTarget(null)).toBe(false);
+  });
+
+  it('applies view, display, fit and tool shortcuts to the 3D store', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    mset({ view: 'persp', grid: true, axes: true, wireframe: false, textures: true, fit: 0, tool: 'select' });
+
+    expect(handleModelKey(key('1'))).toEqual({ kind: 'view', view: 'front' });
+    expect(mget().view).toBe('front');
+    expect(handleModelKey(key('2'))).toEqual({ kind: 'view', view: 'right' });
+    expect(mget().view).toBe('right');
+    expect(handleModelKey(key('3'))).toEqual({ kind: 'view', view: 'back' });
+    expect(mget().view).toBe('back');
+    expect(handleModelKey(key('4'))).toEqual({ kind: 'view', view: 'left' });
+    expect(mget().view).toBe('left');
+
+    handleModelKey(key('g'));
+    expect(mget().grid).toBe(false);
+    handleModelKey(key('g'));
+    expect(mget().grid).toBe(true);
+    handleModelKey(key('a'));
+    expect(mget().axes).toBe(false);
+    handleModelKey(key('z'));
+    expect(mget().wireframe).toBe(true);
+    handleModelKey(key('t'));
+    expect(mget().textures).toBe(false);
+    handleModelKey(key('f'));
+    expect(mget().fit).toBe(1);
+
+    handleModelKey(key('w'));
+    expect(mget().tool).toBe('move');
+    handleModelKey(key('e'));
+    expect(mget().tool).toBe('rotate');
+    handleModelKey(key('r'));
+    expect(mget().tool).toBe('scale');
+    handleModelKey(key('q'));
+    expect(mget().tool).toBe('select');
+  });
+
+  it('duplicates, deletes, deselects, plays and steps through the handler', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    const nodes0 = mget().doc.nodes.length;
+    mset({ sel: [0], tool: 'move' });
+
+    expect(handleModelKey(key('d'))).toEqual({ kind: 'duplicate' });
+    expect(mget().doc.nodes.length).toBe(nodes0 + 1);
+    expect(mget().sel).toEqual([nodes0]);
+    expect(handleModelKey(key('d', { metaKey: true }))).toEqual({ kind: 'duplicate' });
+    expect(mget().doc.nodes.length).toBe(nodes0 + 2);
+
+    expect(handleModelKey(key('Delete'))).toEqual({ kind: 'delete' });
+    expect(mget().doc.nodes.length).toBe(nodes0 + 1);
+
+    mset({ sel: [0], tool: 'rotate' });
+    expect(handleModelKey(key('Escape'))).toEqual({ kind: 'escape' });
+    expect(mget().sel).toEqual([]);
+    expect(mget().tool).toBe('select');
+
+    mset({
+      anim: { clips: [{ id: 'spin', name: 'Spin', length: 4, fps: 12, loop: true, tracks: [] }] },
+      clipId: 'spin', frame: 0, playing: false,
+    });
+    expect(handleModelKey(key('Enter'))).toEqual({ kind: 'playPause' });
+    expect(mget().playing).toBe(true);
+    expect(handleModelKey(key('Enter'))).toEqual({ kind: 'playPause' });
+    expect(mget().playing).toBe(false);
+
+    expect(handleModelKey(key('.'))).toEqual({ kind: 'frame', delta: 1 });
+    expect(mget().frame).toBe(1);
+    expect(handleModelKey(key('ArrowRight'))).toEqual({ kind: 'frame', delta: 1 });
+    expect(mget().frame).toBe(2);
+    expect(handleModelKey(key(','))).toEqual({ kind: 'frame', delta: -1 });
+    expect(mget().frame).toBe(1);
+    expect(handleModelKey(key('ArrowLeft'))).toEqual({ kind: 'frame', delta: -1 });
+    expect(mget().frame).toBe(0);
+  });
+
+  it('leaves state untouched for typing, dialog, modifier and global keys, and in read-only scenes', async () => {
+    served.set('models/cube.glb', { bytes: new Uint8Array(cubeGLB()) });
+    expect(await openModel('models/cube.glb')).toBe(true);
+    const nodes0 = mget().doc.nodes.length;
+    mset({ view: 'persp', grid: true, axes: true, wireframe: false, textures: true, tool: 'move', sel: [0], frame: 0, playing: false });
+
+    for (const ev of [
+      key('1', { typing: true }), key('g', { typing: true }), key('w', { dialogOpen: true }),
+      key('Delete', { dialogOpen: true }), key('d', { metaKey: true, typing: true }), key('Enter', { dialogOpen: true }),
+      key('1', { altKey: true }), key('d', { metaKey: true, altKey: true }),
+      key('z', { metaKey: true }), key('z', { metaKey: true, shiftKey: true }), key('s', { metaKey: true }),
+      key('j', { metaKey: true }), key('k', { metaKey: true }), key('g', { metaKey: true }), key('1', { metaKey: true }), key('2', { metaKey: true }), key('b', { metaKey: true }),
+      key('c', { metaKey: true }), key('x', { metaKey: true }), key('v', { metaKey: true }), key('a', { metaKey: true }),
+      key('Tab'), key('?'),
+    ]) expect(handleModelKey(ev)).toBeNull();
+
+    expect(mget()).toMatchObject({ view: 'persp', grid: true, axes: true, wireframe: false, textures: true, tool: 'move', sel: [0], frame: 0, playing: false });
+    expect(mget().doc.nodes.length).toBe(nodes0);
+
+    mset({ format: 'scene3d', view: 'persp', grid: true, tool: 'select', sel: [0] });
+    expect(handleModelKey(key('2', { readOnly: true }))).toEqual({ kind: 'view', view: 'right' });
+    expect(mget().view).toBe('right');
+    expect(handleModelKey(key('g', { readOnly: true }))).toEqual({ kind: 'toggle', prop: 'grid' });
+    expect(mget().grid).toBe(false);
+    expect(handleModelKey(key('w', { readOnly: true }))).toBeNull();
+    expect(handleModelKey(key('Delete', { readOnly: true }))).toBeNull();
+    expect(handleModelKey(key('d', { metaKey: true, readOnly: true }))).toBeNull();
+    expect(mget()).toMatchObject({ tool: 'select', sel: [0] });
   });
 });

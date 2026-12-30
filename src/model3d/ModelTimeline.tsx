@@ -29,16 +29,16 @@ export default function ModelTimeline() {
         {clips.map((c) => <option key={c.id} value={c.id}>{c.name || c.id}</option>)}
         <option value="">Rest pose</option>
       </select>
-      <button className="ib" onClick={() => setPlaying(!playing)} disabled={!clip} title={playing ? 'Pause clip' : 'Play clip'} aria-label={playing ? 'Pause clip' : 'Play clip'}>
+      <button className="ib" onClick={() => setPlaying(!playing)} disabled={!clip} title={playing ? 'Pause clip (Enter)' : 'Play clip (Enter)'} aria-label={playing ? 'Pause clip' : 'Play clip'}>
         {playing ? <I.pauseFill size={13} /> : <I.playFill size={13} />}
       </button>
       <input
         className="model-scrub" type="range" min={0} max={maxFrame} step={1}
         value={Math.min(frame, maxFrame)} onChange={(e) => setFrame(Number(e.target.value))}
-        disabled={!clip} aria-label="Clip frame"
+        disabled={!clip} aria-label="Clip frame" title="Clip frame (← / → or , / .)"
       />
       <span className="mono model-frame">{clip ? `${frame} / ${length}` : 'rest'}{clip?.loop ? ' · loop' : ''}</span>
-      <button className="ib" onClick={modelExportDialog} disabled={!clip} title={clip ? 'Render the active clip…' : 'Select a clip to render'} aria-label="Render the active clip"><I.export size={13} /></button>
+      <button className="ib" onClick={modelExportDialog} disabled={!clip} title={clip ? 'Render the active clip… (⇧⌘E)' : 'Select a clip to render'} aria-label="Render the active clip"><I.export size={13} /></button>
     </div>
   );
 }

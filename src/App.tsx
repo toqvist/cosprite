@@ -23,7 +23,8 @@ import { VectorToolbar, VectorInspector, RigBar, exportVectorDialog } from './ve
 import { useV, saveVector } from './vector/vstore';
 import ModelCanvas from './model3d/ModelCanvas';
 import ModelInspector from './model3d/ModelInspector';
-import { ModelToolbar } from './model3d/ModelToolbar';
+import { ModelToolbar, modelExportDialog } from './model3d/ModelToolbar';
+import { exportShortcutTarget, hasOpenDialog } from './model3d/keys';
 import ModelTimeline from './model3d/ModelTimeline';
 import { generateModelDialog } from './model3d/GenerateModel';
 import { useM, mget, saveModel } from './model3d/mstore';
@@ -88,7 +89,17 @@ export default function App() {
         (s.view === 'sprite' ? save() : s.view === 'vector' ? saveVector() : s.view === 'model' ? saveModel() : saveScene()).then(() => set({ toast: { text: 'Saved', id: Date.now() } }));
         return;
       }
-      if (mod && e.shiftKey && e.key.toLowerCase() === 'e') { e.preventDefault(); if (s.view === 'sprite') exportDialog(); if (s.view === 'vector') exportVectorDialog(); return; }
+      const exportTarget = exportShortcutTarget({
+        key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey,
+        typing: isTyping(e), dialogOpen: hasOpenDialog(), view: s.view,
+      });
+      if (exportTarget) {
+        e.preventDefault();
+        if (exportTarget === 'sprite') exportDialog();
+        else if (exportTarget === 'vector') exportVectorDialog();
+        else modelExportDialog();
+        return;
+      }
       if (e.key === 'Tab' && !mod) { e.preventDefault(); setHidden((h) => !h); return; }
       if (e.key === '?') { shortcutsDialog(); return; }
       if (s.view !== 'sprite' || !s.doc) return;

@@ -182,7 +182,9 @@ Layers are drawn bottom (first) to top (last). Keep palettes small and deliberat
   ]
 }
 \`\`\`
-\`x\`/\`y\` are the top-left of the sprite in viewport pixels; later objects draw on top.
+\`x\`/\`y\` are the top-left of the sprite in viewport pixels; later objects draw on top. A \`sprite\`
+path is relative to the project folder, and also resolves against the scene file's own folder and
+its parents, so a scene copied in from another project keeps finding its sprites.
 
 ## 3D models (\`.glb\`, \`.gltf\`, \`.obj\`, \`.fbx\`)
 3D assets are glTF 2.0 files: binary \`.glb\` (preferred) or \`.gltf\` JSON with an embedded

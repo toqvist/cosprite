@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, bytesToBase64, isMeshModelPath, isScene3dPath, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
 import { parseSprite, stringifySprite, fromHex, createSprite, createScene } from '../shared/spritefmt.js';
+import { resolveSceneSpritePath } from '../shared/scenepath.js';
 import type { SpriteDoc, Rect } from './lib/ops';
 import { withCel } from './lib/ops';
 import { sampleFilm, FILM_DISMISSED_KEY } from './lib/firstOpen';
@@ -194,10 +195,28 @@ export function setView(view: View) { set({ view }); saveLocal('view', view); }
 export function openImage(path: string | null) { set({ imagePath: path, view: 'image' }); saveLocal('view', 'image'); if (path) saveLocal('lastImage', path); }
 
 export async function loadSceneSprites(scene: SceneDoc, force?: string) {
-  const need = [...new Set(scene.objects.map((o) => o.sprite))].filter((p) => force === p || !get().spriteCache[p]);
-  await Promise.all(need.map(async (p) => {
-    try { const doc = parseSprite(await api.read(p)) as SpriteDoc; set((s) => ({ spriteCache: { ...s.spriteCache, [p]: doc } })); } catch {}
+  const refs = [...new Set(scene.objects.map((o) => o.sprite))];
+  const need = refs.map((ref) => ({ ref, path: sceneSpritePath(ref) }))
+    .filter(({ ref, path }) => force === ref || force === path || !get().spriteCache[path]);
+  await Promise.all(need.map(async ({ path }) => {
+    try { const doc = parseSprite(await api.read(path)) as SpriteDoc; set((s) => ({ spriteCache: { ...s.spriteCache, [path]: doc } })); } catch {}
   }));
+}
+
+// The workspace file set only changes with the tree reference; cache it for per-frame lookups.
+const treeFileSets = new WeakMap<TreeNode[], Set<string>>();
+function workspaceFileSet(tree: TreeNode[]): Set<string> {
+  let set = treeFileSets.get(tree);
+  if (!set) { set = new Set(flatten(tree).map((n) => n.path)); treeFileSets.set(tree, set); }
+  return set;
+}
+
+/**
+ * Workspace path for a scene object's `sprite` reference. Paths inside a scene are relative to the
+ * folder the scene was saved in, which can be a nested subfolder of the open workspace.
+ */
+export function sceneSpritePath(ref: string, scenePath: string | null = get().scenePath): string {
+  return resolveSceneSpritePath(scenePath || '', ref, workspaceFileSet(get().tree));
 }
 
 /** A file changed on disk (an agent, another app, or our own save). */

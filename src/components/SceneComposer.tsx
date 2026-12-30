@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { useStore, get, set, sceneCommit, openSprite, flatten } from '../store';
+import { useStore, get, set, sceneCommit, openSprite, flatten, sceneSpritePath } from '../store';
 import type { SceneObject, SceneDoc } from '../store';
 import type { SpriteDoc } from '../lib/ops';
 import { compositeFrame, tagFrames, frameAt, VIEWPORT_PRESETS, uid } from '../../shared/spritefmt.js';
@@ -94,7 +94,7 @@ export default function SceneComposer() {
       if (clip) { g.beginPath(); g.rect(ox, oy, vw, vh); g.clip(); }
       for (const o of sc.objects) {
         if (!o.visible) continue;
-        const d = s.spriteCache[o.sprite];
+        const d = s.spriteCache[sceneSpritePath(o.sprite, s.scenePath)];
         if (!d) { g.strokeStyle = '#ff453a'; g.strokeRect(ox + o.x * z, oy + o.y * z, 16 * z, 16 * z); continue; }
         const f = objFrame(o, d, t, s.scenePlaying);
         const fc = frameCanvas(d, f);
@@ -122,7 +122,7 @@ export default function SceneComposer() {
     const sel = sc.objects.filter((o) => s.sceneSel.includes(o.id));
     if (sel.length) {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const o of sel) { const b = bbox(o, s.spriteCache[o.sprite]); x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
+      for (const o of sel) { const b = bbox(o, s.spriteCache[sceneSpritePath(o.sprite, s.scenePath)]); x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
       const X = ox + x0 * z, Y = oy + y0 * z, Wd = (x1 - x0) * z, Hd = (y1 - y0) * z;
       g.strokeStyle = '#0C8CE9'; g.setLineDash([5, 4]); g.lineWidth = 1.2; g.strokeRect(X - 6.5, Y - 6.5, Wd + 13, Hd + 13); g.setLineDash([]);
       for (const [hx, hy] of [[0, 0], [.5, 0], [1, 0], [0, .5], [1, .5], [0, 1], [.5, 1], [1, 1]]) {
@@ -152,7 +152,7 @@ export default function SceneComposer() {
     for (let i = sc.objects.length - 1; i >= 0; i--) {
       const o = sc.objects[i];
       if (!o.visible) continue;
-      const d = s.spriteCache[o.sprite]; const b = bbox(o, d);
+      const d = s.spriteCache[sceneSpritePath(o.sprite, s.scenePath)]; const b = bbox(o, d);
       if (x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h) continue;
       if (!d) return o;
       let px = Math.floor((x - o.x) / o.scale), py = Math.floor((y - o.y) / o.scale);
@@ -198,7 +198,7 @@ export default function SceneComposer() {
       dr.mx = p.sx; dr.my = p.sy;
       const { z, ox, oy } = geom();
       const x0 = (Math.min(dr.sx, p.sx) - ox) / z, y0 = (Math.min(dr.sy, p.sy) - oy) / z, x1 = (Math.max(dr.sx, p.sx) - ox) / z, y1 = (Math.max(dr.sy, p.sy) - oy) / z;
-      const ids = s.scene.objects.filter((o) => { if (o.locked || !o.visible) return false; const b = bbox(o, s.spriteCache[o.sprite]); return b.x < x1 && b.x + b.w > x0 && b.y < y1 && b.y + b.h > y0; }).map((o) => o.id);
+      const ids = s.scene.objects.filter((o) => { if (o.locked || !o.visible) return false; const b = bbox(o, s.spriteCache[sceneSpritePath(o.sprite, s.scenePath)]); return b.x < x1 && b.x + b.w > x0 && b.y < y1 && b.y + b.h > y0; }).map((o) => o.id);
       set({ sceneSel: ids });
       return;
     }
@@ -232,7 +232,7 @@ export default function SceneComposer() {
     if (!path) return;
     e.preventDefault();
     const p = toScene(e);
-    const d = get().spriteCache[path];
+    const d = get().spriteCache[sceneSpritePath(path)];
     addSpriteToScene(path, Math.round(p.x - (d?.width || 16) / 2), Math.round(p.y - (d?.height || 16) / 2));
   };
 
@@ -263,14 +263,14 @@ export default function SceneComposer() {
   return (
     <canvas ref={ref} className="main" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onWheel={onWheel}
       onDragOver={(e) => { if (e.dataTransfer.types.includes('application/x-sprite')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } }} onDrop={onDrop}
-      onDoubleClick={(e) => { const p = toScene(e); const o = hit(p.x, p.y); if (o) openSprite(o.sprite); }}
+      onDoubleClick={(e) => { const p = toScene(e); const o = hit(p.x, p.y); if (o) openSprite(sceneSpritePath(o.sprite)); }}
       onContextMenu={(e) => {
         e.preventDefault();
         const p = toScene(e); const o = hit(p.x, p.y);
         if (o && !get().sceneSel.includes(o.id)) set({ sceneSel: [o.id] });
         if (!get().sceneSel.length) return;
         openMenu(e, [
-          { label: 'Edit sprite', onClick: () => o && openSprite(o.sprite) },
+          { label: 'Edit sprite', onClick: () => o && openSprite(sceneSpritePath(o.sprite)) },
           { label: 'Duplicate', sc: '⌘D', onClick: duplicateSel },
           { label: 'Bring to front', onClick: () => reorder('front') }, { label: 'Send to back', onClick: () => reorder('back') },
           { label: 'Flip horizontally', onClick: () => patchSel((x) => ({ flipX: !x.flipX })) },
@@ -365,13 +365,14 @@ export function SceneBottomBar() {
 
 export function SceneInspector({ style }: { style?: React.CSSProperties }) {
   const scene = useStore((s) => s.scene);
+  const scenePath = useStore((s) => s.scenePath);
   const sel = useStore((s) => s.sceneSel);
   const cache = useStore((s) => s.spriteCache);
   const tree = useStore((s) => s.tree);
   if (!scene) return null;
   const selected = scene.objects.filter((o) => sel.includes(o.id));
   const o = selected.length === 1 ? selected[0] : null;
-  const d = o ? cache[o.sprite] : null;
+  const d = o ? cache[sceneSpritePath(o.sprite, scenePath)] : null;
   const upd = (patch: Partial<SceneDoc>) => sceneCommit({ ...scene, ...patch });
   const sprites = flatten(tree).filter((n) => n.kind === 'sprite');
   return (
@@ -381,9 +382,9 @@ export function SceneInspector({ style }: { style?: React.CSSProperties }) {
       <div className="scroll">
         {o ? (
           <div className="section">
-            <div className="section-t">Object<span className="grow" /><button className="btn ghost" style={{ height: 22, fontSize: 11 }} onClick={() => openSprite(o.sprite)}>Edit sprite</button></div>
+            <div className="section-t">Object<span className="grow" /><button className="btn ghost" style={{ height: 22, fontSize: 11 }} onClick={() => openSprite(sceneSpritePath(o.sprite, scenePath))}>Edit sprite</button></div>
             <div className="row"><label>Name</label><div className="field"><input value={o.name} onChange={(e) => patchSel(() => ({ name: e.target.value }))} /></div></div>
-            <div className="row"><label>Sprite</label><div className="field"><select value={o.sprite} onChange={(e) => { patchSel(() => ({ sprite: e.target.value })); import('../store').then((m) => m.loadSceneSprites(get().scene!)); }}>
+            <div className="row"><label>Sprite</label><div className="field"><select value={sceneSpritePath(o.sprite, scenePath)} onChange={(e) => { patchSel(() => ({ sprite: e.target.value })); import('../store').then((m) => m.loadSceneSprites(get().scene!)); }}>
               {sprites.map((n) => <option key={n.path} value={n.path}>{n.path.replace(/\.sprite\.json$/, '')}</option>)}</select></div></div>
             <div className="row"><label>Position</label><NumField k="X" value={o.x} onCommit={(x) => patchSel(() => ({ x }))} /><NumField k="Y" value={o.y} onCommit={(y) => patchSel(() => ({ y }))} /></div>
             <div className="row"><label>Scale</label>

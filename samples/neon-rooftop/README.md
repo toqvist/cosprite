@@ -17,7 +17,7 @@ in a small corner player when this sample opens, until you dismiss it.
 | `effects/` | Clash burst, skid dust, fire wave, wall blast, wall-run dust, slash combo, smoke vanish, ground slam, reappear sparks, dash slash, ember dissolve, lightning, and seamless rain (far, near, splashes) |
 | `backgrounds/` | Parallax layers: sky, far city, mid city with neon, rain haze, near buildings, wet roof, foreground rail. Each layer's `meta.parallax` is the scroll factor used in the film |
 | `scenes/` | `01-rooftop-duel` and `02-ledge-opening` (320x180, 16:9), plus galleries of every ninja move, knight move and effect (640x360) |
-| `models/` | 3D demo of the rooftop: `ninja.glb`, the rooftop pieces (`roof.glb`, `railing.glb`, `building-near.glb`, `tower*.glb`, `sky.glb`, `greatsword.glb`), the `neon-rooftop-3d.scene3d.json` prefab and `neon-rooftop-3d.glb`, the whole scene merged into one viewable model |
+| `models/` | 3D demo of the rooftop: `ninja.glb`, the rooftop pieces (`roof.glb`, `railing.glb`, `building-near.glb`, `tower*.glb`, `sky.glb`, `greatsword.glb`), the `neon-rooftop-3d.scene3d.json` prefab and `neon-rooftop-3d.glb`; plus the ledge-opening 3D scene: `ledge-opening-3d.scene3d.json` and `ledge-opening-3d.glb`, built from the 14 new `ledge-*.glb` low-poly models and the three existing `tower*.glb` models |
 | `audio/` | Music, rain ambience and 7 sound effects |
 | `fonts/` | `rooftop-3x5`: an original 3x5 pixel font as BMFont (`.fnt` + `.png`) and `.bdf` |
 | `palettes/` | The film's palette (`.gpl`, `.hex`) and the ninja's own |
@@ -31,4 +31,5 @@ in a small corner player when this sample opens, until you dismiss it.
 - Characters face right; flip them to face left.
 - The characters, backgrounds and effects were drawn in code; the sound and music were generated with ElevenLabs.
 - The 3D ninja (`models/ninja.glb`) was generated in Tripo from a text prompt and converted to flat palette materials; the other 3D rooftop pieces were built in code.
+- The `ledge-opening-3d` scene is the static 3D counterpart of `scenes/02-ledge-opening.scene.json`: 21 instances over 17 models (14 new `ledge-*.glb` models plus the three reused `tower*.glb` files), laid out at 16 px/m on the 320x180 frame (20 m x 11.25 m view) with one global scale and a locked 39-colour flat palette. It follows the Path A low-resolution 3D plate style (one 320x180 flat-shaded render snapped to the palette with a 1 px outline) and uses no image textures.
 - Licensed with the app (MIT).

@@ -1,7 +1,8 @@
 // Pure key mapping and the state actions for the 3D viewport, kept apart from the DOM handler
 // so tests can check every binding and guard without a browser.
 import {
-  mget, mset, modelSetTool, modelDuplicateSelection, modelDeleteSelection, setPlaying, setFrame,
+  mget, mset, modelSetTool, modelDuplicateSelection, modelDeleteSelection, modelDuplicateSelectedFaces,
+  modelDeleteSelectedFaces, setPlaying, setFrame,
 } from './mstore';
 import type { ModelTool, ModelView } from './mstore';
 
@@ -39,9 +40,9 @@ export const MODEL_SHORTCUT_HELP: readonly [string, string][] = [
   ['F', 'Fit to view'],
   ['Enter', 'Play / pause clip'],
   [', / . or ← / →', 'Previous / next frame'],
-  ['D / ⌘D', 'Duplicate selected node'],
-  ['Delete / Backspace', 'Delete selected node'],
-  ['Esc', 'Deselect and return to Select'],
+  ['D / ⌘D', 'Duplicate selected node or faces'],
+  ['Delete / Backspace', 'Delete selected node or faces'],
+  ['Esc', 'Clear selection or return to Select'],
   ['⇧⌘E', 'Export model'],
   ['⌘Z / ⇧⌘Z', 'Undo / redo'],
   ['⌘S', 'Save'],
@@ -106,10 +107,19 @@ export function applyModelShortcut(action: ModelShortcut): void {
       setFrame(s.frame + action.delta);
       break;
     }
-    case 'tool': modelSetTool(action.tool); break;
-    case 'duplicate': modelDuplicateSelection(); break;
-    case 'delete': modelDeleteSelection(); break;
-    case 'escape': mset({ sel: [], tool: 'select' }); break;
+    case 'tool': if (mget().editMode !== 'mesh') modelSetTool(action.tool); break;
+    case 'duplicate':
+      if (mget().editMode === 'mesh') modelDuplicateSelectedFaces();
+      else modelDuplicateSelection();
+      break;
+    case 'delete':
+      if (mget().editMode === 'mesh') modelDeleteSelectedFaces();
+      else modelDeleteSelection();
+      break;
+    case 'escape':
+      if (mget().editMode === 'mesh') mset({ meshFaceSel: [], meshVertexSel: [] });
+      else mset({ sel: [], tool: 'select' });
+      break;
   }
 }
 

@@ -10,6 +10,7 @@ import {
   loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh,
   addPrimitiveNode, duplicateNode, deleteNodes, applyWorldTransform,
   setMaterial, addMaterialForNode, setMaterialBaseColorTexture, resolveModelUri, relativeModelUri,
+  moveVertices, deleteFaces, duplicateFaces, mirrorFaces, transformUVs, offsetUVs, scaleUVs, rotateUVs,
 } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { loadMeshFromFile, loadMeshFromFileAsync, writeMeshToFile } from '../shared/mesh/io.js';
@@ -760,6 +761,224 @@ describe('mesh authoring mutations', () => {
     expect(validateMesh(round).errors).toEqual([]);
     expect(() => applyWorldTransform(cube, [0], [1, 2, 3])).toThrow(/matrix/);
     expect(applyWorldTransform(cube, [], trsMatrix([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]))).toBe(cube);
+  });
+});
+
+describe('mesh and UV editing', () => {
+  const target = { nodeIndex: 0, primitiveIndex: 0 };
+  const fromDoc = (input) => ({ bin: input.bin, buffers: [input.bin] });
+  const reload = (result) => loadMesh(serializeMesh(result.doc, { format: 'glb', bin: result.bin }));
+  const expectUnitNormals = (prim) => {
+    expect(prim.normals).toBeTruthy();
+    for (let i = 0; i < prim.normals.length; i += 3) {
+      expect(Math.hypot(prim.normals[i], prim.normals[i + 1], prim.normals[i + 2])).toBeCloseTo(1, 5);
+    }
+  };
+
+  it('moves selected vertices, updates bounds, normals and leaves the source untouched', () => {
+    const source = cubeDoc();
+    const originalAccessorCount = source.json.accessors.length;
+    const moved = moveVertices(source, target, Array.from({ length: 24 }, (_, i) => i), [1, 2, 3], fromDoc(source));
+    expect(source.json.accessors.length).toBe(originalAccessorCount);
+    expect(source.json.meshes[0].primitives[0].attributes.POSITION).toBe(0);
+    const model = reload(moved);
+    expect(model.bounds.min).toEqual([0.5, 2, 2.5]);
+    expect(model.bounds.max).toEqual([1.5, 3, 3.5]);
+    const prim = model.primitives[0];
+    expectUnitNormals(prim);
+    const validation = validateMesh(model);
+    expect(validation.errors).toEqual([]);
+    expect(validation.warnings.map((w) => w.code)).toEqual(['pivot-offset']);
+    const accessor = moved.doc.accessors[moved.doc.meshes[0].primitives[0].attributes.POSITION];
+    expect(accessor.min).toEqual([0.5, 2, 2.5]);
+    expect(accessor.max).toEqual([1.5, 3, 3.5]);
+  });
+
+  it('recomputes normals when a single vertex moves and keeps them unit length', () => {
+    const source = cubeDoc();
+    // Vertex 16 is a top-face corner; moving it tilts both top triangles.
+    const moved = moveVertices(source, target, [16], [0, 1, 0], fromDoc(source));
+    const model = reload(moved);
+    const prim = model.primitives[0];
+    expectUnitNormals(prim);
+    expect(prim.positions[16 * 3 + 1]).toBeCloseTo(2, 6);
+    const topNormals = [16, 17, 18, 19].map((v) => [prim.normals[v * 3], prim.normals[v * 3 + 1], prim.normals[v * 3 + 2]]);
+    expect(topNormals.some((n) => Math.abs(n[2]) > 0.05 || Math.abs(n[0]) > 0.05)).toBe(true);
+    expect(validateMesh(model).errors).toEqual([]);
+  });
+
+  it('deletes selected faces and compacts vertices, indices, normals and UVs consistently', () => {
+    const source = cubeDoc();
+    const deleted = deleteFaces(source, target, [0, 1], fromDoc(source));
+    const model = reload(deleted);
+    expect(model.stats.triangles).toBe(10);
+    expect(model.stats.vertices).toBe(20);
+    const prim = model.primitives[0];
+    expect(prim.indices.length).toBe(30);
+    expect(prim.uvs.length).toBe(40);
+    expect(prim.normals.length).toBe(60);
+    for (const i of prim.indices) expect(i).toBeLessThan(20);
+    expect(model.bounds.size).toEqual([1, 1, 1]);
+    expectUnitNormals(prim);
+    const validation = validateMesh(model);
+    expect(validation.errors).toEqual([]);
+    expect(validation.warnings.map((w) => w.code)).toContain('boundary-edge');
+  });
+
+  it('duplicates selected faces with an offset and validates overlapping copies as non-manifold', () => {
+    const source = cubeDoc();
+    const copied = duplicateFaces(source, target, [0, 1], { offset: [0, 0, 1], ...fromDoc(source) });
+    expect(copied.faceIndices).toEqual([12, 13]);
+    expect(copied.vertexIndices).toEqual([24, 25, 26, 27]);
+    const model = reload(copied);
+    expect(model.stats.triangles).toBe(14);
+    expect(model.stats.vertices).toBe(28);
+    expect(model.bounds.max[2]).toBeCloseTo(1.5, 6);
+    const prim = model.primitives[0];
+    expectUnitNormals(prim);
+    expect(Array.from(model.primitives[0].normals.slice(24 * 3, 25 * 3))).toEqual([0, 0, 1]);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    // Duplicating in place leaves coincident faces: validation must flag the shared edges.
+    const overlap = duplicateFaces(source, target, [0, 1], fromDoc(source));
+    const overlapModel = reload(overlap);
+    expect(overlapModel.stats.triangles).toBe(14);
+    expect(validateMesh(overlapModel).errors.map((e) => e.code)).toContain('non-manifold-edge');
+  });
+
+  it('mirrors selected faces across a plane with flipped winding and normals', () => {
+    const source = cubeDoc();
+    // Face 4/5 is the +X side; mirroring across x = 1 moves it to x = 1.5.
+    const mirrored = mirrorFaces(source, target, [4, 5], { axis: 'x', plane: 1, ...fromDoc(source) });
+    expect(mirrored.faceIndices).toEqual([12, 13]);
+    expect(mirrored.vertexIndices).toEqual([24, 25, 26, 27]);
+    const model = reload(mirrored);
+    expect(model.stats.triangles).toBe(14);
+    expect(model.stats.vertices).toBe(28);
+    expect(model.bounds.max[0]).toBeCloseTo(1.5, 6);
+    const prim = model.primitives[0];
+    expectUnitNormals(prim);
+    for (const v of [24, 25, 26, 27]) {
+      expect([prim.normals[v * 3], prim.normals[v * 3 + 1], prim.normals[v * 3 + 2]]).toEqual([-1, 0, 0]);
+      expect(prim.positions[v * 3]).toBeCloseTo(1.5, 6);
+    }
+    // The appended triangles keep outward winding: their geometric normal points to -X.
+    const face = Array.from(prim.indices.slice(12 * 3, 13 * 3));
+    const p = (v) => [prim.positions[v * 3], prim.positions[v * 3 + 1], prim.positions[v * 3 + 2]];
+    const [a, b, c] = face.map(p);
+    const cross = [
+      (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
+      (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]),
+      (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+    ];
+    expect(cross[0]).toBeLessThan(0);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const inPlace = mirrorFaces(source, target, [4, 5], { axis: 'x', plane: 1, keepOriginal: false, ...fromDoc(source) });
+    const flipped = reload(inPlace);
+    expect(flipped.stats.triangles).toBe(12);
+    expect(flipped.stats.vertices).toBe(24);
+    expect(flipped.bounds.max[0]).toBeCloseTo(1.5, 6);
+    expectUnitNormals(flipped.primitives[0]);
+  });
+
+  it('offsets, scales and rotates UVs of selected faces only', () => {
+    const source = cubeDoc();
+    const shifted = offsetUVs(source, target, [0, 1], [0.25, -0.5], fromDoc(source));
+    let model = reload(shifted);
+    expect(model.stats.vertices).toBe(24);
+    expect(Array.from(model.primitives[0].uvs.slice(0, 8)).map((v) => Number(v.toFixed(5)))).toEqual([0.25, -0.5, 1.25, -0.5, 1.25, 0.5, 0.25, 0.5]);
+    // Unselected faces keep their original UVs.
+    expect(Array.from(model.primitives[0].uvs.slice(8, 16)).map((v) => Number(v.toFixed(5)))).toEqual([0, 0, 1, 0, 1, 1, 0, 1]);
+    expect(validateMesh(model).warnings.map((w) => w.code)).toContain('uv-out-of-range');
+
+    const scaled = scaleUVs(source, target, [0, 1], [0.5, 0.5], fromDoc(source));
+    model = reload(scaled);
+    expect(Array.from(model.primitives[0].uvs.slice(0, 8)).map((v) => Number(v.toFixed(5)))).toEqual([0.25, 0.25, 0.75, 0.25, 0.75, 0.75, 0.25, 0.75]);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const round5 = (v) => { const r = Number(v.toFixed(5)); return Object.is(r, -0) ? 0 : r; };
+    const rotated = rotateUVs(source, target, [0, 1], 90, fromDoc(source));
+    model = reload(rotated);
+    expect(Array.from(model.primitives[0].uvs.slice(0, 8)).map(round5)).toEqual([1, 0, 1, 1, 0, 1, 0, 0]);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const combined = transformUVs(source, target, [0, 1], { offset: [0.1, 0], scale: 0.5, rotate: 180, pivot: [0.5, 0.5] }, fromDoc(source));
+    const comboModel = reload(combined);
+    expect(Array.from(comboModel.primitives[0].uvs.slice(0, 8)).map(round5)).toEqual([0.85, 0.75, 0.35, 0.75, 0.35, 0.25, 0.85, 0.25]);
+  });
+
+  it('splits shared vertices when editing UVs of one triangle so unselected faces keep their UVs', () => {
+    const source = cubeDoc();
+    // Triangle 0 shares vertices 0 and 2 with unselected triangle 1.
+    const edited = scaleUVs(source, target, [0], 0.5, fromDoc(source));
+    const model = reload(edited);
+    expect(model.stats.vertices).toBe(26);
+    const prim = model.primitives[0];
+    const faceUv = (face) => Array.from(prim.indices.slice(face * 3, face * 3 + 3)).flatMap((v) => [prim.uvs[v * 2], prim.uvs[v * 2 + 1]]).map((v) => Number(v.toFixed(5)));
+    // Triangle 1 keeps its original three UV corners.
+    expect(faceUv(1)).toEqual([0, 0, 1, 1, 0, 1]);
+    const original = [0, 0, 1, 0, 1, 1];
+    const centroid = [2 / 3, 1 / 3];
+    const expected = original.map((v, i) => Number((centroid[i % 2] + (v - centroid[i % 2]) * 0.5).toFixed(5)));
+    expect(faceUv(0)).toEqual(expected);
+    expectUnitNormals(prim);
+    expect(validateMesh(model).errors).toEqual([]);
+  });
+
+  it('rejects invalid indices, targets, transforms and missing UVs without changing the source', () => {
+    const source = cubeDoc();
+    const opts = fromDoc(source);
+    const jsonBefore = JSON.stringify(source.json);
+    for (const fn of [
+      () => moveVertices(source, target, [24], [1, 0, 0], opts),
+      () => moveVertices(source, target, [-1], [1, 0, 0], opts),
+      () => moveVertices(source, target, [1.5], [1, 0, 0], opts),
+      () => deleteFaces(source, target, [12], opts),
+      () => duplicateFaces(source, target, [-2], opts),
+      () => mirrorFaces(source, target, [99], opts),
+      () => offsetUVs(source, target, [24], [0, 0], opts),
+      () => scaleUVs(source, target, [12], [0.5, 0.5], opts),
+      () => rotateUVs(source, target, [0], Number.NaN, opts),
+      () => moveVertices(source, target, [0], [Number.NaN, 0, 0], opts),
+      () => mirrorFaces(source, target, [0], { axis: 'w', ...opts }),
+      () => moveVertices(source, { nodeIndex: 9, primitiveIndex: 0 }, [0], [1, 0, 0], opts),
+      () => moveVertices(source, { nodeIndex: 0, primitiveIndex: 2 }, [0], [1, 0, 0], opts),
+    ]) {
+      expect(fn).toThrow(MeshError);
+    }
+    const codes = [
+      (() => { try { moveVertices(source, target, [24], [1, 0, 0], opts); } catch (e) { return e.code; } })(),
+      (() => { try { deleteFaces(source, target, [12], opts); } catch (e) { return e.code; } })(),
+      (() => { try { mirrorFaces(source, target, [0], { axis: 'w', ...opts }); } catch (e) { return e.code; } })(),
+      (() => { try { moveVertices(source, { nodeIndex: 9, primitiveIndex: 0 }, [0], [1, 0, 0], opts); } catch (e) { return e.code; } })(),
+      (() => { try { moveVertices(source, { nodeIndex: 0, primitiveIndex: 2 }, [0], [1, 0, 0], opts); } catch (e) { return e.code; } })(),
+    ];
+    expect(codes).toEqual(['bad-index', 'bad-index', 'bad-axis', 'bad-node', 'bad-primitive']);
+    expect(JSON.stringify(source.json)).toBe(jsonBefore);
+
+    const noUv = cubeDoc({ uvs: false });
+    expect(() => offsetUVs(noUv, target, [0], [0.1, 0], fromDoc(noUv))).toThrow(/TEXCOORD_0/);
+    try { offsetUVs(noUv, target, [0], [0.1, 0], fromDoc(noUv)); } catch (e) { expect(e.code).toBe('missing-uvs'); }
+  });
+
+  it('reports degenerate triangles after moving vertices and round-trips external buffers', () => {
+    const source = cubeDoc();
+    // Move vertex 0 onto vertex 1: triangle 0 collapses to zero area.
+    const collapsed = moveVertices(source, target, [0], [1, 0, 0], fromDoc(source));
+    const model = reload(collapsed);
+    expect(validateMesh(model).errors.map((e) => e.code)).toContain('degenerate-triangle');
+
+    const { gltf, bin } = cubeExternalGLTF();
+    const doc = JSON.parse(gltf);
+    const edited = offsetUVs(doc, target, [0, 1], [0.2, 0], { buffers: [new Uint8Array(bin)] });
+    expect(edited.doc.buffers[0].uri).toBe('cube.bin');
+    expect(edited.buffers[0].byteLength).toBeGreaterThan(bin.byteLength);
+    expect(doc.buffers[0].byteLength).toBe(bin.byteLength);
+    const reloaded = loadMesh(edited.doc, { buffers: edited.buffers });
+    expect(reloaded.primitives[0].uvs[0]).toBeCloseTo(0.2, 5);
+    expect(reloaded.stats.triangles).toBe(12);
+    expect(validateMesh(reloaded).errors).toEqual([]);
   });
 });
 

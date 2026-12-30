@@ -132,6 +132,26 @@ export function findClip(anim, ref) {
   return (anim?.clips || []).find((c) => c.id === ref || c.name === ref) || null;
 }
 
+/** Effective clip rate in frames per second: clip override, then anim default, then 24. */
+export function clipFps(clip, anim = null) {
+  const fps = clip?.fps ?? anim?.fps ?? 24;
+  return isNum(fps) && fps > 0 ? fps : 24;
+}
+
+/** Integer frames baked for a clip: 0 through the clip length inclusive. */
+export function clipBakeFrames(clip) {
+  const length = Math.max(1, Math.round(Number(clip?.length) || 0));
+  const frames = [];
+  for (let f = 0; f <= length; f++) frames.push(f);
+  return frames;
+}
+
+/** Deterministic export timestamps in seconds for a clip's baked frames. */
+export function clipTimes(clip, fps = clipFps(clip)) {
+  const rate = isNum(fps) && fps > 0 ? fps : 24;
+  return clipBakeFrames(clip).map((f) => f / rate);
+}
+
 /** Clip time for playhead frame f: loops wrap, non-loop clips clamp, step quantises. */
 export function clipFrame(clip, f) {
   const len = clip?.length || 1;

@@ -140,6 +140,44 @@ export function stringifyGLTF(json) {
   return JSON.stringify(json, null, 2) + '\n';
 }
 
+/** Round a byte offset up to the 4-byte alignment glTF requires for accessor data. */
+export function align4(n) {
+  return (n + 3) & ~3;
+}
+
+/**
+ * Append a typed array as a new accessor in buffer 0 of `doc` and grow `buffers[0]` in place.
+ * The caller passes a cloned document and a mutable buffer list; returns the new accessor index.
+ * `extra` may carry `target`, `min`, `max` and `name`.
+ */
+export function appendAccessor(doc, buffers, typed, type, componentType, extra = {}) {
+  const comps = TYPE_COUNT[type];
+  if (!comps) throw new MeshError('bad-accessor', `unknown accessor type ${type}`);
+  if (typed.length % comps !== 0) throw new MeshError('bad-accessor', `typed array length ${typed.length} is not a multiple of ${comps}`);
+  if (!Array.isArray(doc.buffers) || !doc.buffers.length) doc.buffers = [{ byteLength: 0 }];
+  if (doc.buffers.length > 1) throw new MeshError('multi-buffer', 'appendAccessor supports a single glTF buffer');
+  const prev = buffers[0] ? toBytes(buffers[0]) : new Uint8Array(0);
+  const bytes = toBytes(typed);
+  const start = align4(prev.byteLength);
+  const next = new Uint8Array(start + bytes.byteLength);
+  next.set(prev, 0);
+  next.set(bytes, start);
+  buffers[0] = next;
+  doc.buffers[0].byteLength = next.byteLength;
+  doc.bufferViews ||= [];
+  const bufferView = doc.bufferViews.length;
+  const bv = { buffer: 0, byteOffset: start, byteLength: bytes.byteLength };
+  if (extra.target) bv.target = extra.target;
+  doc.bufferViews.push(bv);
+  doc.accessors ||= [];
+  const accessor = { bufferView, componentType, count: typed.length / comps, type };
+  if (extra.name) accessor.name = String(extra.name);
+  if (extra.min) accessor.min = extra.min;
+  if (extra.max) accessor.max = extra.max;
+  doc.accessors.push(accessor);
+  return doc.accessors.length - 1;
+}
+
 function decodeDataUri(uri) {
   const comma = uri.indexOf(',');
   if (comma < 0) throw new MeshError('bad-buffer', 'malformed data URI in buffer');

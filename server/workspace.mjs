@@ -236,12 +236,16 @@ node "${rig3dCli}" analyze <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.js
 node "${rig3dCli}" render  <model.glb|gltf> [out.png] [--rig rig3d.json] [--anim anim3d.json]
                            [--clip ID] [--frame N|--sheets|--turntable N] [--size S]
                            [--texture|--no-texture]
+node "${rig3dCli}" export  <model.glb|gltf> <out.glb> [--rig rig3d.json] [--anim anim3d.json]
+                           [--clip ID]... [--json]
 \`\`\`
 Ops are atomic: a failing op changes no file. Use \`autoRig\` with landmarks or \`addJoint\`/\`bindJoint\`
 to build a skeleton, \`addIK\` for two-bone IK, \`addClip\`/\`setKey\` for animation, and \`bake\` to
 sample IK into keys. \`analyze\` reports skeleton validity, unweighted vertices, weight sums, pops,
-root motion, foot slide and loop seams. The \`rig3d-build\` and \`rig3d-animate\` skills explain the
-workflows.
+root motion, foot slide and loop seams. \`export\` bakes selected clips (all by default) through the
+evaluator into glTF 2.0 animations for glTF viewers, preserving the mesh, skin, materials, textures
+and node structure; a rig and at least one clip are required, and static exports are unchanged.
+The \`rig3d-build\` and \`rig3d-animate\` skills explain the workflows.
 
 ## 3D prefabs and export (\`.scene3d.json\`)
 A prefab or scene is a \`*.scene3d.json\` file (\`cosprite/scene3d@1\`) that places model instances

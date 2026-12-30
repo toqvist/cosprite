@@ -8,6 +8,7 @@ import {
   sceneAddModel, sceneDuplicateSelection, sceneRemoveSelection,
   type ModelTool, type ModelView, type PrimitiveKind,
 } from './mstore';
+import { R3X } from './lib';
 import { I } from '../components/Icons';
 import { showDialog, openMenu } from '../components/Menu';
 import { set as setApp, useStore, flatten } from '../store';
@@ -175,8 +176,14 @@ export function modelExportDialog() {
 function ModelExportDialog({ path, close }: { path: string; close: () => void }) {
   const [busy, setBusy] = useState(false);
   const [format, setFormat] = useState<'gif' | 'mp4' | 'frames'>('gif');
+  const rig = useM((s) => s.rig);
   const anim = useM((s) => s.anim);
   const clipId = useM((s) => s.clipId);
+  const clips = ((anim?.clips || []) as any[]);
+  const canAnimate = !!(rig && clips.length);
+  const defaultClip = clipId && clips.some((c) => c.id === clipId) ? clipId : (clips[0]?.id || '');
+  const [clipChoice, setClipChoice] = useState(defaultClip);
+  const chosenClip = clipChoice === '__all__' || clips.some((c) => c.id === clipChoice) ? clipChoice : defaultClip;
   const name = path.split('/').pop() || 'model';
   const isScene = isScene3dPath(path);
   const base = name.replace(isScene ? /\.scene3d\.json$/i : /\.(glb|gltf|obj|fbx)$/i, '');
@@ -203,6 +210,21 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       close();
     } catch (e) { mtoast('Export failed: ' + (e as Error).message); setBusy(false); }
+  };
+  const downloadAnimated = async () => {
+    setBusy(true);
+    try {
+      const s = mget();
+      if (!s.doc || !s.rig || !s.anim) throw new Error('no rig or clips loaded');
+      const opts = chosenClip === '__all__' ? {} : { clips: [chosenClip] };
+      const res = R3X.exportAnimatedGlb({ doc: s.doc, bin: s.bin, buffers: s.buffers }, s.rig, s.anim, opts);
+      const blob = new Blob([res.glb as Uint8Array], { type: 'model/gltf-binary' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = base + '.animated.glb'; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      close();
+    } catch (e) { mtoast('Animated export failed: ' + (e as Error).message); setBusy(false); }
   };
   return (
     <div>
@@ -232,21 +254,26 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
                 </div>
               </div>
               <p className="faint">Render <span className="mono">{clip.name || clip.id}</span> with the shared evaluator (GIF needs no ffmpeg; MP4 needs ffmpeg): <span className="mono">{command}</span></p>
-              <div className="actions">
-                <button className="btn ghost" onClick={() => copy()}>Copy render command</button>
-                <button className="btn ghost" onClick={close}>Cancel</button>
-                <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
-              </div>
             </>
           ) : (
-            <>
-              <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>
-              <div className="actions">
-                <button className="btn ghost" onClick={close}>Cancel</button>
-                <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
-              </div>
-            </>
+            <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>
           )}
+          {canAnimate && <>
+            <div className="row">
+              <label htmlFor="model-export-clip">Animated GLB clip</label>
+              <select id="model-export-clip" className="model-clip" value={chosenClip} onChange={(e) => setClipChoice(e.target.value)}>
+                {clips.length > 1 && <option value="__all__">All clips ({clips.length})</option>}
+                {clips.map((c) => <option key={c.id} value={c.id}>{c.name || c.id}</option>)}
+              </select>
+            </div>
+            <p className="faint">Animated GLB bakes {chosenClip === '__all__' ? 'every clip' : 'the chosen clip'} into glTF animations with the rig, skin and textures intact.</p>
+          </>}
+          <div className="actions">
+            {clip && <button className="btn ghost" onClick={() => copy()}>Copy render command</button>}
+            <button className="btn ghost" onClick={close}>Cancel</button>
+            {canAnimate && <button className="btn" disabled={busy} onClick={downloadAnimated}>{busy ? 'Preparing…' : 'Download animated GLB'}</button>}
+            <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
+          </div>
         </>
       )}
     </div>

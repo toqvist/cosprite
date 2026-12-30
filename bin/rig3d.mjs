@@ -3,8 +3,8 @@
 // Skeleton and clips live in sidecars next to the model: <model>.rig3d.json and <model>.anim3d.json.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadMeshFromFile, writeMeshDocument } from '../shared/mesh/io.js';
-import { renderFourView, renderTurntable, renderSheet, VIEW_ORDER } from '../shared/mesh/render.js';
+import { loadMeshFromFile, writeMeshDocument, renderOutputKind, writeFrameSequence } from '../shared/mesh/io.js';
+import { renderFourView, renderTurntable, renderSheet, renderFrameSequence, VIEW_ORDER } from '../shared/mesh/render.js';
 import { parseRig3d, stringifyRig3d, validateRig3d, describeRig3d } from '../shared/rig3d/model.js';
 import { parseAnim3d, stringifyAnim3d, validateAnim3d, describeAnim3d, findClip, sampleClip } from '../shared/rig3d/clips.js';
 import { prepareRig3d, evaluatePose } from '../shared/rig3d/evaluate.js';
@@ -28,12 +28,17 @@ const help = `rig3d <command>
   apply   <model.glb|gltf> [--rig rig3d.json] [--anim anim3d.json] <ops.json|-> [--out out.glb] [--dry]
           run a list of ops atomically (see: rig3d ops); sidecars default to <model>.rig3d.json
           and <model>.anim3d.json next to the model
-  render  <model.glb|gltf> [out.png] --rig rig3d.json [--anim anim3d.json] [--clip ID] [--frame N]
+  render  <model.glb|gltf> [out.png|out.gif|out.mp4|out/] --rig rig3d.json [--anim anim3d.json]
+          [--clip ID] [--frame N | --from A --to B] [--fps F] [--view front|right|back|left]
           [--sheets [--every N] [--columns C]] [--turntable N]
           [--size S] [--views four|front,right,back,left] [--background transparent|#rrggbb] [--wireframe]
           [--texture|--no-texture]
           Poses the model through the shared evaluator and renders with the deterministic rasterizer.
-          Base colour textures render by default; --no-texture shades with flat material colours.
+          .png writes one posed still (or four views); .gif animates with gifenc (no ffmpeg needed),
+          .mp4 animates with ffmpeg, and a folder (out/ or no extension) writes frame_0000.png
+          frames. Animation output defaults to the whole clip; looping clips omit the duplicate
+          last frame unless --to is given. Base colour textures render by default; --no-texture
+          shades with flat material colours.
   analyze <model.glb|gltf> --rig rig3d.json [--anim anim3d.json] [--clip ID] [--ground Y] [--json]
           skeleton validity, skin weight sums, unweighted vertices, loop seam, pops, contacts,
           root motion; exits 1 on errors
@@ -211,11 +216,11 @@ try {
       } else clip = (anim.clips || [])[0] || null;
     } else if (typeof flags.clip === 'string') die(`error: no anim3d file for clip "${flags.clip}"`);
     const ctx = prepareRig3d(model, rig);
-    const fps = clip?.fps ?? anim?.fps ?? 24;
+    const sampleFps = clip?.fps ?? anim?.fps ?? 24;
     const frame = flags.frame != null && flags.frame !== true ? Number(flags.frame) : 0;
     if (!Number.isFinite(frame)) die('error: --frame must be a number');
     const poseAt = (f) => {
-      const channels = clip ? sampleClip(clip, f, { fps }) : {};
+      const channels = clip ? sampleClip(clip, f, { fps: sampleFps }) : {};
       return evaluatePose(ctx, channels).model;
     };
     const size = flags.size != null && flags.size !== true ? Number(flags.size) : 256;
@@ -227,8 +232,28 @@ try {
     const stem = path.basename(file).replace(/\.(glb|gltf)$/i, '');
     const dir = path.dirname(path.resolve(file));
     const tag = `${clip ? clip.id + '.' : 'pose.'}f${frame}`;
+    const outKind = renderOutputKind(outArg);
     try {
-      if (flags.sheets || flags.sheet) {
+      if (outKind !== 'png') {
+        if (flags.sheets || flags.sheet || flags.turntable != null) die('error: --sheets and --turntable write PNG files; use a .png output');
+        if (!clip) die('error: animation output needs a clip (use --clip ID with an anim3d file)');
+        const fps = flags.fps != null && flags.fps !== true ? Number(flags.fps) : sampleFps;
+        if (!Number.isFinite(fps) || fps <= 0) die('error: --fps must be a positive number');
+        const from = flags.from != null && flags.from !== true ? Number(flags.from) : 0;
+        const to = flags.to != null && flags.to !== true ? Number(flags.to) : Math.round(clip.length) - (clip.loop ? 1 : 0);
+        if (!Number.isInteger(from) || from < 0) die('error: --from must be a non-negative integer');
+        if (!Number.isInteger(to) || to < from) die('error: --to must be an integer >= --from');
+        let view = flags.view != null && flags.view !== true ? String(flags.view) : 'front';
+        if ((flags.view == null || flags.view === true) && typeof flags.views === 'string' && flags.views !== 'four' && !flags.views.includes(',')) view = flags.views;
+        if (!VIEW_ORDER.includes(view)) die(`error: unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+        const models = [];
+        for (let f = from; f <= to; f++) models.push(poseAt(f));
+        const frames = renderFrameSequence(models, { size, background, view, wireframe, textures, onWarning });
+        const out = path.resolve(outArg);
+        const transparent = background === 'transparent' || background === 'none';
+        await writeFrameSequence(out, frames.length, (i) => frames[i], { fps, transparent, folder: outKind === 'frames' });
+        console.log(`wrote ${outKind === 'frames' ? out + path.sep : out} (${frames.length} frames${outKind === 'frames' ? '' : ` at ${fps} fps`})`);
+      } else if (flags.sheets || flags.sheet) {
         if (!clip) die('error: --sheets needs a clip');
         const every = flags.every != null && flags.every !== true ? Number(flags.every) : 1;
         if (!Number.isInteger(every) || every < 1) die('error: --every must be a positive integer');

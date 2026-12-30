@@ -53,8 +53,18 @@ export function modelExportDialog() {
 
 function ModelExportDialog({ path, close }: { path: string; close: () => void }) {
   const [busy, setBusy] = useState(false);
+  const [format, setFormat] = useState<'gif' | 'mp4' | 'frames'>('gif');
+  const anim = useM((s) => s.anim);
+  const clipId = useM((s) => s.clipId);
   const name = path.split('/').pop() || 'model';
   const base = name.replace(/\.(glb|gltf)$/i, '');
+  const clip = clipId ? (anim?.clips || []).find((c: any) => c.id === clipId) : null;
+  const target = format === 'frames' ? `.studio/tmp/${base}.${clip?.id || 'clip'}/` : `.studio/tmp/${base}.${clip?.id || 'clip'}.${format}`;
+  const command = `node bin/rig3d.mjs render ${path} ${target} --clip ${clip?.id || 'clip'}`;
+  const copy = async () => {
+    try { await navigator.clipboard?.writeText(command); mtoast('Copied render command'); }
+    catch { mtoast('Could not copy the command'); }
+  };
   const download = async () => {
     setBusy(true);
     try {
@@ -72,11 +82,32 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
     <div>
       <h2>Export model</h2>
       <p className="muted"><span className="mono">{path}</span></p>
-      <p className="faint">Download the file itself, or render the four-view and turntable PNGs with the mesh CLI: <span className="mono">node bin/mesh.mjs render {path} .studio/tmp/{base}.png</span></p>
-      <div className="actions">
-        <button className="btn ghost" onClick={close}>Cancel</button>
-        <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
-      </div>
+      <p className="faint">Download the file itself, or render stills with the mesh CLI: <span className="mono">node bin/mesh.mjs render {path} .studio/tmp/{base}.png</span></p>
+      {clip ? (
+        <>
+          <div className="row"><label>Render clip</label>
+            <div className="seg" style={{ flex: 1 }}>
+              {(['gif', 'mp4', 'frames'] as const).map((f) => (
+                <button key={f} className={format === f ? 'on' : ''} onClick={() => setFormat(f)}>{f === 'frames' ? 'PNG frames' : f.toUpperCase()}</button>
+              ))}
+            </div>
+          </div>
+          <p className="faint">Render <span className="mono">{clip.name || clip.id}</span> with the shared evaluator (GIF needs no ffmpeg; MP4 needs ffmpeg): <span className="mono">{command}</span></p>
+          <div className="actions">
+            <button className="btn ghost" onClick={copy}>Copy render command</button>
+            <button className="btn ghost" onClick={close}>Cancel</button>
+            <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="faint">Select a clip in the timeline to render an animated GIF, MP4 or PNG frame folder with <span className="mono">node bin/rig3d.mjs render</span>.</p>
+          <div className="actions">
+            <button className="btn ghost" onClick={close}>Cancel</button>
+            <button className="btn primary" disabled={busy} onClick={download}>{busy ? 'Preparing…' : 'Download ' + name}</button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

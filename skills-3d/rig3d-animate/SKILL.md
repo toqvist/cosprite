@@ -1,6 +1,6 @@
 ---
 name: rig3d-animate
-description: Use when animating a rigged cosprite 3D glTF model: write clips in its anim3d.json sidecar (idle, walk, wave, hips and limbs keyed on joint channels), loop cleanly, check with analyze and contact-sheet renders, and compare frames against the editor.
+description: Use when animating a rigged cosprite 3D glTF model: write clips in its anim3d.json sidecar (idle, walk, wave, hips and limbs keyed on joint channels), loop cleanly, check with analyze and contact-sheet or GIF/MP4 renders, and compare frames against the editor.
 ---
 
 # Animate a rigged 3D model
@@ -16,7 +16,29 @@ through `{{RIG3D}} apply <model.glb> ops.json`. If the model has no rig yet, run
                   --clip walk --sheets --size 64
 {{RIG3D}} render  <model.glb> .studio/tmp/f12.png --rig <model>.rig3d.json --anim <model>.anim3d.json \
                   --clip walk --frame 12 --size 128 --views right
+{{RIG3D}} render  <model.glb> .studio/tmp/walk.gif --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  --clip walk --fps 24 --size 128
+{{RIG3D}} render  <model.glb> .studio/tmp/walk.mp4 --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  --clip walk --from 0 --to 23 --fps 24 --size 256
+{{RIG3D}} render  <model.glb> .studio/tmp/walk/ --rig <model>.rig3d.json --anim <model>.anim3d.json \
+                  --clip walk --size 128
 ```
+
+Animated renders sample the shared pose evaluator frame by frame:
+
+- `.gif` writes an animated GIF with gifenc and needs no ffmpeg; transparent backgrounds stay
+  transparent when `--background transparent` (the default).
+- `.mp4` writes H.264 through ffmpeg. Without ffmpeg on PATH it fails with the same clear
+  message as 2D rig renders; use `.gif` or a PNG folder instead.
+- A folder (`out/` or an output path with no extension) writes `frame_0000.png`,
+  `frame_0001.png`, ... PNG frames.
+
+Defaults cover the whole active clip (`--clip ID`, else the first clip): `--from 0` and `--to`
+the clip length, or length minus one for a looping clip so the duplicated last frame is omitted.
+Pass `--from`/`--to` for a shorter range, `--fps` for playback speed (defaults to the clip or
+anim fps), `--view front|right|back|left` (default `front`), `--size`, `--background`,
+`--wireframe` and `--texture`/`--no-texture`. All animated frames share one camera framing, so the
+model does not jump in scale or centre as it moves.
 
 ## Channels
 
@@ -65,6 +87,8 @@ and out of the seam. Key frame 0 and frame `length` equal, and match the neighbo
   `root-motion` drift, foot-contact slide and `loop-seam` (pose and velocity mismatch between the
   first and last frame). Treat errors and `loop-seam` as blockers.
 - Render a contact sheet (`--sheets`) for each clip and **look at the PNG**, and render key
-  frames (`--frame N`) at the four views. The editor's 3D viewport uses the same evaluator, so
-  the frame you render at frame N shows the same pose the editor shows when scrubbing to N.
-- Keep preview images in `.studio/tmp/`.
+  frames (`--frame N`) at the four views. For motion, render the clip to `.gif` or `.mp4` and
+  check the loop; use a PNG folder when you need every frame for inspection. The editor's 3D
+  viewport uses the same evaluator, so the frame you render at frame N shows the same pose the
+  editor shows when scrubbing to N.
+- Keep preview images and animations in `.studio/tmp/`.

@@ -433,11 +433,8 @@ export function renderFourView(model, { size = 256, background = 'transparent', 
   });
 }
 
-/** Render a contact sheet of different posed models (an animation sheet) with one shared frame. */
-export function renderSheet(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', columns = 4, yaw = 0, textures = true, onWarning = null } = {}) {
-  const ctx = createRenderContext({ textures, onWarning });
-  if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderSheet needs at least one model');
-  if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+/** Shared camera framing for a list of posed models: union of bounds so every frame matches. */
+function frameForModels(models, size) {
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (const model of models) {
     const b = model?.bounds;
@@ -450,7 +447,47 @@ export function renderSheet(models, { size = 256, background = 'transparent', sh
   const maxDim = Math.max(size3[0], size3[1], size3[2]);
   if (!(maxDim > 0)) throw new MeshError('zero-bounds', 'cannot render a mesh with zero-size bounds');
   const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
-  const frame = { center, ppu: size / (maxDim * 1.1) };
+  return { center, ppu: size / (maxDim * 1.1) };
+}
+
+/** Render one posed model to raw RGBA pixels ({ width, height, data }) with fixed framing. */
+export function renderFrameRGBA(model, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', yaw = 0, textures = true, onWarning = null } = {}) {
+  if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+  const frame = frameFor(model, size, false);
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  const data = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame, textureContext: ctx });
+  return { width: size, height: size, data };
+}
+
+/** Render one posed model to PNG bytes with the same framing and options as renderFrameRGBA. */
+export function renderFramePng(model, opts = {}) {
+  const frame = renderFrameRGBA(model, opts);
+  return encodePng(frame.data, frame.width, frame.height);
+}
+
+/**
+ * Render posed models as raw RGBA frames ({ width, height, data }) with one shared camera frame,
+ * so an animation keeps a stable scale and centre as the pose changes.
+ */
+export function renderFrameSequence(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', yaw = 0, textures = true, onWarning = null } = {}) {
+  if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderFrameSequence needs at least one model');
+  if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+  const frame = frameForModels(models, size);
+  const bg = parseBackground(background);
+  const ctx = createRenderContext({ textures, onWarning });
+  return models.map((model) => ({
+    width: size,
+    height: size,
+    data: renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame, textureContext: ctx }),
+  }));
+}
+
+/** Render a contact sheet of different posed models (an animation sheet) with one shared frame. */
+export function renderSheet(models, { size = 256, background = 'transparent', shading = 'lambert', wireframe = false, view = 'front', columns = 4, yaw = 0, textures = true, onWarning = null } = {}) {
+  if (!Array.isArray(models) || !models.length) throw new MeshError('bad-input', 'renderSheet needs at least one model');
+  if (!VIEW_ORDER.includes(view)) throw new MeshError('bad-views', `unknown view "${view}" (use ${VIEW_ORDER.join(', ')})`);
+  const frames = renderFrameSequence(models, { size, background, shading, wireframe, view, yaw, textures, onWarning });
   const bg = parseBackground(background);
   const cols = Math.max(1, Math.floor(columns));
   const rows = Math.ceil(models.length / cols);
@@ -461,12 +498,11 @@ export function renderSheet(models, { size = 256, background = 'transparent', sh
       sheet[i * 4] = bg[0]; sheet[i * 4 + 1] = bg[1]; sheet[i * 4 + 2] = bg[2]; sheet[i * 4 + 3] = 255;
     }
   }
-  models.forEach((model, i) => {
-    const px = renderPanel(model, { size, view, bg, shading, wireframe, yaw, ...frame, textureContext: ctx });
+  frames.forEach((frame, i) => {
     const ox = (i % cols) * size, oy = Math.floor(i / cols) * size;
     for (let y = 0; y < size; y++) {
       const row = (oy + y) * width + ox;
-      sheet.set(px.subarray(y * size * 4, (y + 1) * size * 4), row * 4);
+      sheet.set(frame.data.subarray(y * size * 4, (y + 1) * size * 4), row * 4);
     }
   });
   return encodePng(sheet, width, height);

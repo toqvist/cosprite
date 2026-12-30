@@ -92,6 +92,29 @@ export function writeMeshDocument(file, doc, { format = meshKind(file), bin = nu
   return abs;
 }
 
+/** Classify a render output path: 'png' still/sheet, 'gif', 'mp4' or 'frames' (PNG folder). */
+export function renderOutputKind(out) {
+  if (!out) return 'png';
+  const raw = String(out);
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  if (trimmed !== raw) return 'frames';
+  try { if (fs.existsSync(raw) && fs.statSync(raw).isDirectory()) return 'frames'; } catch {}
+  const ext = path.extname(trimmed).toLowerCase();
+  if (ext === '.gif') return 'gif';
+  if (ext === '.mp4') return 'mp4';
+  if (ext === '.png') return 'png';
+  return ext ? 'png' : 'frames';
+}
+
+/**
+ * Write rendered frames to a PNG folder, animated GIF (gifenc) or MP4 (ffmpeg).
+ * `frameAt(i)` returns raw RGBA frames ({ width, height, data }).
+ */
+export async function writeFrameSequence(out, count, frameAt, opts = {}) {
+  const { encodeRgbaFrames } = await import('../../server/raster.mjs');
+  return encodeRgbaFrames(out, count, frameAt, opts);
+}
+
 /** Write a model or glTF document; returns the written path. */
 export function writeMeshToFile(file, input, { format = meshKind(file) || 'glb', bin = null } = {}) {
   const abs = path.resolve(file);

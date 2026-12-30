@@ -59,6 +59,7 @@ export interface MeshModel {
   stats: ModelStats;
   extensionsRequired?: string[];
   extensionsUsed?: string[];
+  extensionsDecoded?: string[];
 }
 
 export interface GltfDoc { asset?: any; nodes?: any[]; [k: string]: any }

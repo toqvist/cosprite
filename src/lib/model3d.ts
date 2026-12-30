@@ -2,7 +2,7 @@
 // three.js only downloads when someone looks at a model.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+
 import { api, isScene3dPath } from './api';
 import { readVox } from './formats';
 import { formatSceneErrors, loadSceneFile } from '../model3d/scene';
@@ -325,7 +325,7 @@ export function createViewer(host: HTMLElement, opts: { autoRotate?: boolean } =
   return viewer;
 }
 
-/** Preview dialog model viewer (glTF, OBJ, MagicaVoxel) with slow auto-rotation until touched. */
+/** Preview dialog model viewer (glTF, OBJ, FBX, MagicaVoxel) with slow auto-rotation until touched. */
 export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: string) => void): Promise<() => void> {
   if (isScene3dPath(path)) throw new Error('scene3d files open with the scene preview');
   const viewer = createViewer(host, { autoRotate: true });
@@ -344,9 +344,6 @@ export async function mountModel(host: HTMLElement, path: string, onInfo?: (s: s
     obj = mesh;
     bounds = { min: [-0.5, -0.5, -v.size[1] + 0.5], max: [v.size[0] - 0.5, v.size[2] - 0.5, 0.5] };
     onInfo?.(`${v.size.join('×')} voxels · ${v.voxels.length} filled`);
-  } else if (ext === 'obj') {
-    obj = new OBJLoader().parse(await (await fetch(api.fileUrl(path, Date.now()))).text());
-    obj.traverse((c: any) => { if (c.isMesh && (!c.material || Array.isArray(c.material) === false && !c.material.map)) c.material = new THREE.MeshStandardMaterial({ color: 0xc8c8d0, roughness: 0.7 }); });
   } else {
     // Share the 3D tab loader so previews resolve external images relative to the model and show
     // the same material edits and textures.

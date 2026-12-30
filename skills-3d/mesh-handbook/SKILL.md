@@ -6,19 +6,24 @@ description: Use for any 3D model work in cosprite: how meshes are stored as glT
 # The cosprite 3D mesh handbook
 
 3D assets in a cosprite project are ordinary **glTF 2.0** files: `.glb` (binary, preferred) or
-`.gltf` (JSON with an embedded `data:` buffer or a sibling `.bin`). Put models in the project's
-`models/` folder for the chosen engine layout. The file is the only source of truth: the editor
-and the CLI both read it, and nothing lives in a hidden asset library.
+`.gltf` (JSON with an embedded `data:` buffer or a sibling `.bin`). You can also import `.obj`
+(with an optional sibling `.mtl` and base-colour texture) and `.fbx` (7.0+ binary or ASCII); the
+mesh CLI and the 3D editor convert them to the same internal model, and saving edits or running
+`transform` writes GLB. Put models in the project's `models/` folder for the chosen engine layout.
+The file is the only source of truth: the editor and the CLI both read it, and nothing lives in
+a hidden asset library.
 
 ## What the tool understands
 
 The shared mesh library supports the common glTF 2.0 subset that game assets use:
 
 - `.glb` with JSON and BIN chunks, and `.gltf` with embedded `data:` buffers or relative `.bin`
-  files next to the `.gltf`.
+  files next to the `.gltf`. `.obj` (with optional `.mtl`/texture resources next to it) and
+  `.fbx` (7.0+, binary or ASCII) import into the same model; FBX keeps flat base colours and
+  geometry, normals and UVs.
 - Triangle primitives (`mode` 4) with `POSITION`, `NORMAL`, `TEXCOORD_0` and indices; accessors
   with byte offsets, strides, normalised integers and all standard component types. Sparse
-  accessors are rejected with a clear error.
+  accessors (base values plus sparse index/value overrides) decode directly.
 - Node hierarchies with TRS (`translation`, `rotation`, `scale`) or `matrix`, applied to world
   space before bounds, validation and rendering.
 - Materials with `baseColorFactor` and standard PBR texture references. The renderer samples the
@@ -26,22 +31,32 @@ The shared mesh library supports the common glTF 2.0 subset that game assets use
   other PBR maps stay counted and reported but unshaded. When a texture is missing, unreadable or
   the primitive has no UVs, it shades with the flat base colour and prints one warning. Pass
   `--no-texture` for flat shading; `--texture` is the default.
-- `extensionsRequired` is reported as an error (the tool cannot load compressed or exotic data);
-  `extensionsUsed` is a warning.
+- `KHR_draco_mesh_compression` geometry decodes when a Draco decoder is available. In Node the
+  CLI loads the optional `draco3d` package automatically; the editor uses three's DRACO decoder.
+  `KHR_texture_basisu` images decode when a Basis transcoder is available (three's bundled
+  transcoder is used in Node and the editor); uncompressed KTX2 RGBA containers decode with
+  `ktx-parse`. When a required decoder is missing the tool reports a `decoder-unavailable` error
+  naming the extension and how to enable it (install `draco3d`, or pass `dracoDecoder` /
+  `ktx2Decoder` to the loader).
+- `extensionsRequired` not unlocked by a decoder is reported as an error; `extensionsUsed` that
+  was not decoded is a warning. Unknown extensions stay visible in `info` and `validate`.
 
-Only `.glb` and `.gltf` are accepted. OBJ and vox are preview-only in the editor.
+`.glb`, `.gltf`, `.obj` and `.fbx` are accepted by the mesh CLI and open in the 3D editor tab.
+Voxel `.vox` models are preview-only in the editor.
 
 ## The loop
 
 Run from the project folder; add `--json` for structured output.
 
 ```sh
-{{MESH}} info <model.glb> [--json]
-{{MESH}} validate <model.glb> [--watertight] [--json]
-{{MESH}} render <model.glb> .studio/tmp/<name>.png [--size 512] [--views four] [--wireframe] [--texture|--no-texture]
-{{MESH}} transform <model.glb> [out.glb|out.gltf] [--scale S|x,y,z] [--rotate x,y,z] \
+{{MESH}} info <model.glb|gltf|obj|fbx> [--json]
+{{MESH}} validate <model.glb|gltf|obj|fbx> [--watertight] [--json]
+{{MESH}} render <model.glb|gltf|obj|fbx> .studio/tmp/<name>.png [--size 512] [--views four] [--wireframe] [--texture|--no-texture]
+{{MESH}} transform <model.glb|gltf|obj|fbx> [out.glb|out.gltf] [--scale S|x,y,z] [--rotate x,y,z] \
           [--translate x,y,z] [--pivot origin|feet|center]
 ```
+For an OBJ or FBX input, `transform` without an output path writes `<stem>.glb` next to it;
+converted models are always saved as GLB so the result is a portable glTF 2.0 asset.
 
 1. **`info`** prints bounds, size, pivot offset, triangle and vertex counts, nodes, materials,
    textures and extensions. Check the size makes sense for the engine (metres is the default

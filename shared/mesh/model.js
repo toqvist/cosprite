@@ -5,6 +5,7 @@ import {
   decomposeTRS, transformPoint, normalMatrix, transformNormalPreserveLength, serializeGLB, stringifyGLTF,
   identityMat4, invertMat4, toBytes, imageDataUri,
 } from './gltf.js';
+import { decodeDracoPrimitive, DRACO_EXT, KTX2_EXT } from './extensions.js';
 
 /**
  * Load a `.glb` buffer, `.gltf` text/object or parsed document into a world-space triangle model.
@@ -14,7 +15,16 @@ import {
 export function loadMesh(input, opts = {}) {
   const { json, bin } = parseMesh(input);
   const buffers = resolveBuffers(json, { bin, buffers: opts.buffers, readUri: opts.readUri });
-  const resolvedImages = resolveImages(json, buffers, { images: opts.images, readImage: opts.readImage });
+  const dracoDecoder = opts.dracoDecoder ?? opts.decoders?.draco ?? null;
+  const ktx2Decoder = opts.ktx2Decoder ?? opts.decoders?.ktx2 ?? null;
+  const resolvedImages = resolveImages(json, buffers, { images: opts.images, readImage: opts.readImage, ktx2Decoder });
+  const decodedExtensions = new Set();
+  if (resolvedImages.some((image) => image.ktx2 && image.decoded)) decodedExtensions.add(KTX2_EXT);
+  if ((json.extensionsRequired || []).includes(KTX2_EXT)) {
+    const failed = resolvedImages.find((image) => image.ktx2 && image.error);
+    if (failed?.missingDecoder) throw new MeshError('decoder-unavailable', failed.error);
+    if (failed) throw new MeshError('bad-image', `KTX2 image ${failed.index} could not be decoded: ${failed.error}`);
+  }
   const materials = extractMaterials(json);
   linkMaterialTextures(materials, json, resolvedImages);
   const fallback = defaultMaterial();
@@ -52,20 +62,20 @@ export function loadMesh(input, opts = {}) {
     worldMatrix: worlds[index],
   }));
 
-  function readSkin(node, nodeIndex, attributes, vertexCount) {
+  function readSkin(node, nodeIndex, attributes, vertexCount, getAttr) {
     const skin = skins[node.skin];
     if (!skin) throw new MeshError('bad-skin', `node ${nodeIndex} references missing skin ${node.skin}`);
     if (attributes.JOINTS_0 == null || attributes.WEIGHTS_0 == null) {
       throw new MeshError('missing-skin-attributes', `node ${nodeIndex} uses skin ${node.skin} but its primitive has no JOINTS_0/WEIGHTS_0`);
     }
-    const sets = [{ j: attributes.JOINTS_0, w: attributes.WEIGHTS_0 }];
-    if (attributes.JOINTS_1 != null && attributes.WEIGHTS_1 != null) sets.push({ j: attributes.JOINTS_1, w: attributes.WEIGHTS_1 });
+    const sets = [{ j: attributes.JOINTS_0, w: attributes.WEIGHTS_0, ji: 'JOINTS_0', wi: 'WEIGHTS_0' }];
+    if (attributes.JOINTS_1 != null && attributes.WEIGHTS_1 != null) sets.push({ j: attributes.JOINTS_1, w: attributes.WEIGHTS_1, ji: 'JOINTS_1', wi: 'WEIGHTS_1' });
     const influenceCount = sets.length * 4;
     const vertexJoints = new Uint32Array(vertexCount * influenceCount);
     const vertexWeights = new Float64Array(vertexCount * influenceCount);
     sets.forEach((set, si) => {
-      const jr = readAccessor(json, set.j, buffers);
-      const wr = readAccessor(json, set.w, buffers);
+      const jr = getAttr(set.j, set.ji);
+      const wr = getAttr(set.w, set.wi);
       if (jr.length < vertexCount * 4 || wr.length < vertexCount * 4) {
         throw new MeshError('bad-skin', `node ${nodeIndex} skin attributes have ${jr.length / 4} entries for ${vertexCount} vertices`);
       }
@@ -128,32 +138,38 @@ export function loadMesh(input, opts = {}) {
       if (attributes.POSITION == null) throw new MeshError('missing-position', `mesh ${node.mesh} primitive ${pIndex} has no POSITION attribute`);
       const mode = prim.mode ?? 4;
       if (mode !== 4) throw new MeshError('unsupported-mode', `mesh ${node.mesh} primitive ${pIndex} uses mode ${mode}; only TRIANGLES (4) is supported`);
-      const rawPositions = readAccessor(json, attributes.POSITION, buffers);
+      const dracoData = decodeDracoPrimitive(json, buffers, prim, primitives.length, dracoDecoder);
+      if (dracoData) decodedExtensions.add(DRACO_EXT);
+      const getAttr = (accessorIndex, semantic) => {
+        if (dracoData && semantic && dracoData.attributes[semantic] != null) return dracoData.attributes[semantic];
+        return readAccessor(json, accessorIndex, buffers);
+      };
+      const rawPositions = getAttr(attributes.POSITION, 'POSITION');
       const vertexCount = Math.floor(rawPositions.length / 3);
       const localPositions = Float64Array.from(rawPositions.subarray(0, vertexCount * 3));
       let localNormals = null;
       if (attributes.NORMAL != null) {
-        const raw = readAccessor(json, attributes.NORMAL, buffers);
+        const raw = getAttr(attributes.NORMAL, 'NORMAL');
         if (raw.length < vertexCount * 3) throw new MeshError('bad-accessor', `primitive ${pIndex} has too few normals for ${vertexCount} vertices`);
         localNormals = Float64Array.from(raw.subarray(0, vertexCount * 3));
       }
       let uvs = null;
       if (attributes.TEXCOORD_0 != null) {
-        const raw = readAccessor(json, attributes.TEXCOORD_0, buffers);
+        const raw = getAttr(attributes.TEXCOORD_0, 'TEXCOORD_0');
         const uvCount = Math.floor(raw.length / 2);
         uvs = new Float64Array(uvCount * 2);
         for (let i = 0; i < uvCount; i++) { uvs[i * 2] = raw[i * 2]; uvs[i * 2 + 1] = raw[i * 2 + 1]; }
       }
       let indices;
       if (prim.indices != null) {
-        const raw = readAccessor(json, prim.indices, buffers);
+        const raw = dracoData?.indices ?? readAccessor(json, prim.indices, buffers);
         indices = Uint32Array.from(raw);
       } else {
         indices = new Uint32Array(vertexCount);
         for (let i = 0; i < vertexCount; i++) indices[i] = i;
       }
       const skinned = node.skin != null;
-      const skinData = skinned ? readSkin(node, nodeIndex, attributes, vertexCount) : null;
+      const skinData = skinned ? readSkin(node, nodeIndex, attributes, vertexCount, getAttr) : null;
       const positions = new Float64Array(vertexCount * 3);
       const normals = localNormals ? new Float64Array(vertexCount * 3) : null;
       if (skinned) {
@@ -202,6 +218,7 @@ export function loadMesh(input, opts = {}) {
     images: resolvedImages,
     extensionsRequired: json.extensionsRequired || [],
     extensionsUsed: json.extensionsUsed || [],
+    extensionsDecoded: [...decodedExtensions],
   };
   model.bounds = meshBounds(primitives);
   model.stats = meshStats(model);

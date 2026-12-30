@@ -1,5 +1,6 @@
 // Structured checks on a loaded mesh: scale, pivot, normals, UVs, topology, materials and extensions.
 import { meshBounds, meshStats } from './model.js';
+import { DRACO_EXT, KTX2_EXT } from './extension-constants.js';
 
 const round = (v, digits = 3) => Number(Number(v).toFixed(digits));
 const NORMAL_TOLERANCE = 1e-3;
@@ -54,11 +55,18 @@ export function validateMesh(model, { watertight = false } = {}) {
   }
 
   // --- extensions -----------------------------------------------------------------
-  if (model.extensionsRequired?.length) {
-    err('unsupported-extension', 'extensionsRequired', `required extensions are not supported: ${model.extensionsRequired.join(', ')}`, { extensions: [...model.extensionsRequired] });
+  const decoded = new Set(model.extensionsDecoded || []);
+  const unsupported = (model.extensionsRequired || []).filter((ext) => !decoded.has(ext));
+  if (unsupported.length) {
+    const hints = [];
+    if (unsupported.includes(DRACO_EXT)) hints.push('Draco needs the optional draco3d decoder (npm install draco3d) or options.dracoDecoder');
+    if (unsupported.includes(KTX2_EXT)) hints.push('KTX2 needs a Basis Universal transcoder as options.ktx2Decoder');
+    const hint = hints.length ? ` (${hints.join('; ')})` : '';
+    err('unsupported-extension', 'extensionsRequired', `required extensions are not supported or their decoder is unavailable: ${unsupported.join(', ')}${hint}`, { extensions: unsupported });
   }
-  if (model.extensionsUsed?.length) {
-    warn('used-extension', 'extensionsUsed', `file uses optional extensions: ${model.extensionsUsed.join(', ')}`, { extensions: [...model.extensionsUsed] });
+  const unusedOptional = (model.extensionsUsed || []).filter((ext) => !decoded.has(ext));
+  if (unusedOptional.length) {
+    warn('used-extension', 'extensionsUsed', `file uses optional extensions: ${unusedOptional.join(', ')}`, { extensions: unusedOptional });
   }
 
   // --- material and texture references --------------------------------------------
@@ -80,6 +88,10 @@ export function validateMesh(model, { watertight = false } = {}) {
   textures.forEach((tex, ti) => {
     if (tex.source != null && (!Number.isInteger(tex.source) || tex.source < 0 || tex.source >= images.length)) {
       err('invalid-image', `textures[${ti}]`, `texture references missing image ${tex.source}`);
+    }
+    const ktxSource = tex.extensions?.KHR_texture_basisu?.source;
+    if (ktxSource != null && (!Number.isInteger(ktxSource) || ktxSource < 0 || ktxSource >= images.length)) {
+      err('invalid-image', `textures[${ti}]`, `texture references missing KTX2 image ${ktxSource}`);
     }
   });
   images.forEach((image, ii) => {

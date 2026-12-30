@@ -316,7 +316,7 @@ export function assembleSceneGLB(sceneInput, ctx) {
       const material = materialFor(prim.material, model);
       prims.push({ attributes, indices, material });
     }
-    const mesh = { name: path.posix.basename(refPath).replace(/\.(glb|gltf)$/i, ''), primitives: prims };
+    const mesh = { name: path.posix.basename(refPath).replace(/\.(glb|gltf|obj|fbx)$/i, ''), primitives: prims };
     meshes.push(mesh);
     const idx = meshes.length - 1;
     meshByRef.set(refPath, idx);

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as THREE from 'three';
 import { PNG } from 'pngjs';
-import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
+import { cubeGLB, cubeGLTF, cubeExternalGLTF, cubeOBJ, cubeMTL, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { renderFourView } from '../shared/mesh/render.js';
@@ -53,7 +53,7 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', fetchMock);
   mset({
-    path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
+    path: null, format: null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
     past: [], future: [], savedText: '', savedBuffers: [], saveState: 'saved', error: null,
     sel: [], selJoint: null, tool: 'select', view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
@@ -139,6 +139,30 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(written.nodes[0].translation).toEqual([0, 3, 0]);
     expect(written.buffers[0].uri).toBe('cube.bin'); // external buffer reference stays intact
     expect(loadMesh(writes[0].content, { buffers: { 'cube.bin': new Uint8Array(bin) } }).bounds.min[1]).toBeCloseTo(3, 6);
+  });
+
+  it('imports an .obj with its MTL and texture, then saves edits as GLB', async () => {
+    served.set('models/cube.obj', { text: cubeOBJ({ mtllib: 'cube.mtl', material: 'CubeMat' }) });
+    served.set('models/cube.mtl', { text: cubeMTL({ texture: 'tex.png' }) });
+    served.set('models/tex.png', { bytes: new Uint8Array(TEXTURE_PNG_SOLID) });
+    expect(await openModel('models/cube.obj')).toBe(true);
+    let s = mget();
+    expect(s.error).toBeNull();
+    expect(s.format).toBe('glb');
+    expect(s.savePath).toBe('models/cube.glb');
+    expect(s.model.stats.triangles).toBe(12);
+    expect(s.model.bounds.size).toEqual([1, 1, 1]);
+    expect(s.model.materials[0].baseColorFactor).toEqual([0.8, 0.4, 0.2, 1]);
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
+
+    modelEditNode(0, { translation: [0, 2, 0] });
+    await saveModel();
+    expect(writes.length).toBe(1);
+    expect(writes[0].path).toBe('models/cube.glb');
+    const saved = loadMesh(new Uint8Array(Buffer.from(writes[0].base64, 'base64')));
+    expect(saved.bounds.min[1]).toBeCloseTo(2, 6);
+    expect(mget().path).toBe('models/cube.glb');
+    expect(mget().savePath).toBeNull();
   });
 
   it('reports a malformed .glb as an error state instead of throwing', async () => {

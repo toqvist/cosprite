@@ -54,7 +54,9 @@ surprise scale factors.
 Rules:
 
 - **References** (`model`, `rig`, LOD `model`) are relative to the `scene3d.json` folder (pass
-  `--root DIR` to resolve from a project root instead). Absolute paths and `..` escapes are errors.
+  `--root DIR` to resolve from a project root instead). Model references may be `.glb`, `.gltf`,
+  `.obj` or `.fbx`; export always merges them into one `.glb`. Absolute paths and `..` escapes
+  are errors.
 - **Transforms** use `{ p, r, s }`: position in metres, quaternion `[x, y, z, w]`, scale.
 - **Collision**: `instance` must exist. `box` uses the instance mesh bounds, or explicit local
   `size`/`center`; `sphere` uses an explicit `radius` or the mesh bound sphere, with optional local

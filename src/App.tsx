@@ -159,7 +159,7 @@ export default function App() {
                   {booted && booted !== 'ok' ? <><I.closeCircle size={36} /><h2>Can’t reach the cosprite server</h2><p className="muted">{booted}</p></> : <>
                     {view === 'model' ? <I.cube size={36} /> : <I.sprite size={36} />}
                     <h2>{view === 'sprite' ? 'Open or create a sprite' : view === 'vector' ? 'Open or create a vector drawing' : view === 'model' ? 'Open a 3D model' : 'Open or create a scene'}</h2>
-                    <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets to pick a .glb, .gltf or .scene3d.json file, or drop a .glb or .gltf model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
+                    <p className="muted" style={{ marginBottom: 16 }}>{view === 'model' ? 'Open Assets to pick a .glb, .gltf, .obj, .fbx or .scene3d.json file, or drop a .glb, .gltf, .obj or .fbx model anywhere.' : 'Open Assets, drop a PNG anywhere, or ask Claude to draw one.'}</p>
                     <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
                       <button className="btn" onClick={() => toggleBottom('assets', true)}>Browse assets</button>
                       {view !== 'model' && <button className="btn primary" onClick={() => newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite')}>New {view === 'vector' ? 'drawing' : view}</button>}
@@ -210,7 +210,7 @@ function StageDrop() {
       if (inAgent(e) || !e.dataTransfer?.files.length) return;
       e.preventDefault();
       for (const f of Array.from(e.dataTransfer.files)) {
-        if (/\.(glb|gltf)$/i.test(f.name)) { await importModelFile(f); continue; }
+        if (/\.(glb|gltf|obj|fbx)$/i.test(f.name)) { await importModelFile(f); continue; }
         if (get().view === 'vector') { const V = await import('./vector/vops'); if (/svg/.test(f.type) || f.name.endsWith('.svg')) await V.importSVGFile(f); else if (f.type.startsWith('image/')) await V.traceFile(f, { colors: 8, detail: 5, dropBackground: true }); continue; }
         if (f.type.startsWith('image/')) await A.importImage(f);
       }
@@ -218,5 +218,5 @@ function StageDrop() {
     window.addEventListener('dragenter', enter); window.addEventListener('dragleave', leave); window.addEventListener('dragover', over); window.addEventListener('drop', drop);
     return () => { window.removeEventListener('dragenter', enter); window.removeEventListener('dragleave', leave); window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
   }, []);
-  return on ? <div className="drop-hint">{get().view === 'model' ? 'Drop a .glb or .gltf model to import it' : get().view === 'vector' ? 'Drop an SVG to import it, or a picture to trace it' : 'Drop to import as a new sprite'}</div> : null;
+  return on ? <div className="drop-hint">{get().view === 'model' ? 'Drop a .glb, .gltf, .obj or .fbx model to import it' : get().view === 'vector' ? 'Drop an SVG to import it, or a picture to trace it' : 'Drop to import as a new sprite'}</div> : null;
 }

@@ -1,13 +1,19 @@
-// Browser loading for the 3D tab: reads .glb/.gltf through the file API, resolves external .bin
-// buffers relative to the model, and builds the shared normalised model for the viewport and
-// validation checks. The viewport object itself is built on demand so three.js stays a lazy chunk.
+// Browser loading for the 3D tab: reads .glb/.gltf/.obj/.fbx through the file API, resolves
+// external .bin/MTL/texture resources relative to the model, and builds the shared normalised
+// model for the viewport and validation checks. OBJ and FBX import to GLB for saving. The
+// viewport object itself is built on demand so three.js stays a lazy chunk.
 import { api, bytesToBase64 } from '../lib/api';
 import { GL, MM } from './lib';
 import type { Bounds, GltfDoc, MeshModel } from './lib';
 
+export type ModelSourceFormat = 'glb' | 'gltf' | 'obj' | 'fbx';
+
 export interface LoadedModelFile {
   path: string;
+  /** Output format used when saving edits: imported OBJ/FBX become .glb. */
   format: 'glb' | 'gltf';
+  sourceFormat: ModelSourceFormat;
+  savePath: string | null;
   doc: GltfDoc;
   model: MeshModel;
   bin: Uint8Array | null;
@@ -18,10 +24,23 @@ export interface LoadedModelFile {
   savedText: string;
 }
 
-export function modelFormat(path: string): 'glb' | 'gltf' | null {
+export function modelFormat(path: string): ModelSourceFormat | null {
   const p = String(path || '').toLowerCase();
   if (p.endsWith('.glb')) return 'glb';
   if (p.endsWith('.gltf')) return 'gltf';
+  if (p.endsWith('.obj')) return 'obj';
+  if (p.endsWith('.fbx')) return 'fbx';
+  return null;
+}
+
+/** Output container used when saving an opened model; OBJ/FBX are written as .glb. */
+export function editableFormat(source: ModelSourceFormat): 'glb' | 'gltf' {
+  return source === 'gltf' ? 'gltf' : 'glb';
+}
+
+/** Path an opened model's edits are saved to. Imported OBJ/FBX save beside the source as .glb. */
+export function savePathFor(path: string, source: ModelSourceFormat): string | null {
+  if (source === 'obj' || source === 'fbx') return path.replace(/\.(obj|fbx)$/i, '.glb');
   return null;
 }
 
@@ -68,19 +87,133 @@ async function fetchExternalImages(path: string, doc: GltfDoc): Promise<{ images
   return { images, errors };
 }
 
+async function fetchObjResources(path: string, text: string, parseMTL: (text: string) => Record<string, any>) {
+  const mtlTexts: Record<string, string> = {};
+  const imageBytes: Record<string, Uint8Array> = {};
+  const seen = new Set<string>();
+  for (const match of text.matchAll(/^\s*mtllib\s+(.+)$/gm)) {
+    for (const name of new Set([match[1].trim(), ...match[1].trim().split(/\s+/)].filter(Boolean))) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      let mtlText: string;
+      let mtlPath: string;
+      try {
+        mtlPath = resolveRelPath(path, name);
+        mtlText = await api.read(mtlPath);
+      } catch { continue; }
+      mtlTexts[name] = mtlText;
+      const base = name.split('/').pop();
+      if (base) mtlTexts[base] = mtlText;
+      const mtlDir = mtlPath.split('/').slice(0, -1).join('/');
+      for (const mat of Object.values(parseMTL(mtlText))) {
+        if (!mat?.mapUri || imageBytes[mat.mapUri]) continue;
+        for (const candidate of [mat.mapUri, String(mat.mapUri).split(/\s+/).pop()]) {
+          try {
+            const basePath = mtlDir ? `${mtlDir}/dummy` : path;
+            imageBytes[mat.mapUri] = await fetchBytes(resolveRelPath(basePath, candidate));
+            break;
+          } catch {}
+        }
+      }
+    }
+  }
+  return { mtlTexts, imageBytes };
+}
+
+async function prepareBrowserDraco(doc: GltfDoc, buffers: Uint8Array[]): Promise<((context: any) => any) | null> {
+  const primitives: { prim: any; ext: any }[] = [];
+  for (const mesh of doc.meshes || []) {
+    for (const prim of mesh.primitives || []) {
+      const ext = prim.extensions?.KHR_draco_mesh_compression;
+      if (ext) primitives.push({ prim, ext });
+    }
+  }
+  if (!primitives.length) return null;
+  const { DRACOLoader } = await import('three/examples/jsm/loaders/DRACOLoader.js');
+  const loader = new DRACOLoader();
+  const decoded = new Map<number, { attributes: Record<string, Float32Array>; indices?: Uint32Array }>();
+  try {
+    for (const { ext } of primitives) {
+      const bv = doc.bufferViews?.[ext.bufferView];
+      if (!bv) throw new Error(`Draco bufferView ${ext.bufferView} is missing`);
+      const buffer = buffers[bv.buffer];
+      if (!buffer) throw new Error(`buffer ${bv.buffer} for Draco data is missing`);
+      const start = bv.byteOffset || 0;
+      const raw = buffer.slice(start, start + (bv.byteLength || 0));
+      const copy = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      const attributeIDs = ext.attributes || {};
+      const attributeTypes: Record<string, string> = {};
+      for (const key of Object.keys(attributeIDs)) attributeTypes[key] = 'Float32Array';
+      // decodeGeometry exists at runtime but is missing from the bundled DRACOLoader type declarations.
+      const geometry: any = await (loader as any).decodeGeometry(copy, { attributeIDs, attributeTypes, useUniqueIDs: true, vertexColorSpace: '' });
+      const attributes: Record<string, Float32Array> = {};
+      for (const key of Object.keys(attributeIDs)) {
+        const attr = geometry.attributes?.[key] ?? geometry.getAttribute?.(key);
+        if (!attr) throw new Error(`decoded primitive is missing attribute ${key}`);
+        const out = new Float32Array(attr.count * attr.itemSize);
+        for (let i = 0; i < attr.count; i++) {
+          for (let c = 0; c < attr.itemSize; c++) {
+            out[i * attr.itemSize + c] = c === 0 ? attr.getX(i) : c === 1 ? attr.getY(i) : c === 2 ? attr.getZ(i) : attr.getW(i);
+          }
+        }
+        attributes[key] = out;
+      }
+      const index = geometry.index ?? geometry.getIndex?.();
+      let indices: Uint32Array | undefined;
+      if (index) {
+        indices = new Uint32Array(index.count);
+        for (let i = 0; i < index.count; i++) indices[i] = index.getX(i);
+      }
+      decoded.set(ext.bufferView, { attributes, indices });
+    }
+  } catch (e: any) {
+    throw new Error(`Draco decoding failed: ${e?.message || e}. Check that the Draco decoder files are available.`);
+  } finally {
+    loader.dispose();
+  }
+  return (context: any) => {
+    const hit = decoded.get(context.bufferView);
+    if (!hit) throw new Error(`Draco primitive bufferView ${context.bufferView} was not decoded`);
+    return hit;
+  };
+}
+
 /** Read a model from the project and parse it into the shared normalised model. */
 export async function loadModelFile(path: string, preloaded?: Uint8Array): Promise<LoadedModelFile> {
-  const format = modelFormat(path);
-  if (!format) throw new Error(`only .glb and .gltf models open in the 3D tab (got ${path.split('/').pop()})`);
-  if (format === 'glb') {
+  const sourceFormat = modelFormat(path);
+  if (!sourceFormat) throw new Error(`only .glb, .gltf, .obj and .fbx models open in the 3D tab (got ${path.split('/').pop()})`);
+  if (sourceFormat === 'obj' || sourceFormat === 'fbx') {
+    const IM: any = await import('../../shared/mesh/import.js');
+    let json: GltfDoc; let bin: Uint8Array;
+    if (sourceFormat === 'obj') {
+      const text = preloaded ? new TextDecoder().decode(preloaded) : await api.read(path);
+      const { mtlTexts, imageBytes } = await fetchObjResources(path, text, IM.parseMTL);
+      ({ json, bin } = IM.importOBJ(text, { mtlTexts, imageBytes }));
+    } else {
+      const bytes = preloaded || await fetchBytes(path);
+      ({ json, bin } = IM.importFBX(bytes));
+    }
+    const model = MM.loadMesh(json, { buffers: [bin] }) as MeshModel;
+    (model as any).bin = bin;
+    (model as any).buffers = [bin];
+    const savedText = bytesToBase64(MM.serializeMesh(json, { format: 'glb', bin }) as Uint8Array);
+    return {
+      path, format: 'glb', sourceFormat, savePath: savePathFor(path, sourceFormat), doc: json, model,
+      bin, buffers: [bin], images: {}, savedText,
+    };
+  }
+  if (sourceFormat === 'glb') {
     const bytes = preloaded || await fetchBytes(path);
     const savedText = bytesToBase64(bytes);
-    const doc = GL.parseMesh(bytes).json as GltfDoc;
+    const parsed = GL.parseMesh(bytes);
+    const doc = parsed.json as GltfDoc;
     // GLBs can reference sibling images by relative URI instead of embedding them.
     const { images, errors } = await fetchExternalImages(path, doc);
-    const model = MM.loadMesh(bytes, { images }) as MeshModel;
+    const buffers = GL.resolveBuffers(doc, { bin: parsed.bin }) as Uint8Array[];
+    const dracoDecoder = await prepareBrowserDraco(doc, buffers);
+    const model = MM.loadMesh(bytes, { images, ...(dracoDecoder ? { dracoDecoder } : {}) }) as MeshModel;
     applyImageErrors(model, images, errors);
-    return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
+    return { path, format: 'glb', sourceFormat, savePath: null, doc, model, bin: model.bin, buffers: model.buffers, images, savedText };
   }
   const text = preloaded ? new TextDecoder().decode(preloaded) : await api.read(path);
   const doc = GL.parseMesh(text).json as GltfDoc;
@@ -91,9 +224,11 @@ export async function loadModelFile(path: string, preloaded?: Uint8Array): Promi
     external[uri] = await fetchBytes(resolveRelPath(path, String(uri)));
   }
   const { images, errors } = await fetchExternalImages(path, doc);
-  const model = MM.loadMesh(doc, { buffers: external, images }) as MeshModel;
+  const buffers = GL.resolveBuffers(doc, { buffers: external }) as Uint8Array[];
+  const dracoDecoder = await prepareBrowserDraco(doc, buffers);
+  const model = MM.loadMesh(doc, { buffers: external, images, ...(dracoDecoder ? { dracoDecoder } : {}) }) as MeshModel;
   applyImageErrors(model, images, errors);
-  return { path, format, doc, model, bin: model.bin, buffers: model.buffers, images, savedText: text };
+  return { path, format: 'gltf', sourceFormat, savePath: null, doc, model, bin: model.bin, buffers: model.buffers, images, savedText: text };
 }
 
 /** Replace the generic missing-image error with why an external image failed to load. */
@@ -167,14 +302,23 @@ async function loadTexture(THREE: any, ref: any, cache: TextureCache, decode: De
     try {
       if (cache.closed) return {};
       if (image.error) throw new Error(String(image.error));
-      if (!image.bytes || !image.bytes.length) throw new Error('image not found');
-      const mime = String(image.mimeType || '').toLowerCase();
-      if (mime !== 'image/png' && mime !== 'image/jpeg') throw new Error('unsupported image type');
-      const bitmap = await decode(image);
-      if (!bitmap) throw new Error('could not decode image');
-      if (cache.closed) { bitmap.close?.(); return {}; }
-      cache.bitmaps.set(image, bitmap);
-      const tex = new THREE.Texture(bitmap);
+      let tex: any;
+      if (image.rgba) {
+        if (!(image.width > 0) || !(image.height > 0)) throw new Error('image has zero size');
+        const data = image.rgba instanceof Uint8Array ? image.rgba : new Uint8Array(image.rgba);
+        if (data.length < image.width * image.height * 4) throw new Error('image pixel data is truncated');
+        tex = new THREE.DataTexture(data, image.width, image.height, THREE.RGBAFormat, THREE.UnsignedByteType);
+        tex.needsUpdate = true;
+      } else {
+        if (!image.bytes || !image.bytes.length) throw new Error('image not found');
+        const mime = String(image.mimeType || '').toLowerCase();
+        if (mime !== 'image/png' && mime !== 'image/jpeg') throw new Error('unsupported image type');
+        const bitmap = await decode(image);
+        if (!bitmap) throw new Error('could not decode image');
+        if (cache.closed) { bitmap.close?.(); return {}; }
+        cache.bitmaps.set(image, bitmap);
+        tex = new THREE.Texture(bitmap);
+      }
       tex.flipY = false;
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.wrapS = threeWrap(THREE, ref.wrapS);

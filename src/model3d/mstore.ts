@@ -1,11 +1,11 @@
-// State for the 3D model tab (glTF .glb/.gltf) plus its optional rig3d.json skeleton and
+// State for the 3D model tab (glTF .glb/.gltf, plus imported .obj/.fbx) and its optional rig3d.json skeleton and
 // anim3d.json clips. Kept apart from the other document stores so their undo stacks and save
 // timers never mix; the app's view decides which one is visible.
 import { create } from 'zustand';
 import { api, bytesToBase64, isScene3dPath } from '../lib/api';
 import { MM, R3, R3C, R3E, R3M, S3 } from './lib';
 import type { MeshModel } from './lib';
-import { loadModelFile, modelFormat, resolveRelPath, readTextureImage } from './load';
+import { loadModelFile, modelFormat, editableFormat, resolveRelPath, readTextureImage } from './load';
 import { composeSceneState, loadSceneFile, sceneLodSelectionKey, type SceneState } from './scene';
 
 export type ModelView = 'persp' | 'front' | 'right' | 'back' | 'left';
@@ -24,6 +24,8 @@ export interface ModelSnapshot {
 export interface ModelState {
   path: string | null;
   format: 'glb' | 'gltf' | 'scene3d' | null;
+  /** Target path for the next save when an imported OBJ/FBX will be written as GLB. */
+  savePath: string | null;
   doc: ModelDoc | null;
   model: MeshModel | null;
   bin: Uint8Array | null;
@@ -64,7 +66,7 @@ export interface ModelState {
 }
 
 const initial = () => ({
-  path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
+  path: null, format: null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
   past: [], future: [], savedText: '', savedBuffers: [] as string[], saveState: 'saved' as const, error: null,
   sel: [], selJoint: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
@@ -87,7 +89,7 @@ const loadDoc = (doc: ModelDoc, buffers: Uint8Array[] | null, images: Record<str
 const pruneSel = (sel: number[], doc: ModelDoc) => sel.filter((i) => Number.isInteger(i) && i >= 0 && i < (doc.nodes || []).length);
 
 export function sidecarPaths(path: string) {
-  const base = path.replace(/\.(glb|gltf)$/i, '');
+  const base = path.replace(/\.(glb|gltf|obj|fbx)$/i, '');
   return { rig: base + '.rig3d.json', anim: base + '.anim3d.json' };
 }
 
@@ -182,7 +184,7 @@ export async function openModel(path: string) {
     }
     const clipId = anim?.clips?.[0]?.id ?? null;
     const next = {
-      path, format: loaded.format, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
+      path, format: loaded.format, savePath: loaded.savePath, doc: loaded.doc, model: loaded.model, bin: loaded.bin, buffers: loaded.buffers, images: loaded.images,
       reloadTick: mget().reloadTick + 1,
       savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, past: [], future: [], sel: [], selJoint: null,
       error: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, tick: mget().tick + 1,
@@ -195,8 +197,9 @@ export async function openModel(path: string) {
     return true;
   } catch (e) {
     if (mget().path !== path) return false;
+    const failedSource = modelFormat(path);
     mset({
-      path, format: modelFormat(path), doc: null, model: null, bin: null, buffers: null, images: {},
+      path, format: failedSource ? editableFormat(failedSource) : null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
       savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool, error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
@@ -284,6 +287,7 @@ export async function saveModel() {
     mtoast('Save failed: ' + (e as Error).message);
     return;
   }
+  const target = s.savePath || s.path;
   // Edits that append geometry change an external .gltf buffer file as well as the JSON.
   const externalBuffers: { index: number; path: string; base64: string }[] = [];
   if (s.format === 'gltf') {
@@ -296,7 +300,7 @@ export async function saveModel() {
         if (!bytes) return;
         const base64 = bytesToBase64(bytes);
         if (s.savedBuffers?.[index] === base64) return;
-        externalBuffers.push({ index, path: resolveRelPath(s.path!, uri), base64 });
+        externalBuffers.push({ index, path: resolveRelPath(target, uri), base64 });
       });
     } catch (e) {
       mset({ saveState: 'error' });
@@ -304,18 +308,19 @@ export async function saveModel() {
       return;
     }
   }
-  const needDoc = text !== s.savedText;
+  const needDoc = text !== s.savedText || !!s.savePath;
   const needBuffers = externalBuffers.length > 0;
   const needRig = rigText != null && rigText !== s.rigSaved;
   const needAnim = animText != null && animText !== s.animSaved;
   if (!needDoc && !needBuffers && !needRig && !needAnim) { mset({ saveState: 'saved' }); return; }
-  const paths = sidecarPaths(s.path);
+  const paths = sidecarPaths(target);
   mset({ saveState: 'saving' });
   try {
     if (needDoc) {
-      if (s.format === 'glb') await api.writeBinary(s.path, payload.base64!);
-      else await api.write(s.path, payload.content!);
-      mset({ savedText: text });
+      if (s.format === 'glb') await api.writeBinary(target, payload.base64!);
+      else await api.write(target, payload.content!);
+      if (s.savePath) mset({ savedText: text, path: target, savePath: null });
+      else mset({ savedText: text });
     }
     if (needBuffers) {
       const nextBuffers = [...(s.savedBuffers || [])];

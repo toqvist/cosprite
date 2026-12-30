@@ -11,7 +11,7 @@ import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
 import { isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
-import { expandedAfterFolderClick, flatAssets, folderPaths, folderRows, loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder, type FolderRow } from '../lib/assetFolders';
+import { expandedAfterFolderClick, flatAssets, folderPaths, folderRows, loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder } from '../lib/assetFolders';
 import { APPROVED_FOLDER_STYLE, colorFor, resolveIconFamily } from '../lib/folderStyle';
 import { FolderIcon } from './FolderIcon';
 import { sheetImportDialog, generateInChat } from './Generate';
@@ -81,21 +81,23 @@ export default function AssetDrawer() {
     saveExpandedFolders(project, next);
   };
   const foldersRef = useRef<HTMLDivElement | null>(null);
-  const onFolderKey = (e: React.KeyboardEvent<HTMLButtonElement>, d: FolderRow, isOpen: boolean) => {
-    if (e.key === 'ArrowRight') {
-      if (d.hasChildren && !isOpen) { e.preventDefault(); toggleFolder(d.path); }
+  const onFoldersKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const buttons = Array.from(foldersRef.current?.querySelectorAll<HTMLButtonElement>('.afolders > button, .afolder-btn') || []);
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      const current = buttons.findIndex((b) => b === document.activeElement || b.contains(document.activeElement));
+      if (current < 0) return;
+      buttons[current + (e.key === 'ArrowDown' ? 1 : -1)]?.focus();
       return;
     }
-    if (e.key === 'ArrowLeft') {
-      if (d.hasChildren && isOpen) { e.preventDefault(); toggleFolder(d.path); }
-      return;
-    }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const buttons = Array.from(foldersRef.current?.querySelectorAll<HTMLButtonElement>('.afolders > button, .afolder-btn') || []);
-      const next = buttons[buttons.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)];
-      next?.focus();
-    }
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.afolder-btn');
+    const row = btn && rows.find((r) => r.path === btn.title);
+    if (!row || !row.hasChildren) return;
+    const isOpen = expanded.has(row.path);
+    if (e.key === 'ArrowRight' && !isOpen) toggleFolder(row.path);
+    if (e.key === 'ArrowLeft' && isOpen) toggleFolder(row.path);
   };
 
   useEffect(() => {
@@ -137,7 +139,7 @@ export default function AssetDrawer() {
         {full && <button className="tb" onClick={() => setFull(false)} title="Back to the panel (Esc)"><I.close size={16} /></button>}
       </div>
       <div className="drawer-main">
-        <div className="afolders" ref={foldersRef}>
+        <div className="afolders" ref={foldersRef} onKeyDown={onFoldersKey}>
           <button className={!folder ? 'on' : ''} onClick={() => setFolder('')}><I.assets size={13} /><span>All assets</span><span className="n">{counts.all}</span></button>
           {rows.map((d) => {
             const isOpen = expanded.has(d.path);
@@ -155,7 +157,7 @@ export default function AssetDrawer() {
                     {isOpen ? <I.chevronDown size={12} /> : <I.chevronRight size={12} />}
                   </button>
                 ) : <span className="afolder-toggle" aria-hidden />}
-                <button className={'afolder-btn' + (folder === d.path ? ' on' : '')} onClick={() => selectFolder(d)} onKeyDown={(e) => onFolderKey(e, d, isOpen)} title={d.path} aria-expanded={d.hasChildren ? isOpen : undefined}
+                <button className={'afolder-btn' + (folder === d.path ? ' on' : '')} onClick={() => selectFolder(d)} title={d.path} aria-expanded={d.hasChildren ? isOpen : undefined}
                   onContextMenu={(e) => { e.preventDefault(); openMenu(e, [{ label: 'New sprite here…', onClick: () => newAssetDialog(d.path, 'sprite') }, { label: 'New folder here…', onClick: () => newAssetDialog(d.path, 'folder') }, { label: 'Show in Finder', onClick: () => api.post('/api/reveal', { path: d.path }) }]); }}>
                   <FolderIcon family={family} showGlyph={APPROVED_FOLDER_STYLE.iconStyle === 'glyph'} /><span>{d.name}</span>{d.count > 0 && <span className="n">{d.count}</span>}
                 </button>

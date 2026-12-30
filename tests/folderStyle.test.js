@@ -85,7 +85,6 @@ describe('color rules', () => {
 describe('FNV-1a name hash', () => {
   it('hashes stably and ignores letter case', () => {
     expect(fnv1a('audio')).toBe(3764468121);
-    expect(fnv1a('audio')).toBe(fnv1a('audio'));
     expect(familyForHash('audio').id).toBe('video');
     expect(familyForHash('Audio').id).toBe('video');
     expect(familyForHash('AUDIO').id).toBe('video');

@@ -61,6 +61,8 @@ export interface ModelState {
   clipId: string | null;
   frame: number;
   playing: boolean;
+  /** Transient rig parameter slider overrides; view-only, never saved or recorded in undo history. */
+  params: Record<string, number>;
   // scene3d prefab preview (read-only): parsed scene, loaded models, summary and composed model.
   scene: SceneState | null;
 }
@@ -71,7 +73,7 @@ const initial = () => ({
   sel: [], selJoint: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
   rigPath: null, rig: null, rigSaved: '', rigError: null,
   animPath: null, anim: null, animSaved: '', animError: null,
-  posed: null, clipId: null, frame: 0, playing: false,
+  posed: null, clipId: null, frame: 0, playing: false, params: {} as Record<string, number>,
   scene: null,
 });
 
@@ -103,14 +105,84 @@ function findActiveClip(s: Pick<ModelState, 'anim' | 'clipId'>) {
   return R3C.findClip(s.anim, s.clipId);
 }
 
-/** Evaluate the active clip frame (or the bind pose); null when the rig cannot be posed. */
-export function evaluateModelPose(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>, opts: { mesh?: boolean } = {}): any | null {
+const finiteNum = (v: any): v is number => typeof v === 'number' && Number.isFinite(v);
+
+export interface RigParamRow {
+  id: string;
+  name: string;
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+  value: number;
+}
+
+/** Clamp a parameter value to its declared range (defaults to -1..1 when a range is missing). */
+export function clampRigParam(p: any, value: number): number {
+  const min = finiteNum(p?.min) ? p.min : -1;
+  const max = finiteNum(p?.max) ? p.max : 1;
+  const lo = Math.min(min, max), hi = Math.max(min, max);
+  const v = finiteNum(value) ? value : 0;
+  return Math.max(lo, Math.min(hi, v));
+}
+
+/** Slider rows for a rig's parameters, applying transient overrides (defaults when untouched). */
+export function rigParamRows(rig: any, overrides: Record<string, number> = {}): RigParamRow[] {
+  const out: RigParamRow[] = [];
+  const seen = new Set<string>();
+  for (const p of Array.isArray(rig?.params) ? rig.params : []) {
+    if (!p || typeof p.id !== 'string' || !p.id || seen.has(p.id)) continue;
+    seen.add(p.id);
+    const min = finiteNum(p.min) ? p.min : -1;
+    const max = finiteNum(p.max) ? p.max : 1;
+    const lo = Math.min(min, max), hi = Math.max(min, max);
+    const def = clampRigParam(p, finiteNum(p.default) ? p.default : 0);
+    const raw = overrides?.[p.id];
+    out.push({
+      id: p.id,
+      name: typeof p.name === 'string' && p.name ? p.name : p.id,
+      min: lo,
+      max: hi,
+      step: finiteNum(p.step) && p.step > 0 ? p.step : 0.01,
+      default: def,
+      value: finiteNum(raw) ? clampRigParam(p, raw) : def,
+    });
+  }
+  return out;
+}
+
+/** Evaluator channel map (`param:<id>`) for the transient slider overrides, clamped to each range. */
+export function rigParamChannels(rig: any, overrides: Record<string, number> = {}): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!overrides) return out;
+  for (const p of Array.isArray(rig?.params) ? rig.params : []) {
+    if (!p || typeof p.id !== 'string' || !p.id) continue;
+    const raw = overrides[p.id];
+    if (!finiteNum(raw)) continue;
+    out[`param:${p.id}`] = clampRigParam(p, raw);
+  }
+  return out;
+}
+
+export interface ModelPoseInput {
+  model: MeshModel | null;
+  rig: any | null;
+  anim: any | null;
+  clipId: string | null;
+  frame: number;
+  params?: Record<string, number>;
+}
+
+/** Evaluate the active clip frame (or the bind pose) with slider overrides; null when the rig cannot be posed. */
+export function evaluateModelPose(s: ModelPoseInput, opts: { mesh?: boolean } = {}): any | null {
   if (!s.model || !s.rig) return null;
   if (!(s.rig.skeleton?.joints || []).length) return null;
   try {
     const ctx = R3E.prepareRig3d(s.model, s.rig);
     const clip = findActiveClip(s);
-    const channels = clip ? R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 }) : {};
+    const channels: Record<string, any> = clip ? R3C.sampleClip(clip, s.frame, { fps: clip.fps ?? s.anim?.fps ?? 24 }) : {};
+    // Slider overrides layer over clip channels: an explicit slider value wins over a clip's own param key.
+    Object.assign(channels, rigParamChannels(s.rig, s.params || {}));
     return R3E.evaluatePose(ctx, channels, opts);
   } catch {
     return null;
@@ -118,7 +190,7 @@ export function evaluateModelPose(s: Pick<ModelState, 'model' | 'rig' | 'anim' |
 }
 
 /** Posed vertices for the active clip frame (or the bind pose), or null when no rig exists. */
-export function computePosed(s: Pick<ModelState, 'model' | 'rig' | 'anim' | 'clipId' | 'frame'>): MeshModel | null {
+export function computePosed(s: ModelPoseInput): MeshModel | null {
   return evaluateModelPose(s)?.model ?? null;
 }
 
@@ -190,7 +262,7 @@ export async function openModel(path: string) {
       error: null, tool: 'select' as ModelTool, view: 'persp' as ModelView, tick: mget().tick + 1,
       rigPath: rig ? paths.rig : null, rig, rigSaved, rigError,
       animPath: anim ? paths.anim : null, anim, animSaved, animError,
-      clipId, frame: 0, playing: false, scene: null,
+      clipId, frame: 0, playing: false, params: {}, scene: null,
     };
     mset({ ...next, posed: computePosed({ ...mget(), ...next } as ModelState) });
     try { localStorage.setItem('lastModel', path); } catch {}
@@ -203,7 +275,7 @@ export async function openModel(path: string) {
       reloadTick: mget().reloadTick + 1,
       savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select' as ModelTool, error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
-      posed: null, clipId: null, frame: 0, playing: false, scene: null,
+      posed: null, clipId: null, frame: 0, playing: false, params: {}, scene: null,
       tick: mget().tick + 1,
     });
     return false;
@@ -221,7 +293,7 @@ async function openScene3dModel(path: string): Promise<boolean> {
       error: null, tool: 'select', view: 'persp', tick: mget().tick + 1,
       rigPath: null, rig: null, rigSaved: '', rigError: null,
       animPath: null, anim: null, animSaved: '', animError: null,
-      posed: null, clipId: null, frame: 0, playing: false,
+      posed: null, clipId: null, frame: 0, playing: false, params: {},
       scene: loaded,
     });
     try { localStorage.setItem('lastModel', path); } catch {}
@@ -233,7 +305,7 @@ async function openScene3dModel(path: string): Promise<boolean> {
       reloadTick: mget().reloadTick + 1,
       savedText: '', savedBuffers: [], saveState: 'saved', past: [], future: [], sel: [], selJoint: null, tool: 'select', view: 'persp', error: String((e as Error)?.message || e),
       rigPath: null, rig: null, rigSaved: '', rigError: null, animPath: null, anim: null, animSaved: '', animError: null,
-      posed: null, clipId: null, frame: 0, playing: false, scene: null,
+      posed: null, clipId: null, frame: 0, playing: false, params: {}, scene: null,
       tick: mget().tick + 1,
     });
     return false;
@@ -592,6 +664,26 @@ export function modelRedo() {
   restoreSnapshot(snap, [...s.past, snapshotOf(s)].slice(-100), s.future.slice(1));
 }
 
+/** Set one transient rig parameter slider value (clamped to the parameter range); preview only. */
+export function setRigParam(id: string, value: number) {
+  const s = mget();
+  if (!s.doc || !s.rig || typeof id !== 'string' || !finiteNum(value)) return;
+  const param = (Array.isArray(s.rig.params) ? s.rig.params : []).find((p: any) => p && p.id === id);
+  if (!param) return;
+  const v = clampRigParam(param, value);
+  if (s.params[id] === v) return;
+  const next = { params: { ...s.params, [id]: v } };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+}
+
+/** Clear all transient parameter overrides so the pose returns to defaults (or the clip's own values). */
+export function resetRigParams() {
+  const s = mget();
+  if (!Object.keys(s.params || {}).length) return;
+  const next = { params: {} as Record<string, number> };
+  mset({ ...next, ...refreshPosed(next), tick: s.tick + 1 });
+}
+
 /** An external edit to the model or a sidecar (CLI, another app): take it, but undoably. */
 export async function onModelFs(path: string) {
   const s = mget();
@@ -616,7 +708,7 @@ export async function onModelFs(path: string) {
     if (path === s.path && loaded.text === cur.savedText) return false;
     mset({
       doc: loaded.doc, model: loaded.composed, savedText: loaded.text, saveState: 'saved', error: null,
-      reloadTick: cur.reloadTick + 1, scene: loaded, tick: cur.tick + 1,
+      reloadTick: cur.reloadTick + 1, scene: loaded, params: {}, tick: cur.tick + 1,
     });
     return true;
   }
@@ -631,7 +723,7 @@ export async function onModelFs(path: string) {
       reloadTick: cur.reloadTick + 1,
       savedText: loaded.savedText, savedBuffers: bufferSignatures(loaded.buffers), saveState: 'saved' as const, error: null,
       past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
-      sel: pruneSel(cur.sel, loaded.doc),
+      sel: pruneSel(cur.sel, loaded.doc), params: {},
     };
     mset({ ...next, ...refreshPosed(next), tick: cur.tick + 1 });
     return true;
@@ -646,7 +738,7 @@ export async function onModelFs(path: string) {
     if (cur.path !== s.path || canonical === cur.rigSaved) return false;
     const next = {
       rig, rigSaved: canonical, rigPath: path, rigError: null, saveState: 'saved' as const,
-      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
+      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [], params: {},
     };
     mset({ ...next, ...refreshPosed(next), tick: cur.tick + 1 });
     return true;
@@ -663,7 +755,7 @@ export async function onModelFs(path: string) {
     const clipId = cur.clipId && clipIds.includes(cur.clipId) ? cur.clipId : (clipIds[0] ?? null);
     const next = {
       anim, animSaved: canonical, animPath: path, animError: null, saveState: 'saved' as const, clipId,
-      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [],
+      past: cur.doc ? [...cur.past, snapshotOf(cur)].slice(-100) : cur.past, future: [], params: {},
     };
     const frame = clampFrame({ anim, clipId }, cur.frame);
     mset({ ...next, frame, playing: false, ...refreshPosed({ ...next, frame }), tick: cur.tick + 1 });

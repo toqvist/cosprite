@@ -2,7 +2,7 @@
 // degrees, scale), material fields (name, base colour, alpha mode, double-sided flag, base-colour
 // texture), bounds/statistics and the shared mesh validation report.
 import React, { useEffect, useMemo, useState } from 'react';
-import { useM, mset, mtoast, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels } from './mstore';
+import { useM, mset, mtoast, modelEditNode, modelEditMaterial, modelSetMaterialTexture, modelUndo, modelRedo, modelDeleteSelection, modelDuplicateSelection, selectJoint, poseJointProps, sampledChannels, rigParamRows, setRigParam, resetRigParams } from './mstore';
 import { GL, MM, MV, R3A, R3M } from './lib';
 import type { MeshModel, ModelNode, ValidationResult } from './lib';
 import { useStore, flatten } from '../store';
@@ -99,6 +99,7 @@ function GltfModelInspector() {
           {!nodes.length && <div className="faint" style={{ padding: '8px 12px' }}>No nodes</div>}
         </div>
       </div>
+      {rig && <RigParamsCard rig={rig} />}
       {rig && <JointsCard rig={rig} doc={doc} selJoint={selJoint} />}
       {rig && model && <RigCheckCard model={model} rig={rig} />}
       <div className="card grow">
@@ -429,6 +430,33 @@ function SceneInspector() {
               {summary.warnings.map((w, i) => <div key={'w' + i} className="w warn"><b className="mono">{w.code}</b> {w.message}</div>)}
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RigParamsCard({ rig }: { rig: any }) {
+  const params = useM((s) => s.params);
+  const rows = rigParamRows(rig, params);
+  if (!rows.length) return null;
+  const overridden = rows.some((p) => Object.prototype.hasOwnProperty.call(params, p.id));
+  return (
+    <div className="card params-card">
+      <div className="card-h">Rig parameters<span className="grow" /><span className="faint mono">{rows.length}</span></div>
+      <div className="section" style={{ paddingTop: 0 }}>
+        {rows.map((p) => (
+          <div className="row" key={p.id}>
+            <label htmlFor={`rig-param-${p.id}`} title={`${p.id} · ${fmt(p.min)}..${fmt(p.max)} · step ${fmt(p.step)} · default ${fmt(p.default)}`}>{p.name}</label>
+            <input id={`rig-param-${p.id}`} type="range" className="slider" min={p.min} max={p.max} step={p.step} value={p.value}
+              aria-label={`${p.name} parameter`} title={`${fmt(p.min)}..${fmt(p.max)} · step ${fmt(p.step)} · default ${fmt(p.default)}`}
+              onChange={(e) => setRigParam(p.id, Number(e.target.value))} />
+            <span className="mono" style={{ width: 38, textAlign: 'right' }}>{fmt(p.value)}</span>
+          </div>
+        ))}
+        <div className="row">
+          <label />
+          <button type="button" className="btn ghost" disabled={!overridden} title="Clear slider overrides and return to the default pose" onClick={() => resetRigParams()}>Reset pose</button>
         </div>
       </div>
     </div>

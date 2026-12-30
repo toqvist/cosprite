@@ -28,6 +28,7 @@ export default function ModelCanvas() {
   const anim = useM((s) => s.anim);
   const clipId = useM((s) => s.clipId);
   const frame = useM((s) => s.frame);
+  const params = useM((s) => s.params);
   const reloadTick = useM((s) => s.reloadTick);
   const grid = useM((s) => s.grid);
   const axes = useM((s) => s.axes);
@@ -249,9 +250,9 @@ export default function ModelCanvas() {
     const viewer = viewerRef.current;
     if (!viewer) return;
     if (!showBones || !rig || !model) { viewer.setBones(null, null); return; }
-    const pose = evaluateModelPose({ model, rig, anim, clipId, frame }, { mesh: false });
+    const pose = evaluateModelPose({ model, rig, anim, clipId, frame, params }, { mesh: false });
     viewer.setBones(rig, pose);
-  }, [showBones, rig, model, anim, clipId, frame, ready]);
+  }, [showBones, rig, model, anim, clipId, frame, params, ready]);
   useEffect(() => { if (fit) viewerRef.current?.frame(); }, [fit]);
 
   useEffect(() => {

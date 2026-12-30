@@ -282,16 +282,22 @@ function clampFrame(s: Pick<ModelState, 'anim' | 'clipId'>, frame: number) {
 // ---------------------------------------------------------------------------------------
 // open / save / history
 
+// Only the latest open may write state; path, doc and model change together when it completes so
+// the viewport never sees a new path paired with the previous file's geometry.
+let openSeq = 0;
+
 export async function openModel(path: string) {
+  const seq = ++openSeq;
   await flushModelSave();
-  mset({ path, error: null });
-  if (isScene3dPath(path)) return openScene3dModel(path);
+  if (seq !== openSeq) return false;
+  mset({ error: null });
+  if (isScene3dPath(path)) return openScene3dModel(path, seq);
   try {
     const loaded = await loadModelFile(path);
-    if (mget().path !== path) return false; // another file was opened while this one loaded
+    if (seq !== openSeq) return false;
     const paths = sidecarPaths(path);
     const [rigText, animText] = await Promise.all([readOptional(paths.rig), readOptional(paths.anim)]);
-    if (mget().path !== path) return false;
+    if (seq !== openSeq) return false;
     let rig: any = null, rigError: string | null = null, rigSaved = '';
     if (rigText != null) {
       try { rig = R3.parseRig3d(rigText); rigSaved = R3.stringifyRig3d(rig); }
@@ -317,7 +323,7 @@ export async function openModel(path: string) {
     try { localStorage.setItem('lastModel', path); } catch {}
     return true;
   } catch (e) {
-    if (mget().path !== path) return false;
+    if (seq !== openSeq) return false;
     const failedSource = modelFormat(path);
     mset({
       path, format: failedSource ? editableFormat(failedSource) : null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {},
@@ -333,10 +339,10 @@ export async function openModel(path: string) {
   }
 }
 
-async function openScene3dModel(path: string): Promise<boolean> {
+async function openScene3dModel(path: string, seq: number): Promise<boolean> {
   try {
     const loaded = await loadSceneFile(path, { distance: 0 });
-    if (mget().path !== path) return false;
+    if (seq !== openSeq) return false;
     mset({
       path, format: 'scene3d', doc: loaded.doc, model: loaded.composed, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,
@@ -351,7 +357,7 @@ async function openScene3dModel(path: string): Promise<boolean> {
     try { localStorage.setItem('lastModel', path); } catch {}
     return true;
   } catch (e) {
-    if (mget().path !== path) return false;
+    if (seq !== openSeq) return false;
     mset({
       path, format: 'scene3d', doc: null, model: null, bin: null, buffers: null, images: {},
       reloadTick: mget().reloadTick + 1,

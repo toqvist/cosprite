@@ -221,7 +221,7 @@ export function analyzeRig3d(model, rig, anim, opts = {}) {
   const warnings = [...checks.warnings.map((w) => ({ ...w, level: w.level || 'warn' }))];
   const clips = {};
   if (anim) {
-    const av = validateAnim3d(anim, rig);
+    const av = validateAnim3d(anim, rig, model);
     for (const e of av.errors) errors.push({ ...e, path: e.path ? `anim.${e.path}` : 'anim' });
     for (const w of av.warnings) warnings.push({ ...w, level: 'warn' });
   }
@@ -249,6 +249,10 @@ export function analyzeRig3d(model, rig, anim, opts = {}) {
       }
     }
   }
+  const springs = Array.isArray(rig?.springs) ? rig.springs : [];
+  const params = Array.isArray(rig?.params) ? rig.params : [];
+  const shapes = Array.isArray(rig?.shapes) ? rig.shapes : [];
+  const switches = Array.isArray(rig?.switches) ? rig.switches : [];
   return {
     ok: errors.length === 0,
     errors,
@@ -260,7 +264,15 @@ export function analyzeRig3d(model, rig, anim, opts = {}) {
       constraints: (rig?.constraints || []).length,
       ikChains: (rig?.ik || []).map((k) => ({ id: k.id, joints: k.joints || k.bones || [], target: k.target })),
       constraintTypes: (rig?.constraints || []).map((c) => c.type),
+      springs: springs.length,
+      params: params.length,
+      shapes: shapes.length,
+      switches: switches.length,
     },
+    springs,
+    params,
+    shapes,
+    switches,
     weights: checks.weights,
     clips,
   };

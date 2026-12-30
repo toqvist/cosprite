@@ -1,14 +1,21 @@
-// anim3d.json: clips of joint channels for a 3D rig. Format: cosprite/anim3d@1.
+// anim3d.json: clips of joint, parameter, shape and switch channels for a 3D rig.
+// Format: cosprite/anim3d@1.
 //
-// A channel target is `joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>`. Rotation channels are Euler
-// degree offsets from the joint's bind rotation (X then Y then Z), translation channels are unit
-// offsets from bind translation, and scale channels multiply bind scale (neutral 1).
-// Scalar curve evaluation is shared with the 2D rig through shared/rig/curves.js.
+// Channel targets are:
+//   joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>  rotation/translation offsets, scale multipliers
+//   param:<id>                               a named rig parameter (clamped to its range)
+//   shape:<node>.<name>                      a blend shape weight (0..1)
+//   switch:<id>.active                       which node variant a switch shows (stepped)
+// Rotation channels are Euler degree offsets from the joint's bind rotation (X then Y then Z),
+// translation channels are unit offsets from bind translation, and scale channels multiply bind
+// scale (neutral 1). Scalar curve evaluation is shared with the 2D rig through shared/rig/curves.js.
 import { evalTrack, EASES } from '../rig/curves.js';
+import { mapValue } from '../rig/clips.js';
 
 export const ANIM3D_FORMAT = 'cosprite/anim3d@1';
 export const JOINT_PROPS = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz', 'sx', 'sy', 'sz'];
-const TARGET_RE = /^joint:(.+)\.((?:r|t|s)[xyz])$/;
+const JOINT_TARGET_RE = /^joint:(.+)\.((?:r|t|s)[xyz])$/;
+const SHAPE_TARGET_RE = /^shape:(.+)\.([^.]+)$/;
 const EASE_NAMES = Object.keys(EASES);
 const INTERPS = new Set(['auto', 'bezier', 'linear', 'step', 'hold']);
 
@@ -78,10 +85,27 @@ export function stringifyAnim3d(doc) {
   return JSON.stringify(out, null, 2) + '\n';
 }
 
+export function parseTarget(target) {
+  const s = String(target || '');
+  let m = JOINT_TARGET_RE.exec(s);
+  if (m) return { kind: 'joint', joint: m[1], id: m[1], prop: m[2] };
+  m = /^param:(.+)$/.exec(s);
+  if (m) return { kind: 'param', id: m[1], prop: null };
+  m = SHAPE_TARGET_RE.exec(s);
+  if (m) return { kind: 'shape', node: m[1], id: m[1], name: m[2] };
+  m = /^switch:(.+)$/.exec(s);
+  if (m) {
+    let id = m[1];
+    if (id.endsWith('.active')) id = id.slice(0, -'.active'.length);
+    if (!id) return null;
+    return { kind: 'switch', id, prop: 'active' };
+  }
+  return null;
+}
+
 export function parseJointTarget(target) {
-  const m = TARGET_RE.exec(String(target || ''));
-  if (!m) return null;
-  return { joint: m[1], prop: m[2] };
+  const t = parseTarget(target);
+  return t && t.kind === 'joint' ? { joint: t.joint, prop: t.prop } : null;
 }
 
 export function jointTarget(jointId, prop) {
@@ -101,6 +125,16 @@ export function clipFrame(clip, f) {
   return t;
 }
 
+function sampleTrack(tr, t, ctx) {
+  const kind = parseTarget(tr.target)?.kind;
+  if (kind === 'switch' && (tr.keys || []).some((k) => isNum(k.v))) {
+    // Numeric switch values are variant indices, not interpolated weights.
+    const keys = (tr.keys || []).map((k, i) => ({ ...k, interp: i < tr.keys.length - 1 ? 'step' : k.interp }));
+    return evalTrack({ ...tr, keys }, t, ctx);
+  }
+  return evalTrack(tr, t, ctx);
+}
+
 /** Sample every unmuted track of a clip at frame f: { target: value }. */
 export function sampleClip(clip, f, ctx = {}) {
   const noWrap = ctx.wrap === false;
@@ -113,13 +147,84 @@ export function sampleClip(clip, f, ctx = {}) {
   const out = {};
   for (const tr of clip?.tracks || []) {
     if (!tr || !tr.target || tr.mute) continue;
-    out[tr.target] = evalTrack(tr, t, ctx);
+    out[tr.target] = sampleTrack(tr, t, ctx);
   }
   return out;
 }
 
-/** Validate an anim3d document; with `rig`, joint ids must exist in the skeleton. */
-export function validateAnim3d(animInput, rig = null) {
+/** Piecewise-linear parameter drivers for 3D channels (params clamp to their range). */
+export function applyDrivers(rig, channels) {
+  const out = { ...channels };
+  const params = {};
+  const list = Array.isArray(rig?.params) ? rig.params : [];
+  for (const p of list) {
+    if (!p || !p.id) continue;
+    const raw = channels['param:' + p.id];
+    const v = typeof raw === 'number' ? raw : (p.default ?? 0);
+    params[p.id] = Math.max(p.min ?? -Infinity, Math.min(p.max ?? Infinity, v));
+  }
+  for (const p of list) {
+    if (!p || !p.id) continue;
+    const x = params[p.id];
+    for (const d of p.drive || []) {
+      let y;
+      if (d.map) y = mapValue(d.map, x);
+      else y = x * (d.factor ?? 1) + (d.offset || 0);
+      if (y === undefined) continue;
+      const t = parseTarget(d.target);
+      if (!t) continue;
+      if (typeof y !== 'number') {
+        // A swap from a parameter left at its default must not hide the clip's own swap keys.
+        if (typeof channels['param:' + p.id] !== 'number' && out[d.target] !== undefined) continue;
+        out[d.target] = y;
+        continue;
+      }
+      const isScale = t.kind === 'joint' && ['sx', 'sy', 'sz'].includes(t.prop);
+      const prev = out[d.target];
+      if (isScale) out[d.target] = (typeof prev === 'number' ? prev : 1) * y;
+      else out[d.target] = (typeof prev === 'number' ? prev : 0) + y;
+    }
+  }
+  for (const p of list) if (p && p.id) out['param:' + p.id] = params[p.id];
+  return { channels: out, params };
+}
+
+function resolveNodeRef(model, ref) {
+  if (Number.isInteger(ref)) return ref;
+  if (typeof ref !== 'string' || !ref.trim()) return -1;
+  const nodes = model?.nodes;
+  if (Array.isArray(nodes)) {
+    const byName = nodes.findIndex((n) => n && n.name === ref);
+    if (byName >= 0) return byName;
+    if (/^\d+$/.test(ref)) { const i = Number(ref); if (i >= 0 && i < nodes.length) return i; }
+    return -1;
+  }
+  return /^\d+$/.test(ref) ? Number(ref) : null;
+}
+
+function shapeMatches(rig, model, nodeRef, name) {
+  const resolved = resolveNodeRef(model, nodeRef);
+  for (const s of rig?.shapes || []) {
+    if (!s || s.name !== name) continue;
+    // Without the mesh, only the shape name can be checked.
+    if (!model) return true;
+    if (resolved != null && resolved !== -1 && resolveNodeRef(model, s.node) === resolved) return true;
+    if (String(s.node) === String(nodeRef)) return true;
+  }
+  return false;
+}
+
+function switchMatches(rig, model, id) {
+  for (const sw of rig?.switches || []) {
+    if (!sw) continue;
+    if (sw.id === id || String(sw.node) === String(id)) return true;
+    if (Array.isArray(model?.nodes) && sw.node != null && model.nodes[sw.node]?.name === id) return true;
+  }
+  return false;
+}
+
+/** Validate an anim3d document; with `rig` (and optionally `model`), targets must exist. */
+export function validateAnim3d(animInput, rig = null, model = null) {
   const errors = [], warnings = [];
   const err = (code, path, message, extra = {}) => errors.push({ code, path, message, ...extra });
   const warn = (code, path, message, extra = {}) => warnings.push({ code, path, message, ...extra });
@@ -128,6 +233,7 @@ export function validateAnim3d(animInput, rig = null) {
   try { anim = parseAnim3d(animInput); } catch (e) { err(e.code || 'bad-anim3d', 'anim', e.message); return { ok: false, errors, warnings }; }
   if ((rawFps != null && (!isNum(rawFps) || rawFps <= 0)) || !isNum(anim.fps) || anim.fps <= 0) err('bad-fps', 'fps', 'fps must be a positive number');
   const jointIds = rig ? new Set((rig.skeleton?.joints || []).map((j) => j.id)) : null;
+  const paramIds = rig ? new Set((rig.params || []).map((p) => p?.id).filter(Boolean)) : null;
   const clipIds = new Set();
   anim.clips.forEach((clip, ci) => {
     const path = `clips[${ci}]`;
@@ -142,20 +248,31 @@ export function validateAnim3d(animInput, rig = null) {
     (clip.tracks || []).forEach((tr, ti) => {
       const tp = `${path}.tracks[${ti}]`;
       if (!tr || typeof tr !== 'object') { err('bad-track', tp, 'track must be an object'); return; }
-      const parsed = parseJointTarget(tr.target);
-      if (!parsed) err('bad-target', tp, `bad target "${tr.target}" (use joint:<id>.<${JOINT_PROPS.join('|')}>)`);
+      const parsed = parseTarget(tr.target);
+      if (!parsed) err('bad-target', tp, `bad target "${tr.target}" (use joint:<id>.<${JOINT_PROPS.join('|')}>, param:<id>, shape:<node>.<name> or switch:<id>.active)`);
       else {
-        if (jointIds && !jointIds.has(parsed.joint)) err('unknown-joint', tp, `track targets unknown joint "${parsed.joint}"`);
+        if (parsed.kind === 'joint') {
+          if (jointIds && !jointIds.has(parsed.joint)) err('unknown-joint', tp, `track targets unknown joint "${parsed.joint}"`);
+        } else if (parsed.kind === 'param') {
+          if (rig && !paramIds.has(parsed.id)) err('unknown-param', tp, `track targets unknown parameter "${parsed.id}"`);
+        } else if (parsed.kind === 'shape') {
+          if (rig && !shapeMatches(rig, model, parsed.node, parsed.name)) err('unknown-shape', tp, `track targets unknown shape "${parsed.node}.${parsed.name}"`);
+        } else if (parsed.kind === 'switch') {
+          if (rig && !switchMatches(rig, model, parsed.id)) err('unknown-switch', tp, `track targets unknown switch "${parsed.id}"`);
+        }
         if (targets.has(tr.target)) warn('duplicate-track', tp, `duplicate track for "${tr.target}"`);
         targets.add(tr.target);
       }
       if (!Array.isArray(tr.keys)) { err('bad-keys', tp, 'track needs a keys array'); return; }
       if (!tr.keys.length) warn('empty-track', tp, `track "${tr.target}" has no keys`);
+      const isSwitch = parsed?.kind === 'switch';
       tr.keys.forEach((k, ki) => {
         const kp = `${tp}.keys[${ki}]`;
         if (!k || typeof k !== 'object') { err('bad-key', kp, 'key must be {f, v}'); return; }
         if (!isNum(k.f)) err('bad-key', kp, 'key frame f must be a finite number');
-        if (!isNum(k.v)) err('bad-key', kp, 'key value v must be a finite number');
+        if (isSwitch) {
+          if (typeof k.v !== 'string' && !isNum(k.v)) err('bad-key', kp, 'switch key value v must be a string or variant index');
+        } else if (!isNum(k.v)) err('bad-key', kp, 'key value v must be a finite number');
         if (k.interp != null && !INTERPS.has(k.interp)) err('bad-interp', kp, `unknown interpolation "${k.interp}"`);
         if (k.ease != null) {
           const ok = Array.isArray(k.ease) ? k.ease.length === 4 && k.ease.every(isNum) : EASE_NAMES.includes(k.ease);
@@ -171,6 +288,20 @@ export function validateAnim3d(animInput, rig = null) {
 export function listJointChannels(rig) {
   const out = [];
   for (const j of rig?.skeleton?.joints || []) for (const p of JOINT_PROPS) out.push(jointTarget(j.id, p));
+  return out;
+}
+
+/** Every channel a rig can animate, including parameters, shapes and switches. */
+export function listChannels(rig, model = null) {
+  const out = listJointChannels(rig);
+  for (const p of rig?.params || []) if (p?.id) out.push(`param:${p.id}`);
+  const nodes = model?.nodes || [];
+  for (const s of rig?.shapes || []) {
+    if (!s || !s.name) continue;
+    const node = Number.isInteger(s.node) ? (nodes[s.node]?.name ?? s.node) : s.node;
+    out.push(`shape:${node}.${s.name}`);
+  }
+  for (const sw of rig?.switches || []) if (sw?.id) out.push(`switch:${sw.id}.active`);
   return out;
 }
 

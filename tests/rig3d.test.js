@@ -20,7 +20,7 @@ import { validateMesh } from '../shared/mesh/validate.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
 import { analyzeRig3d } from '../shared/rig3d/analyze.js';
 import { applyOps } from '../shared/rig3d/api.js';
-import { quatRotate, eulerDegFromQuat } from '../shared/rig3d/math.js';
+import { quatRotate, eulerDegFromQuat, quatAngleDeg } from '../shared/rig3d/math.js';
 import { renderFourView } from '../shared/mesh/render.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +29,11 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rig3d-test-'));
 const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
 const modelOf = () => loadMesh(skinnedGLB());
 const near = (v, d = 6) => Number(Number(v).toFixed(d));
+
+function rigState() {
+  const { json, bin } = skinnedDoc();
+  return { doc: json, bin: null, buffers: [bin], rig: barRig(), anim: anim3d([]), gltfName: 'body.glb' };
+}
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 /** A three-joint chain (three unit segments) plus a look control, independent of the skinned bar. */
@@ -606,6 +611,155 @@ describe('rig3d extended IK and constraint validation', () => {
   });
 });
 
+describe('rig3d parameters, shapes, switches and roles', () => {
+  it('evaluates parameters with range, step, default and drivers on shapes and joints', () => {
+    const res = applyOps(rigState(), [
+      { op: 'addShape', node: 'Body', name: 'smile', move: [[2, 0.25, 0, 0], [3, 0.25, 0, 0]] },
+      { op: 'addParam', id: 'smile', min: 0, max: 1, step: 0.1, default: 0, drive: [{ target: 'shape:Body.smile', map: [[0, 0], [1, 1]] }] },
+      { op: 'addParam', id: 'bend', min: -1, max: 1, default: 0, drive: [{ target: 'joint:base.rx', map: [[-1, -45], [0, 0], [1, 45]] }] },
+    ]);
+    expect(res.state.rig.params[0]).toMatchObject({ id: 'smile', min: 0, max: 1, step: 0.1, default: 0 });
+    expect(res.state.rig.shapes[0]).toMatchObject({ node: 0, name: 'smile', deltas: [[2, 0.25, 0, 0], [3, 0.25, 0, 0]] });
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    const ctx = prepareRig3d(model, res.state.rig);
+    const rest = evaluatePose(ctx, {});
+    expect(rest.params).toMatchObject({ smile: 0, bend: 0 });
+    expect(rest.model.primitives[0].positions[6]).toBeCloseTo(-0.25, 6);
+    const half = evaluatePose(ctx, { 'param:smile': 0.5 });
+    expect(half.params.smile).toBe(0.5);
+    expect(half.model.primitives[0].positions[6]).toBeCloseTo(-0.125, 6);
+    const full = evaluatePose(ctx, { 'param:smile': 1, 'param:bend': 5 });
+    expect(full.params).toMatchObject({ smile: 1, bend: 1 });
+    expect(full.model.primitives[0].positions[6]).toBeCloseTo(0, 6);
+    // param clamp to max 1 drives base.rx to 45°: tip at (0, 1, 0) rotates to (0, cos45, sin45)
+    expect(full.joints.tip.worldPos[1]).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(full.joints.tip.worldPos[2]).toBeCloseTo(Math.SQRT1_2, 6);
+    // a clip drives the parameter and the shape follows
+    const clip = anim3d([{ id: 'grin', length: 10, loop: false, tracks: [
+      { target: 'param:smile', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] },
+      { target: 'param:bend', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] },
+    ] }]);
+    const mid = evaluateFrame(model, res.state.rig, clip, 'grin', 5);
+    expect(mid.params.smile).toBeCloseTo(0.5, 6);
+    expect(mid.model.primitives[0].positions[6]).toBeCloseTo(-0.125, 6);
+  });
+
+  it('simulates spring follow-through that lags, settles and is deterministic', () => {
+    const res = applyOps(rigState(), [
+      { op: 'addSpring', id: 'flop', joints: ['tip'], stiffness: 120, damping: 8, inertia: 0 },
+      { op: 'addClip', id: 'kick', length: 30, loop: false },
+      { op: 'setKey', clip: 'kick', target: 'joint:base.rx', keys: [{ f: 0, v: 0, interp: 'step' }, { f: 4, v: 60, interp: 'step' }, { f: 30, v: 60 }] },
+    ]);
+    expect(res.state.rig.springs[0]).toMatchObject({ id: 'flop', joints: ['tip'], stiffness: 120, damping: 8 });
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    const rest = evaluateFrame(model, res.state.rig, res.state.anim, 'kick', 0);
+    expect(quatAngleDeg(rest.joints.tip.r, [0, 0, 0, 1])).toBeLessThan(1e-6);
+    const kick = evaluateFrame(model, res.state.rig, res.state.anim, 'kick', 6);
+    const lag = quatAngleDeg(kick.joints.tip.r, [0, 0, 0, 1]);
+    expect(lag).toBeGreaterThan(1);
+    const settled = evaluateFrame(model, res.state.rig, res.state.anim, 'kick', 30);
+    expect(quatAngleDeg(settled.joints.tip.r, [0, 0, 0, 1])).toBeLessThan(lag);
+    const again = evaluateFrame(model, res.state.rig, res.state.anim, 'kick', 6);
+    expect(Array.from(again.model.primitives[0].positions)).toEqual(Array.from(kick.model.primitives[0].positions));
+    // without a spring the tip follows the parent rigidly
+    const plain = barRig();
+    const noSpring = evaluateFrame(model, plain, res.state.anim, 'kick', 6);
+    expect(quatAngleDeg(noSpring.joints.tip.r, [0, 0, 0, 1])).toBeLessThan(1e-6);
+  });
+
+  it('applies blend shapes and switches variants from clips', () => {
+    const { json, bin } = cubeDoc();
+    json.nodes = [
+      { name: 'body', mesh: 0 },
+      { name: 'Eyes', children: [2, 3] },
+      { name: 'open', mesh: 0 },
+      { name: 'shut', mesh: 0, translation: [3, 0, 0] },
+    ];
+    json.scenes = [{ nodes: [0, 1] }];
+    const state = { doc: json, bin: null, buffers: [bin], rig: { format: 'cosprite/rig3d@1', gltf: 'cube.glb', skeleton: { joints: [], roles: {} }, ik: [], constraints: [], controls: [], meta: {} }, anim: null, gltfName: 'cube.glb' };
+    const res = applyOps(state, [
+      { op: 'addSwitch', id: 'eyes', node: 'Eyes', active: 'open' },
+      { op: 'addShape', node: 'body', name: 'tall', move: [[2, 0, 0.5, 0]] },
+    ]);
+    expect(res.state.rig.switches[0]).toMatchObject({ id: 'eyes', active: 'open', variants: { open: 2, shut: 3 } });
+    const model = loadMesh(res.state.doc, { buffers: res.state.buffers });
+    const ctx = prepareRig3d(model, res.state.rig);
+    const open = evaluatePose(ctx, {});
+    expect(open.switches.eyes).toBe('open');
+    expect(open.model.primitives.map((p) => p.nodeIndex)).toEqual([0, 2]);
+    const shut = evaluatePose(ctx, { 'switch:eyes.active': 'shut' });
+    expect(shut.switches.eyes).toBe('shut');
+    expect(shut.model.primitives.map((p) => p.nodeIndex)).toEqual([0, 3]);
+    const clip = anim3d([
+      { id: 'blink', length: 10, loop: false, tracks: [{ target: 'switch:eyes.active', keys: [{ f: 0, v: 'open' }, { f: 5, v: 'shut' }] }] },
+      { id: 'morph', length: 10, loop: false, tracks: [{ target: 'shape:body.tall', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 10, v: 1, interp: 'linear' }] }] },
+    ]);
+    expect(evaluateFrame(model, res.state.rig, clip, 'blink', 5).switches.eyes).toBe('shut');
+    const morphed = evaluateFrame(model, res.state.rig, clip, 'morph', 10);
+    expect(morphed.model.bounds.max[1]).toBeCloseTo(1.5, 6);
+  });
+
+  it('merges role mappings with setRoles', () => {
+    const res = applyOps(rigState(), [{ op: 'setRoles', roles: { arm_l: ['base', 'tip'], facing: 'front', ground: 0 } }]);
+    expect(res.state.rig.skeleton.roles).toMatchObject({ root: 'base', arm_l: ['base', 'tip'], facing: 'front', ground: 0 });
+    expect(() => applyOps(rigState(), [{ op: 'setRoles', roles: { arm_l: 'ghost' } }])).toThrow(/unknown/);
+  });
+
+  it('rejects invalid spring, param, shape, switch and clip targets', () => {
+    const s = rigState();
+    const before = JSON.stringify(s.rig);
+    expect(() => applyOps(s, [{ op: 'addSpring', id: 's', joints: ['ghost'] }])).toThrow(/unknown joint/);
+    expect(() => applyOps(s, [{ op: 'addParam', id: 'p', min: 1, max: 0 }])).toThrow(/greater than/);
+    expect(() => applyOps(s, [{ op: 'addParam', id: 'p', step: 0 }])).toThrow(/step/);
+    expect(() => applyOps(s, [{ op: 'addParam', id: 'p', drive: [{ target: 'nonsense' }] }])).toThrow(/bad drive target/);
+    expect(() => applyOps(s, [{ op: 'addShape', node: 'Body', name: 'bad', move: [[99, 1, 0, 0]] }])).toThrow(/does not exist/);
+    expect(() => applyOps(s, [{ op: 'addShape', node: 'Body', name: 'bad', positions: [[0, 0, 0]] }])).toThrow(/needs 4 vertices/);
+    expect(() => applyOps(s, [{ op: 'addSwitch', id: 'x', node: 'Body' }])).toThrow(/no child nodes/);
+    expect(() => applyOps(s, [{ op: 'addSwitch', id: 'x', node: 'Body', variants: { a: 'ghost' } }])).toThrow(/unknown node/);
+    expect(JSON.stringify(s.rig)).toBe(before);
+    const bad = barRig();
+    bad.springs = [{ id: 's', joints: ['ghost'] }];
+    bad.params = [{ id: 'p', min: 2, max: 1, step: -1, default: 0, drive: [{ target: 'shape:Body.missing' }] }];
+    bad.shapes = [{ node: 99, name: 's', deltas: [[0, 1, 0, 0]] }];
+    bad.switches = [{ id: 'x', node: 99, active: 'a', variants: { a: 99 } }];
+    const rep = validateRig3d(bad, { model: modelOf() });
+    expect(rep.ok).toBe(false);
+    expect(rep.errors.map((e) => e.code)).toEqual(expect.arrayContaining(['spring-joint', 'param-range', 'bad-param-step', 'shape-node', 'switch-node', 'drive-target-unknown']));
+    const anim = anim3d([{ id: 'bad', length: 10, tracks: [
+      { target: 'param:missing', keys: [{ f: 0, v: 0 }] },
+      { target: 'shape:Body.missing', keys: [{ f: 0, v: 0 }] },
+      { target: 'switch:missing.active', keys: [{ f: 0, v: 'a' }] },
+    ] }]);
+    const av = validateAnim3d(anim, bad, modelOf());
+    expect(av.errors.map((e) => e.code)).toEqual(expect.arrayContaining(['unknown-param', 'unknown-shape', 'unknown-switch']));
+    // apply validates against raw glTF nodes before a model is loaded.
+    const rawDoc = { nodes: [{ name: 'Body' }, { name: 'Eyes', children: [2, 3] }, { name: 'open' }, { name: 'shut' }] };
+    const rawRig = { format: 'cosprite/rig3d@1', gltf: 'body.glb', skeleton: { joints: [], roles: {} }, ik: [], constraints: [], controls: [], switches: [{ id: 'eyes', node: 1, active: 'open' }] };
+    expect(validateRig3d(rawRig, { model: rawDoc }).errors).toEqual([]);
+    const noModel = { ...rawRig, shapes: [{ node: 0, name: 'smile', deltas: [[0, 0.1, 0, 0]] }], params: [{ id: 'smile', min: 0, max: 1, step: 0.1, default: 0, drive: [{ target: 'shape:Body.smile', map: [[0, 0], [1, 1]] }] }] };
+    expect(validateRig3d(noModel).errors).toEqual([]);
+  });
+
+  it('loads older rig sidecars without the new optional parts', () => {
+    const old = parseRig3d(JSON.stringify({
+      format: 'cosprite/rig3d@1', gltf: 'body.glb',
+      skeleton: { joints: barRig().skeleton.joints, roles: { root: 'base', hips: 'base' } },
+      ik: [], constraints: [], controls: [], meta: {},
+    }));
+    expect(old.springs).toBeUndefined();
+    expect(old.params).toBeUndefined();
+    expect(old.shapes).toBeUndefined();
+    expect(old.switches).toBeUndefined();
+    expect(validateRig3d(old, { model: modelOf() }).ok).toBe(true);
+    const text = stringifyRig3d(old);
+    expect(text).not.toMatch(/"springs"|"params"|"shapes"|"switches"/);
+    expect(parseRig3d(text)).toEqual(old);
+    const pose = evaluatePose(prepareRig3d(modelOf(), old), { 'joint:base.rx': 90 });
+    expect(pose.joints.tip.worldPos.map((v) => near(v))).toEqual([0, 0, 1]);
+  });
+});
+
+
 describe('bin/rig3d.mjs CLI', () => {
   it('prints info for a model with rig and clips', () => {
     const dir = tmp();
@@ -859,6 +1013,49 @@ describe('bin/rig3d.mjs CLI', () => {
     const all = spawnSync('ffmpeg', ['-v', 'error', '-i', out, '-f', 'null', '-'], { encoding: 'utf8' });
     expect(all.status).toBe(0);
   });
+
+  it('reports springs, params, shapes and switches in info and analyze', () => {
+    const dir = tmp();
+    const res = applyOps(rigState(), [
+      { op: 'addShape', node: 'Body', name: 'smile', move: [[2, 0.25, 0, 0]] },
+      { op: 'addParam', id: 'smile', min: 0, max: 1, step: 0.25, default: 0, drive: [{ target: 'shape:Body.smile', map: [[0, 0], [1, 1]] }] },
+      { op: 'addSpring', id: 'flop', joints: ['tip'], stiffness: 120, damping: 8 },
+      { op: 'addClip', id: 'demo', length: 12, loop: false },
+      { op: 'setKey', clip: 'demo', target: 'param:smile', keys: [{ f: 0, v: 0, interp: 'linear' }, { f: 12, v: 1, interp: 'linear' }] },
+    ]);
+    const glb = path.join(dir, 'body.glb');
+    const rig = path.join(dir, 'body.rig3d.json');
+    const anim = path.join(dir, 'body.anim3d.json');
+    fs.writeFileSync(glb, skinnedGLB());
+    fs.writeFileSync(rig, stringifyRig3d(res.state.rig));
+    fs.writeFileSync(anim, stringifyAnim3d(res.state.anim));
+    const info = runCli(['info', glb, '--json']);
+    expect(info.status).toBe(0);
+    const infoJson = JSON.parse(info.stdout);
+    expect(infoJson.rig.springs.map((s) => s.id)).toEqual(['flop']);
+    expect(infoJson.rig.params).toEqual([expect.objectContaining({ id: 'smile', min: 0, max: 1, step: 0.25, default: 0 })]);
+    expect(infoJson.rig.shapes[0]).toMatchObject({ node: 0, name: 'smile' });
+    const helpInfo = runCli(['info', glb]);
+    expect(helpInfo.status).toBe(0);
+    expect(helpInfo.stdout).toMatch(/springs.*params.*shapes.*switches/);
+    expect(helpInfo.stdout).toMatch(/param smile/);
+    expect(helpInfo.stdout).toMatch(/shape 0\.smile/);
+    const an = runCli(['analyze', glb, '--json']);
+    expect(an.status).toBe(0);
+    const rep = JSON.parse(an.stdout);
+    expect(rep.ok).toBe(true);
+    expect(rep.skeleton).toMatchObject({ springs: 1, params: 1, shapes: 1, switches: 0 });
+    expect(rep.springs.map((s) => s.id)).toEqual(['flop']);
+    expect(rep.params.map((p) => p.id)).toEqual(['smile']);
+    expect(rep.clips.demo.warnings).toEqual([]);
+    const human = runCli(['analyze', glb]);
+    expect(human.stdout).toMatch(/rig parts: 1 springs, 1 params, 1 shapes, 0 switches/);
+    expect(human.stdout).toMatch(/spring flop/);
+    const help = runCli(['help']);
+    expect(help.stdout).toMatch(/addSpring/);
+    expect(help.stdout).toMatch(/shape:<node>\.<name>/);
+  });
+
 
   it('fails clearly on a missing rig or malformed ops file', () => {
     const dir = tmp();

@@ -7,9 +7,11 @@ description: Use when giving a cosprite 3D glTF model a skeleton and skin (riggi
 
 Rig data lives in a sidecar next to the model: `body.glb` gets `body.rig3d.json`
 (`cosprite/rig3d@1`). The `.glb` keeps the mesh, materials and skin weights (`JOINTS_0`/
-`WEIGHTS_0` + inverse bind matrices); the sidecar holds the joints, roles, IK and limits.
-Never hand-edit either: write ops to a JSON list and run `{{RIG3D}} apply <model.glb> ops.json`.
-The op list is atomic — if any op fails, no file changes and the error names the op.
+`WEIGHTS_0` + inverse bind matrices); the sidecar holds the joints, roles, IK, limits, springs,
+parameters, blend shapes and switches. Older sidecars without those new parts stay readable:
+they are all optional. Never hand-edit either: write ops to a JSON list and run
+`{{RIG3D}} apply <model.glb> ops.json`. The op list is atomic — if any op fails, no file changes
+and the error names the op.
 
 ```sh
 {{RIG3D}} info    <model.glb> [--json]                 # skins, joints, roles, clips
@@ -93,8 +95,36 @@ reports `unweighted-vertex` and `weight-sum` problems; fix them with another `bi
     The source delta is measured from bind (rotation in degrees, translation in units, scale as a
     multiplier minus 1); destination rotation and translation add it, scale multiplies by
     `1 + delta`.
+- Roles: `{ "op": "setRoles", "roles": { "head": "head", "arm_l": ["upperarm_l", "forearm_l"], "ground": 0 } }`
+  merges into `skeleton.roles`; every value must name existing joints (except `ground` numbers
+  and `facing` strings). Use it for limb chains and attachment role names the motion code reads.
 
-## 4. Check the rig
+## 4. Springs, parameters, shapes and switches
+
+- **Springs** (secondary follow-through): `{ "op": "addSpring", "id": "scarf", "joints": ["scarf1", "scarf2"], "stiffness": 120, "damping": 8, "gravity": 0, "inertia": 0.5, "mix": 1, "limit": 80 }`.
+  Each joint's world rotation chases the animated target like a damped angular spring; stiffness
+  100–160 and damping 6–10 are a good start, `gravity` pulls the chain down, `limit` caps lag
+  degrees and `mix` blends with FK. Simulated at fixed substeps from the clip start, so the same
+  frame always gives the same pose (`addSpring` also accepts `bones` as an alias for `joints`).
+- **Parameters**: `{ "op": "addParam", "id": "smile", "min": 0, "max": 1, "step": 0.05, "default": 0, "drive": [{ "target": "shape:Body.smile", "map": [[0, 0], [1, 1]] }, { "target": "switch:eyes.active", "map": [[0, "open"], [1, "shut"]] }] }`.
+  A parameter is one named number in a range with a default and UI `step`. Each `drive` entry
+  maps it piecewise-linearly (`map: [[in, out], ...]`, stepped for switches) or with
+  `factor`/`offset` onto any channel. Numeric drivers add up (scale channels multiply); string
+  switch outputs replace. Key the parameter in a clip with target `param:<id>`.
+- **Blend shapes**: `{ "op": "addShape", "node": "Body", "name": "smile", "move": [[2, 0.1, 0, 0], [3, 0.1, 0, 0]] }`
+  (or `deltas`, or full `positions` with the same vertex count). `move` entries are
+  `[vertexIndex, dx, dy, dz]` in the mesh node's local space; vertex indices count that node's
+  primitives in order. Drive the weight with `shape:<node>.<name>` (0..1).
+- **Switches** (mesh/node variants): `{ "op": "addSwitch", "id": "eyes", "node": "Eyes", "active": "open" }`.
+  By default the node's direct glTF children are the variants (named by child node name); pass
+  `variants: { "open": "EyeOpen", "shut": "EyeShut" }` to map names to explicit nodes.
+  The active variant is shown and the other variants (and their subtrees) are hidden. Drive it
+  with `switch:<id>.active` or `switch:<nodeName>.active`; values are variant names (stepped).
+- **Channel targets** in anim3d clips: `joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>`, `param:<id>`,
+  `shape:<node>.<name>`, `switch:<id>.active`. Parameters clamp to `min..max`; missing
+  parameters use their `default`. Shape weights blend vertex offsets linearly.
+
+## 5. Check the rig
 
 ```sh
 {{RIG3D}} analyze <model.glb> --rig <model>.rig3d.json
@@ -102,6 +132,8 @@ reports `unweighted-vertex` and `weight-sum` problems; fix them with another `bi
 ```
 
 `analyze` exits 1 on skeleton errors (missing parents, cycles, bad roles, IK references, missing
-skin weights) and warns about unweighted vertices and weight sums that are not 1. Read the
-rendered PNG to check the mesh deforms where expected. Then use the `rig3d-animate` skill to add
-clips in `<model>.anim3d.json`.
+skin weights), invalid springs, parameters, shapes or switches, and unknown clip targets; it
+reports counts and details of the rig's springs, parameters, shapes and switches. It also warns
+about unweighted vertices and weight sums that are not 1. `info` prints the same rig parts.
+Read the rendered PNG to check the mesh deforms where expected. Then use the `rig3d-animate`
+skill to add clips in `<model>.anim3d.json`.

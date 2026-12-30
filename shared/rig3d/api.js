@@ -11,7 +11,7 @@ import {
 } from '../mesh/gltf.js';
 import { EASES, evalTrack } from '../rig/curves.js';
 import { createRig3d, parseRig3d, jointBind, RIG3D_FORMAT, JOINT_CHANNELS, CONSTRAINT_TYPES } from './model.js';
-import { createAnim3d, parseAnim3d, parseJointTarget } from './clips.js';
+import { createAnim3d, parseAnim3d, parseJointTarget, parseTarget } from './clips.js';
 import { clean, DEG } from './math.js';
 
 const EASE_NAMES = Object.keys(EASES);
@@ -644,6 +644,184 @@ export const OPS = {
     return `${o.type}:${id}`;
   },
 
+  /** { id, joints|bones: [...], stiffness?, damping?, gravity?, inertia?, mix?, limit? } */
+  addSpring(state, o) {
+    const rig = ensureRig(state);
+    if (typeof o.id !== 'string' || !o.id.trim()) throw new Error('addSpring needs an id');
+    const joints = o.joints ?? o.bones;
+    if (!Array.isArray(joints) || !joints.length) throw new Error('addSpring needs a non-empty joints list');
+    joints.forEach((j) => needJoint(rig, j));
+    if (o.stiffness != null && (!isNum(o.stiffness) || o.stiffness < 0)) throw new Error('addSpring stiffness must be a non-negative number');
+    if (o.damping != null && (!isNum(o.damping) || o.damping < 0)) throw new Error('addSpring damping must be a non-negative number');
+    if (o.gravity != null && !isNum(o.gravity)) throw new Error('addSpring gravity must be a finite number');
+    if (o.inertia != null && (!isNum(o.inertia) || o.inertia < 0)) throw new Error('addSpring inertia must be a non-negative number');
+    if (o.mix != null && (!isNum(o.mix) || o.mix < 0 || o.mix > 1)) throw new Error('addSpring mix must be between 0 and 1');
+    if (o.limit != null && (!isNum(o.limit) || o.limit < 0)) throw new Error('addSpring limit must be a non-negative number');
+    const sp = { id: o.id, joints: [...joints] };
+    for (const key of ['stiffness', 'damping', 'gravity', 'inertia', 'mix', 'limit']) if (o[key] != null) sp[key] = o[key];
+    rig.springs = (Array.isArray(rig.springs) ? rig.springs : []).filter((x) => x.id !== sp.id).concat([sp]);
+    return sp.id;
+  },
+
+  /** { id, min?, max?, step?, default?, drive?: [{ target, map? | factor/offset }] } */
+  addParam(state, o) {
+    const rig = ensureRig(state);
+    if (typeof o.id !== 'string' || !o.id.trim()) throw new Error('addParam needs an id');
+    const min = o.min ?? -1, max = o.max ?? 1;
+    if (!isNum(min) || !isNum(max)) throw new Error('addParam min and max must be finite numbers');
+    if (min > max) throw new Error(`addParam min ${min} is greater than max ${max}`);
+    const def = o.default === undefined ? Math.max(min, Math.min(max, 0)) : o.default;
+    if (!isNum(def)) throw new Error('addParam default must be a finite number');
+    if (def < min || def > max) throw new Error(`addParam default ${def} is outside ${min}..${max}`);
+    if (o.step != null && (!isNum(o.step) || o.step <= 0)) throw new Error('addParam step must be a positive number');
+    const drive = [];
+    for (const d of o.drive || []) {
+      if (!d || typeof d !== 'object') throw new Error('addParam drive entries must be objects');
+      const target = d.target;
+      const t = parseTarget(target);
+      if (!t) throw new Error(`bad drive target "${target}"`);
+      if (t.kind === 'joint') needJoint(rig, t.joint);
+      if (d.map != null) {
+        if (!Array.isArray(d.map) || d.map.length < 2) throw new Error(`drive map for "${target}" needs at least two [in, out] pairs`);
+        for (const pair of d.map) {
+          if (!Array.isArray(pair) || pair.length !== 2 || !isNum(pair[0])) throw new Error(`bad drive map for "${target}": each pair is [number, number|string]`);
+          if (t.kind === 'switch') { if (typeof pair[1] !== 'string') throw new Error(`switch drive map for "${target}" needs string outputs`); }
+          else if (!isNum(pair[1])) throw new Error(`drive map for "${target}" needs numeric outputs`);
+        }
+      } else {
+        if (d.factor != null && !isNum(d.factor)) throw new Error(`drive factor for "${target}" must be a finite number`);
+        if (d.offset != null && !isNum(d.offset)) throw new Error(`drive offset for "${target}" must be a finite number`);
+      }
+      const entry = { target };
+      if (d.map != null) entry.map = d.map.map(([a, b]) => [Number(a), typeof b === 'string' ? b : Number(b)]);
+      else {
+        if (d.factor !== undefined) entry.factor = Number(d.factor);
+        if (d.offset !== undefined) entry.offset = Number(d.offset);
+      }
+      drive.push(entry);
+    }
+    const p = { id: o.id, min, max };
+    if (o.step != null) p.step = o.step;
+    p.default = def;
+    if (o.name != null) p.name = o.name;
+    if (o.drive != null) p.drive = drive;
+    rig.params = (Array.isArray(rig.params) ? rig.params : []).filter((x) => x.id !== p.id).concat([p]);
+    return p.id;
+  },
+
+  /** { node, name, move?: [[vertex, dx, dy, dz], ...] | deltas?, positions? } */
+  addShape(state, o) {
+    const rig = ensureRig(state);
+    const nodeIndex = resolveNode(state.doc, o.node);
+    if (typeof o.name !== 'string' || !o.name.trim()) throw new Error('addShape needs a name');
+    const prims = docPrimitives(state.doc, nodeIndex);
+    const basePositions = [];
+    for (const p of prims) {
+      const arr = readPositions(state, p.posAccessor);
+      for (let i = 0; i < p.vertexCount; i++) basePositions.push([arr[i * 3], arr[i * 3 + 1], arr[i * 3 + 2]]);
+    }
+    const total = basePositions.length;
+    let deltas;
+    if (o.move != null || o.deltas != null) {
+      const list = o.move ?? o.deltas;
+      if (!Array.isArray(list)) throw new Error('addShape move must be an array of [vertex, dx, dy, dz]');
+      deltas = list.map((m) => {
+        if (!Array.isArray(m) || m.length !== 4) throw new Error('addShape move entries must be [vertex, dx, dy, dz]');
+        const [vi, dx, dy, dz] = m;
+        if (!Number.isInteger(vi) || vi < 0 || vi >= total) throw new Error(`vertex ${vi} does not exist (node has ${total} vertices)`);
+        if (!isNum(dx) || !isNum(dy) || !isNum(dz)) throw new Error('addShape move offsets must be finite numbers');
+        return [vi, dx, dy, dz];
+      });
+    } else if (o.positions != null || o.points != null) {
+      const list = o.positions ?? o.points;
+      let flat;
+      if (Array.isArray(list) && list.length && Array.isArray(list[0])) {
+        if (list.length !== total) throw new Error(`shape "${o.name}" needs ${total} vertices, got ${list.length}`);
+        flat = list.flat();
+      } else if (Array.isArray(list)) {
+        if (list.length !== total * 3) throw new Error(`shape "${o.name}" needs ${total} vertices, got ${list.length / 3}`);
+        flat = list;
+      } else throw new Error('addShape positions must be a flat number list or [[x,y,z], ...]');
+      if (!flat.every(isNum)) throw new Error('addShape positions must be finite numbers');
+      deltas = [];
+      for (let i = 0; i < total; i++) {
+        const dx = flat[i * 3] - basePositions[i][0];
+        const dy = flat[i * 3 + 1] - basePositions[i][1];
+        const dz = flat[i * 3 + 2] - basePositions[i][2];
+        if (Math.abs(dx) > 1e-12 || Math.abs(dy) > 1e-12 || Math.abs(dz) > 1e-12) deltas.push([i, dx, dy, dz]);
+      }
+    } else throw new Error('addShape needs move, deltas or positions');
+    deltas = deltas.filter((d) => d[1] || d[2] || d[3]).sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const d of deltas) {
+      const last = merged[merged.length - 1];
+      if (last && last[0] === d[0]) { last[1] += d[1]; last[2] += d[2]; last[3] += d[3]; }
+      else merged.push([...d]);
+    }
+    const shape = { node: nodeIndex, name: o.name, deltas: merged };
+    rig.shapes = (Array.isArray(rig.shapes) ? rig.shapes : []).filter((x) => !(x && x.node === nodeIndex && x.name === shape.name)).concat([shape]);
+    return `${typeof o.node === 'string' ? o.node : nodeIndex}.${o.name}`;
+  },
+
+  /** { id?, node, active?, variants?: { name: nodeRef } } (variants default to the node's children) */
+  addSwitch(state, o) {
+    const rig = ensureRig(state);
+    const nodeIndex = resolveNode(state.doc, o.node);
+    const nodeName = state.doc.nodes?.[nodeIndex]?.name;
+    const id = o.id ?? nodeName ?? String(nodeIndex);
+    if (typeof id !== 'string' || !id.trim()) throw new Error('addSwitch needs an id or a named node');
+    let variants;
+    if (o.variants != null) {
+      if (typeof o.variants !== 'object' || Array.isArray(o.variants)) throw new Error('addSwitch variants must map names to node references');
+      variants = {};
+      for (const [name, ref] of Object.entries(o.variants)) {
+        if (!name) throw new Error('addSwitch variant names must be non-empty');
+        variants[name] = resolveNode(state.doc, ref);
+      }
+    } else {
+      const kids = state.doc.nodes?.[nodeIndex]?.children || [];
+      if (!kids.length) throw new Error(`addSwitch node "${nodeName ?? nodeIndex}" has no child nodes to switch between`);
+      variants = {};
+      kids.forEach((ci, idx) => {
+        const name = state.doc.nodes?.[ci]?.name || `variant_${idx}`;
+        variants[name] = ci;
+      });
+    }
+    const names = Object.keys(variants);
+    if (!names.length) throw new Error('addSwitch needs at least one variant');
+    const active = o.active ?? names[0];
+    if (typeof active !== 'string' || !names.includes(active)) throw new Error(`addSwitch active "${active}" is not one of ${names.join(', ')}`);
+    const sw = { id, node: nodeIndex, active, variants };
+    rig.switches = (Array.isArray(rig.switches) ? rig.switches : []).filter((x) => x.id !== id).concat([sw]);
+    return id;
+  },
+
+  /** { roles: { role: jointId | [jointIds], ground?: number, facing?: string } } */
+  setRoles(state, o) {
+    const rig = ensureRig(state);
+    if (!o.roles || typeof o.roles !== 'object' || Array.isArray(o.roles)) throw new Error('setRoles needs a roles object');
+    const roles = { ...(rig.skeleton.roles || {}) };
+    for (const [role, value] of Object.entries(o.roles)) {
+      if (!role) throw new Error('role names must be non-empty');
+      if (role === 'ground') {
+        if (!isNum(value)) throw new Error('role "ground" must be a number');
+        roles[role] = value;
+        continue;
+      }
+      if (role === 'facing') {
+        if (typeof value !== 'string') throw new Error('role "facing" must be a string');
+        roles[role] = value;
+        continue;
+      }
+      const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null;
+      if (!list || !list.length || !list.every((v) => typeof v === 'string')) throw new Error(`role "${role}" must name a joint or a list of joints`);
+      for (const id of list) needJoint(rig, id, `joint for role "${role}"`);
+      roles[role] = Array.isArray(value) ? [...value] : value;
+    }
+    rig.skeleton.roles = roles;
+    return 'roles';
+  },
+
   /** { id, length?, loop?, name?, fps?, step? } */
   addClip(state, o) {
     const anim = ensureAnim(state);
@@ -673,12 +851,31 @@ export const OPS = {
     const rig = state.rig;
     const clip = (anim.clips || []).find((c) => c.id === o.clip);
     if (!clip) throw new Error(`unknown clip "${o.clip}"`);
-    const parsed = parseJointTarget(o.target);
-    if (!parsed) throw new Error(`bad target "${o.target}" (use joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>)`);
-    if (rig && !(rig.skeleton?.joints || []).some((j) => j.id === parsed.joint)) throw new Error(`unknown joint "${parsed.joint}"`);
+    const parsed = parseTarget(o.target);
+    if (!parsed) throw new Error(`bad target "${o.target}" (use joint:<id>.<rx|ry|rz|tx|ty|tz|sx|sy|sz>, param:<id>, shape:<node>.<name> or switch:<id>.active)`);
+    if (rig) {
+      if (parsed.kind === 'joint') {
+        if (!(rig.skeleton?.joints || []).some((j) => j.id === parsed.joint)) throw new Error(`unknown joint "${parsed.joint}"`);
+      } else if (parsed.kind === 'param') {
+        if (!(rig.params || []).some((p) => p.id === parsed.id)) throw new Error(`unknown parameter "${parsed.id}"`);
+      } else if (parsed.kind === 'shape') {
+        let nodeIndex = -1;
+        try { nodeIndex = resolveNode(state.doc, /^\d+$/.test(parsed.node) ? Number(parsed.node) : parsed.node); } catch { nodeIndex = -1; }
+        const found = (rig.shapes || []).some((s) => s && s.name === parsed.name && (s.node === nodeIndex || String(s.node) === parsed.node));
+        if (!found) throw new Error(`unknown shape "${parsed.node}.${parsed.name}"`);
+      } else if (parsed.kind === 'switch') {
+        const nodes = state.doc.nodes || [];
+        const found = (rig.switches || []).some((sw) => sw && (sw.id === parsed.id || String(sw.node) === parsed.id || nodes[sw.node]?.name === parsed.id));
+        if (!found) throw new Error(`unknown switch "${parsed.id}"`);
+      }
+    }
     if (!Array.isArray(o.keys) || !o.keys.length) throw new Error('setKey needs a non-empty keys list');
+    const isSwitch = parsed.kind === 'switch';
     const keys = o.keys.map((k) => {
-      if (!k || !isNum(k.f) || !isNum(k.v)) throw new Error('each key needs finite f and v');
+      if (!k || !isNum(k.f)) throw new Error('each key needs finite f and v');
+      if (isSwitch) {
+        if (typeof k.v !== 'string' && !isNum(k.v)) throw new Error('switch keys need a string value');
+      } else if (!isNum(k.v)) throw new Error('each key needs finite f and v');
       if (k.interp != null && !INTERPS.has(k.interp)) throw new Error(`unknown interpolation "${k.interp}"`);
       if (k.ease != null) {
         const ok = Array.isArray(k.ease) ? k.ease.length === 4 && k.ease.every(isNum) : EASE_NAMES.includes(k.ease);

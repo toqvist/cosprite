@@ -73,6 +73,33 @@ Tick a box when it ships. Pull requests welcome; see [CONTRIBUTING.md](CONTRIBUT
 - [ ] Comments pinned to a frame or a pixel area.
 - [ ] Contact-sheet view of all frames, or a whole folder.
 
+## 3D editor
+
+- [ ] Skin-weight painting brush: paint and smooth joint weights on the mesh, alongside automatic and rigid binding.
+- [ ] Normal, metallic/roughness, occlusion and emissive material maps shaded in the 3D viewport and previews, plus a PBR light pass and perspective camera view.
+- [ ] glTF morph targets read as blend shapes, so shape keys authored in other tools survive import.
+- [ ] Rig panel controls for springs, blend shapes and attachment switches, which are authored through rig ops or the sidecar today.
+- [ ] FBX embedded textures and the remaining MTL options on OBJ import.
+
+## 3D rigs and animation
+
+- [ ] Motion presets, styles and acting tools in the 3D editor (they exist as rig ops and CLI commands today).
+- [ ] Retargeting clips between different skeletons.
+- [ ] Audio-driven lip sync for the `talk` motion (it takes text or phoneme timings today).
+- [ ] Cloth and hair simulation beyond the spring rig parts.
+
+## 3D scenes and export
+
+- [ ] Play and bake instance rigs and clips in scene render and export (scene instances currently render in their rest pose).
+- [ ] Engine-native scene export (Godot `.tscn`, Unity and Unreal scene files) beside the placement manifest.
+- [ ] Honour LOD selection in the merged scene export and CLI scene render (LODs currently select only in the viewport and `scene lod`).
+- [ ] `.gltf` scene export target (scene export currently accepts only a `.glb` path or a folder).
+
+## 3D generation
+
+- [ ] Built-in named 3D providers and cost estimates before a paid call (generic HTTP providers only today, with no estimate).
+- [ ] Resume or retry a submitted generation task safely (generation has no automatic retry after submission).
+
 ## Done recently
 
 - [x] AI generation ported from Sprite Studio: sprite sheets, video animation (Pro mode), turnarounds, per-frame AI edits, sheet and video import with background and grid-line removal, auto-align, pixel scaling and palette reduction; pluggable providers (fal, OpenAI, Gemini, Replicate); frame drag-reorder, reverse, flip, FPS; all of it in the agent CLI and an `ai-sprite-sheet` skill.
@@ -83,3 +110,8 @@ Tick a box when it ships. Pull requests welcome; see [CONTRIBUTING.md](CONTRIBUT
 - [x] Assets panel and previews for sprites, scenes, images, SVG, Aseprite, sounds, tracker music, video, palettes, fonts, tilemaps, sprite-sheet data, 3D and voxel models, text, data and engine files.
 - [x] First-run tour.
 - [x] Vector mode (shapes, pen, node editing, gradients, live booleans, SVG in/out, tracing) and a 2D rig and animation library an agent drives through JSON ops. Next: bone tool, pose mode, weight painting and a graph editor in the app ([docs/vector-and-rig.md](docs/vector-and-rig.md)).
+- [x] 3D editor: GLB/GLTF/OBJ/FBX import (including sparse accessors, Draco and KTX2 when decoders are available), orbit and node transforms, primitives, vertex/face/UV editing, material and texture editing, skeleton overlay, rig parameter sliders, undo, autosave, live reload and 3D keyboard shortcuts.
+- [x] 3D rigs and animation: `cosprite/rig3d@1` and `cosprite/anim3d@1` sidecars, atomic JSON rig ops (auto-rig, bind, any-chain IK, aim/limit/copy/transform constraints, springs, parameters, blend shapes, switches), clip timeline and pose keys, rig and clip analysis, motion presets, styles and acting tools, animated GLB export, and deterministic PNG, GIF, MP4, sheet, onion-skin and trail renders.
+- [x] 3D scenes and export: open and edit `.scene3d.json` in the 3D tab with model instances, transforms, collision shapes, LOD levels and preview; merged GLB and engine-folder export with base-colour textures and a placement manifest.
+- [x] 3D generation: in-app Generate 3D model dialog and `mesh gen` for text or a reference image, generic HTTP BYOK providers with mode-600 saved keys and a cost warning, raw download in `generated/` and `cosprite/source@1` provenance.
+- [x] 3D documentation and skills: [docs/3d.md](docs/3d.md), five 3D skills with reference pages, README format and shortcut entries.

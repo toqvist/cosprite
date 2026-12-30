@@ -11,7 +11,7 @@ import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
 import { isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
-import { flatAssets, folderPaths, folderRows, loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder } from '../lib/assetFolders';
+import { expandedAfterFolderClick, flatAssets, folderPaths, folderRows, loadExpandedFolders, saveExpandedFolders, toggleExpandedFolder } from '../lib/assetFolders';
 import { sheetImportDialog, generateInChat } from './Generate';
 import { generateModelDialog } from '../model3d/GenerateModel';
 import { isModelRefImage } from '../model3d/generate';
@@ -71,6 +71,13 @@ export default function AssetDrawer() {
     setExpanded(next);
     saveExpandedFolders(project, next);
   };
+  const selectFolder = (d: { path: string; hasChildren: boolean }) => {
+    setFolder(d.path);
+    if (!d.hasChildren) return;
+    const next = expandedAfterFolderClick(expanded, d);
+    setExpanded(next);
+    saveExpandedFolders(project, next);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -122,7 +129,7 @@ export default function AssetDrawer() {
                     {isOpen ? <I.chevronDown size={12} /> : <I.chevronRight size={12} />}
                   </button>
                 ) : <span className="afolder-toggle" aria-hidden />}
-                <button className={'afolder-btn' + (folder === d.path ? ' on' : '')} onClick={() => setFolder(d.path)} title={d.path}
+                <button className={'afolder-btn' + (folder === d.path ? ' on' : '')} onClick={() => selectFolder(d)} title={d.path} aria-expanded={d.hasChildren ? isOpen : undefined}
                   onContextMenu={(e) => { e.preventDefault(); openMenu(e, [{ label: 'New sprite here…', onClick: () => newAssetDialog(d.path, 'sprite') }, { label: 'New folder here…', onClick: () => newAssetDialog(d.path, 'folder') }, { label: 'Show in Finder', onClick: () => api.post('/api/reveal', { path: d.path }) }]); }}>
                   <I.folder size={13} /><span>{d.name}</span>{d.count > 0 && <span className="n">{d.count}</span>}
                 </button>

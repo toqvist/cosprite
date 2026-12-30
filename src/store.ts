@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, bytesToBase64, isGltfPath, isScene3dPath, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
+import { api, bytesToBase64, isMeshModelPath, isScene3dPath, TreeNode, ProviderInfo, ProjectInfo } from './lib/api';
 import { parseSprite, stringifySprite, fromHex, createSprite, createScene } from '../shared/spritefmt.js';
 import type { SpriteDoc, Rect } from './lib/ops';
 import { withCel } from './lib/ops';
@@ -154,12 +154,12 @@ export async function openPath(path: string) {
   if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) return openImage(path);
   if (path.endsWith('.sprite.json')) return openSprite(path);
   if (path.endsWith('.scene.json')) return openScene(path);
-  if (isScene3dPath(path) || isGltfPath(path)) { await openModel(path); setView('model'); return; }
+  if (isScene3dPath(path) || isMeshModelPath(path)) { await openModel(path); setView('model'); return; }
   const side = path.match(/^(.*)\.(rig3d|anim3d)\.json$/i);
   if (side) {
     const files = flatten(get().tree).map((n) => n.path);
     const base = side[1];
-    const model = [base + '.glb', base + '.gltf'].find((p) => files.includes(p)) || base + '.glb';
+    const model = [base + '.glb', base + '.gltf', base + '.obj', base + '.fbx'].find((p) => files.includes(p)) || base + '.glb';
     await openModel(model); setView('model'); return;
   }
 }
@@ -207,7 +207,7 @@ export async function onFsEvent(ev: { event: string; path: string }) {
   if (['add', 'unlink', 'addDir', 'unlinkDir'].includes(ev.event)) refreshTree();
   else if (ev.event === 'change') refreshTree();
   if (ev.event === 'unlink' || ev.event === 'unlinkDir') return;
-  if (isScene3dPath(ev.path) || isGltfPath(ev.path)) {
+  if (isScene3dPath(ev.path) || isMeshModelPath(ev.path)) {
     if (await onModelFs(ev.path)) {
       set((st) => ({ agentTouched: { ...st.agentTouched, [ev.path]: Date.now() } }));
       toast(isScene3dPath(ev.path) || mget().format === 'scene3d' ? 'Scene updated on disk.' : 'Model updated on disk. ⌘Z to undo the change.');
@@ -397,18 +397,19 @@ export async function newScene(dir: string, name: string, preset: { id: string; 
   await openScene(path);
 }
 
-/** Import a dropped .glb/.gltf into the project's model folder and open it in the 3D tab. */
+/** Import a dropped .glb/.gltf/.obj/.fbx into the project's model folder and open it in the 3D tab. */
 export async function importModelFile(file: File) {
   const name = (file.name || 'model.glb').trim().replace(/[\\/:*?"<>|]/g, '-');
-  const ext = name.toLowerCase().endsWith('.glb') ? '.glb' : name.toLowerCase().endsWith('.gltf') ? '.gltf' : '';
-  if (!ext) return toast('Only .glb and .gltf models can be imported');
+  const lower = name.toLowerCase();
+  const ext = ['.glb', '.gltf', '.obj', '.fbx'].find((e) => lower.endsWith(e)) || '';
+  if (!ext) return toast('Only .glb, .gltf, .obj and .fbx models can be imported');
   const stem = name.slice(0, -ext.length) || 'model';
   const folder = folderFor('model') || 'models';
   const exists = new Set(flatten(get().tree).map((n) => n.path));
   let rel = `${folder}/${stem}${ext}`;
   for (let n = 2; exists.has(rel); n++) rel = `${folder}/${stem} ${n}${ext}`;
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (ext === '.glb') await api.writeBinary(rel, bytesToBase64(bytes));
+  if (ext === '.glb' || ext === '.fbx') await api.writeBinary(rel, bytesToBase64(bytes));
   else await api.write(rel, new TextDecoder().decode(bytes));
   await refreshTree();
   await openModel(rel);

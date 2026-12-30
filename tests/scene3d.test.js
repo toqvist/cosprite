@@ -17,11 +17,12 @@ import {
   EXPORT_FORMAT, sceneContext, composeScene, assembleSceneGLB, exportScene,
 } from '../shared/scene3d/export.js';
 import { ENGINES } from '../server/projects.mjs';
-import { cubeGLB, cubeGLTF, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
+import { cubeGLB, cubeGLTF, cubeOBJ, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip } from './helpers/rig3d-fixtures.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, '..', 'bin', 'scene.mjs');
+const FBX_CUBE = path.join(HERE, 'fixtures', 'cube.fbx');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'scene3d-test-'));
 const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
 const near = (v, d = 6) => Number(Number(v).toFixed(d));
@@ -141,6 +142,25 @@ describe('scene3d validation', () => {
     expect(res.errors).toEqual([]);
     expect(res.warnings).toEqual([]);
     expect(res.counts).toEqual({ instances: 3, collision: 2, lods: 1 });
+  });
+
+  it('accepts OBJ and FBX model references alongside glTF', () => {
+    const { dir, file } = makeProject((scene, dir) => {
+      put(dir, 'models/cube.obj', cubeOBJ());
+      put(dir, 'models/cube.fbx', fs.readFileSync(FBX_CUBE));
+      scene.instances[0].model = 'models/cube.obj';
+      scene.instances[1].model = 'models/cube.fbx';
+    });
+    const scene = parseScene3d(fs.readFileSync(file, 'utf8'));
+    const ctx = sceneContext(file);
+    const res = validateScene3d(scene, ctx);
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+    for (const inst of scene.instances) {
+      const model = ctx.loadModel(inst);
+      expect(model.stats.triangles).toBe(12);
+      expect(model.bounds.size).toEqual([1, 1, 1]);
+    }
   });
 
   it('reports missing models, escaping references and duplicate ids', () => {

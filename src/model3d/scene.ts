@@ -127,8 +127,8 @@ export async function loadSceneFile(path: string, opts: { distance?: number } = 
     if (inst.rig != null) addText(rigPaths, inst.rig);
     if (inst.clip != null) {
       const model = S3.normalizeRef(inst.model);
-      if (model.ok && /\.(glb|gltf)$/i.test(model.path)) {
-        const sidecar = model.path.replace(/\.(glb|gltf)$/i, '.anim3d.json');
+      if (model.ok && /\.(glb|gltf|obj|fbx)$/i.test(model.path)) {
+        const sidecar = model.path.replace(/\.(glb|gltf|obj|fbx)$/i, '.anim3d.json');
         addText(animPaths, sidecar);
       }
     }
@@ -150,7 +150,7 @@ export async function loadSceneFile(path: string, opts: { distance?: number } = 
     const fetched = await fetchRefFile(task.projectPath);
     if (!fetched.ok || !fetched.bytes) return { task, missing: true };
     existing.add(task.projectPath);
-    if (!isGltfSceneModel(task.normalized)) return { task, missing: false };
+    if (!isSupportedSceneModel(task.normalized)) return { task, missing: false };
     try {
       const loaded = await loadModelFile(task.projectPath, fetched.bytes);
       return { task, missing: false, model: loaded.model };
@@ -210,8 +210,8 @@ export async function loadSceneFile(path: string, opts: { distance?: number } = 
   return { ...base, ...composeSceneState(base, opts.distance ?? 0) };
 }
 
-function isGltfSceneModel(ref: string): boolean {
-  return /\.(glb|gltf)$/i.test(ref);
+function isSupportedSceneModel(ref: string): boolean {
+  return /\.(glb|gltf|obj|fbx)$/i.test(ref);
 }
 
 /**

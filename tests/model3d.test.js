@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import { PNG } from 'pngjs';
-import { cubeGLB, cubeGLTF, cubeExternalGLTF, TEXTURE_BYTES } from './helpers/mesh-fixtures.js';
+import { cubeGLB, cubeGLTF, cubeExternalGLTF, cubeOBJ, cubeMTL, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
 import { loadMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { renderFourView } from '../shared/mesh/render.js';
@@ -13,7 +16,7 @@ import {
   beginModelGesture, endModelGesture, setSceneViewDistance,
 } from '../src/model3d/mstore.ts';
 import { loadSceneFile } from '../src/model3d/scene.ts';
-import { kindOfPath, isScene3dPath, isGltfPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
+import { kindOfPath, isScene3dPath, isGltfPath, isMeshModelPath, model3dKindOfPath, opensIn3DView } from '../src/lib/api.ts';
 import { trsMatrix, eulerToQuat } from '../shared/mesh/gltf.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip, brokenSpinClip, bendClip } from './helpers/rig3d-fixtures.js';
 import { prepareRig3d, evaluatePose, evaluateFrame } from '../shared/rig3d/evaluate.js';
@@ -22,6 +25,8 @@ import { MM } from '../src/model3d/lib.ts';
 import { buildTHREEScene, createTextureCache } from '../src/model3d/load.ts';
 import { boneOverlaySegments, createBoneOverlayObject } from '../src/lib/model3d.ts';
 import { formatAnalyzeReport, runRigAnalysis } from '../src/model3d/ModelInspector.tsx';
+
+const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
 // A tiny in-memory project behind the file API: GET /api/file serves `served`, PUT records writes.
 let served;
@@ -53,7 +58,7 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', fetchMock);
   mset({
-    path: null, format: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
+    path: null, format: null, savePath: null, doc: null, model: null, bin: null, buffers: null, images: {}, reloadTick: 0,
     past: [], future: [], savedText: '', savedBuffers: [], saveState: 'saved', error: null,
     sel: [], selJoint: null, tool: 'select', view: 'persp', wireframe: false, textures: true, showBones: false, grid: true, axes: true, fit: 0, tick: 0,
     rigPath: null, rig: null, rigSaved: '', rigError: null,
@@ -139,6 +144,30 @@ describe('3D model store: open, edit, save and undo', () => {
     expect(written.nodes[0].translation).toEqual([0, 3, 0]);
     expect(written.buffers[0].uri).toBe('cube.bin'); // external buffer reference stays intact
     expect(loadMesh(writes[0].content, { buffers: { 'cube.bin': new Uint8Array(bin) } }).bounds.min[1]).toBeCloseTo(3, 6);
+  });
+
+  it('imports an .obj with its MTL and texture, then saves edits as GLB', async () => {
+    served.set('models/cube.obj', { text: cubeOBJ({ mtllib: 'cube.mtl', material: 'CubeMat' }) });
+    served.set('models/cube.mtl', { text: cubeMTL({ texture: 'tex.png' }) });
+    served.set('models/tex.png', { bytes: new Uint8Array(TEXTURE_PNG_SOLID) });
+    expect(await openModel('models/cube.obj')).toBe(true);
+    let s = mget();
+    expect(s.error).toBeNull();
+    expect(s.format).toBe('glb');
+    expect(s.savePath).toBe('models/cube.glb');
+    expect(s.model.stats.triangles).toBe(12);
+    expect(s.model.bounds.size).toEqual([1, 1, 1]);
+    expect(s.model.materials[0].baseColorFactor).toEqual([0.8, 0.4, 0.2, 1]);
+    expect(Buffer.from(s.model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
+
+    modelEditNode(0, { translation: [0, 2, 0] });
+    await saveModel();
+    expect(writes.length).toBe(1);
+    expect(writes[0].path).toBe('models/cube.glb');
+    const saved = loadMesh(new Uint8Array(Buffer.from(writes[0].base64, 'base64')));
+    expect(saved.bounds.min[1]).toBeCloseTo(2, 6);
+    expect(mget().path).toBe('models/cube.glb');
+    expect(mget().savePath).toBeNull();
   });
 
   it('reports a malformed .glb as an error state instead of throwing', async () => {
@@ -905,12 +934,20 @@ describe('3D scene routing helpers', () => {
     expect(isScene3dPath('models/rooftop.glb')).toBe(false);
     expect(isGltfPath('models/rooftop.glb')).toBe(true);
     expect(isGltfPath('models/rooftop.gltf')).toBe(true);
+    expect(isGltfPath('models/rooftop.obj')).toBe(false);
     expect(isGltfPath('models/rooftop.scene3d.json')).toBe(false);
+    expect(isMeshModelPath('models/rooftop.obj')).toBe(true);
+    expect(isMeshModelPath('models/rooftop.fbx')).toBe(true);
+    expect(isMeshModelPath('models/rooftop.scene3d.json')).toBe(false);
     expect(model3dKindOfPath('models/rooftop.scene3d.json')).toBe('scene3d');
     expect(model3dKindOfPath('models/rooftop.glb')).toBe('gltf');
+    expect(model3dKindOfPath('models/rooftop.obj')).toBe('mesh');
+    expect(model3dKindOfPath('models/rooftop.fbx')).toBe('mesh');
     expect(model3dKindOfPath('models/level.scene.json')).toBeNull();
     expect(opensIn3DView('models/rooftop.scene3d.json')).toBe(true);
     expect(opensIn3DView('models/rooftop.glb')).toBe(true);
+    expect(opensIn3DView('models/rooftop.obj')).toBe(true);
+    expect(opensIn3DView('models/rooftop.fbx')).toBe(true);
     expect(opensIn3DView('sprites/hero.sprite.json')).toBe(false);
     expect(kindOfPath('models/rooftop.scene3d.json')).toBe('model');
     expect(kindOfPath('models/level.scene.json')).toBe('scene');
@@ -989,6 +1026,30 @@ describe('3D scene loading and preview helpers', () => {
     expect(await openModel('models/plain.glb')).toBe(true);
     expect(mget().format).toBe('glb');
     expect(mget().scene).toBeNull();
+  });
+
+  it('loads OBJ and FBX models referenced by a browser 3D scene', async () => {
+    served.set('scenes/models/cube.obj', { text: cubeOBJ() });
+    served.set('scenes/models/cube.fbx', { bytes: new Uint8Array(fs.readFileSync(path.join(FIXTURES, 'cube.fbx'))) });
+    served.set('scenes/mixed.scene3d.json', {
+      text: JSON.stringify({
+        format: 'cosprite/scene3d@1',
+        instances: [
+          { id: 'obj', model: 'models/cube.obj' },
+          { id: 'fbx', model: 'models/cube.fbx', transform: { p: [2, 0, 0], r: [0, 0, 0, 1], s: [1, 1, 1] } },
+        ],
+      }),
+    });
+    expect(await openModel('scenes/mixed.scene3d.json')).toBe(true);
+    const s = mget();
+    expect(s.error).toBeNull();
+    expect(s.format).toBe('scene3d');
+    expect(s.scene.summary.ok).toBe(true);
+    expect(s.scene.summary.errors).toEqual([]);
+    expect(s.scene.summary.counts.instances).toBe(2);
+    expect(s.scene.summary.counts.triangles).toBe(24);
+    expect(s.scene.summary.instances.map((i) => i.modelRef)).toEqual(['models/cube.obj', 'models/cube.fbx']);
+    expect(s.model.primitives).toHaveLength(2);
   });
 
   it('resolves rigs relative to the scene folder and reports a missing rig clearly', async () => {

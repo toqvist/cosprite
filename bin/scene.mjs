@@ -42,6 +42,7 @@ const help = `scene <command>
 
 Scene file: <name>.scene3d.json   format cosprite/scene3d@1
 References (models, rigs) are relative to the scene3d.json folder unless --root is given.
+Model references may be .glb, .gltf, .obj or .fbx (glTF is preferred for export).
 Collision shapes: box (size/center local), sphere (radius/center), convex (points or mesh).
 LOD levels: { id, instance?, model, maxDistance? }; selection picks the first level whose
 maxDistance covers the view distance, else the last level. Previews go to .studio/tmp/.`;

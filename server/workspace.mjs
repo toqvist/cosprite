@@ -47,7 +47,7 @@ export const KINDS = {
   font: ['ttf', 'otf', 'woff', 'woff2', 'fnt', 'bdf'],
   tilemap: ['tmx', 'tmj', 'tsx', 'tsj', 'ldtk'],
   atlas: ['atlas'],
-  model: ['glb', 'gltf', 'obj', 'vox'],
+  model: ['glb', 'gltf', 'obj', 'fbx', 'vox'],
   text: ['md', 'txt', 'csv', 'tsv', 'json', 'yaml', 'yml', 'yarn', 'ink', 'xml', 'toml', 'ini', 'cfg'],
   code: ['tscn', 'tres', 'gd', 'gdshader', 'shader', 'glsl', 'hlsl', 'cs', 'prefab', 'unity', 'asset', 'mat', 'lua', 'js', 'ts', 'godot', 'import', 'uproject', 'yy', 'gml'],
 };
@@ -141,7 +141,7 @@ editor (the user sees your change immediately and can undo it), so prefer small,
 - \`*.sprite.json\` — a sprite: layers × frames of pixels, plus palette, animation tags and pivot.
 - \`*.scene.json\` — a composition: sprites placed inside a game viewport (e.g. SNES 256×224).
 - \`*.vector.json\` — a vector drawing (shapes, paths, gradients), optionally rigged and animated.
-- \`*.glb\` / \`*.gltf\` — 3D models in glTF 2.0 (see "3D models" below).
+- \`*.glb\` / \`*.gltf\` — 3D models in glTF 2.0; \`*.obj\` and \`*.fbx\` import into the same pipeline (see "3D models" below).
 - \`*.rig3d.json\` / \`*.anim3d.json\` — a model's rig (skeleton, roles, IK) and animation clips.
 - \`*.scene3d.json\` — a 3D prefab: model instances with transforms, collision shapes and LOD levels.
 - \`*.png\` — plain images (references, exports). \`exports/\` holds exported sheets and GIFs.
@@ -184,18 +184,24 @@ Layers are drawn bottom (first) to top (last). Keep palettes small and deliberat
 \`\`\`
 \`x\`/\`y\` are the top-left of the sprite in viewport pixels; later objects draw on top.
 
-## 3D models (\`.glb\`, \`.gltf\`)
+## 3D models (\`.glb\`, \`.gltf\`, \`.obj\`, \`.fbx\`)
 3D assets are glTF 2.0 files: binary \`.glb\` (preferred) or \`.gltf\` JSON with an embedded
-\`data:\` buffer or a sibling \`.bin\`. Put models in the project's models folder (shown in the
-folder list above) and keep preview renders in \`.studio/tmp/\`.
+\`data:\` buffer or a sibling \`.bin\`. OBJ (with optional MTL and base-colour texture) and FBX
+(7.0+ binary/ASCII) import into the same internal model; edits and transforms of them save as
+GLB. Sparse glTF accessors decode directly; Draco-compressed geometry and Basis/KTX2 textures
+decode when their optional decoders are installed (the Node CLI loads \`draco3d\` and three's
+Basis transcoder automatically when needed, and reports a clear error with install hints if
+one is missing). Put models in the project's models folder (shown in the folder list above)
+and keep preview renders in \`.studio/tmp/\`.
 \`\`\`sh
-node "${meshCli}" info     <model.glb|gltf> [--json]                  # bounds, triangles, nodes, materials
-node "${meshCli}" validate <model.glb|gltf> [--watertight] [--json]   # exits 1 on errors
-node "${meshCli}" render   <model.glb|gltf> [out.png] [--views four|front,right,back,left]
+node "${meshCli}" info     <model.glb|gltf|obj|fbx> [--json]                  # bounds, triangles, nodes, materials
+node "${meshCli}" validate <model.glb|gltf|obj|fbx> [--watertight] [--json]   # exits 1 on errors
+node "${meshCli}" render   <model.glb|gltf|obj|fbx> [out.png] [--views four|front,right,back,left]
                            [--turntable N] [--size S] [--background transparent|#rrggbb] [--wireframe]
                            [--texture|--no-texture]
-node "${meshCli}" transform <model.glb|gltf> [out] [--scale S|x,y,z] [--rotate x,y,z]
+node "${meshCli}" transform <model.glb|gltf|obj|fbx> [out] [--scale S|x,y,z] [--rotate x,y,z]
                            [--translate x,y,z] [--pivot origin|feet|center]
+                           # OBJ/FBX default output is <stem>.glb
 node "${meshCli}" gen "<prompt>" [out.glb] [--ref image.png] [--no-texture] [--face-limit N]
                            # BYOK Tripo: spends the user's credits, one call per ask
 \`\`\`
@@ -230,7 +236,8 @@ workflows.
 ## 3D prefabs and export (\`.scene3d.json\`)
 A prefab or scene is a \`*.scene3d.json\` file (\`cosprite/scene3d@1\`) that places model instances
 (model, optional rig/clip, \`transform:{p,r,s}\`, visible), defines collision shapes (box, sphere or
-convex) and lists LOD levels with distances. Model references are relative to the scene3d file.
+convex) and lists LOD levels with distances. Model references (\`.glb\`, \`.gltf\`, \`.obj\` or \`.fbx\`)
+are relative to the scene3d file.
 \`\`\`sh
 node "${scene3dCli}" info      <scene3d.json> [--json]
 node "${scene3dCli}" validate  <scene3d.json> [--json]        # references, transforms, shapes, LODs; exits 1 on errors

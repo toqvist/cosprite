@@ -132,7 +132,13 @@ function decodeImageData(image) {
   let result;
   const fail = (error) => { result = { error }; };
   if (image.error) fail(image.error);
-  else if (!image.bytes || !image.bytes.length) fail('image not found');
+  else if (image.rgba) {
+    const width = Number(image.width), height = Number(image.height);
+    if (!(width > 0) || !(height > 0)) fail('image has zero size');
+    else if (width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE) fail('image is over 4096×4096');
+    else if (image.rgba.length < width * height * 4) fail('image pixel data is truncated');
+    else result = { width, height, data: image.rgba };
+  } else if (!image.bytes || !image.bytes.length) fail('image not found');
   else {
     const mime = String(image.mimeType || '').toLowerCase();
     if (mime !== 'image/png' && mime !== 'image/jpeg') fail('unsupported image type');

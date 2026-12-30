@@ -3,12 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { MeshError, serializeGLB, stringifyGLTF } from './gltf.js';
 import { loadMesh, writeMesh } from './model.js';
+import { importOBJ, importFBX, parseMTL } from './import.js';
+import { prepareNodeDecoders } from './decoders-node.js';
+import { DRACO_EXT, KTX2_EXT } from './extension-constants.js';
 
-/** `'glb'`, `'gltf'` or null from a file extension. */
+/** Editable glTF container kind from a path: `'glb'`, `'gltf'` or null. */
 export function meshKind(file) {
   const ext = path.extname(String(file)).toLowerCase();
   if (ext === '.glb') return 'glb';
   if (ext === '.gltf') return 'gltf';
+  return null;
+}
+
+export function sourceKind(file) {
+  const ext = path.extname(String(file)).toLowerCase();
+  if (ext === '.glb') return 'glb';
+  if (ext === '.gltf') return 'gltf';
+  if (ext === '.obj') return 'obj';
+  if (ext === '.fbx') return 'fbx';
   return null;
 }
 
@@ -22,14 +34,71 @@ export function resolveRelative(baseDir, rel) {
   return abs;
 }
 
-/** Load a `.glb` or `.gltf` file, resolving external buffers and images relative to its folder. */
-export function loadMeshFromFile(file) {
-  const kind = meshKind(file);
-  if (!kind) throw new MeshError('unsupported-format', `only .glb and .gltf files are supported (got ${path.basename(String(file))})`);
+function objResources(dir, text) {
+  const mtlTexts = {};
+  const imageBytes = {};
+  const seen = new Set();
+  for (const match of String(text).matchAll(/^\s*mtllib\s+(.+)$/gm)) {
+    for (const name of new Set([match[1].trim(), ...match[1].trim().split(/\s+/)])) {
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      let abs;
+      try { abs = resolveRelative(dir, name); } catch { continue; }
+      if (!fs.existsSync(abs)) continue;
+      const mtlText = fs.readFileSync(abs, 'utf8');
+      mtlTexts[name] = mtlText;
+      const baseName = name.split('/').pop();
+      if (baseName) mtlTexts[baseName] = mtlText;
+      const mtlDir = path.dirname(abs);
+      for (const mat of Object.values(parseMTL(mtlText))) {
+        if (!mat.mapUri) continue;
+        const candidates = [mat.mapUri, mat.mapUri.split(/\s+/).pop()];
+        for (const candidate of candidates) {
+          try {
+            const imgAbs = path.isAbsolute(candidate) ? candidate : resolveRelative(dir, candidate);
+            if (fs.existsSync(imgAbs)) { imageBytes[mat.mapUri] = fs.readFileSync(imgAbs); break; }
+          } catch {
+            try {
+              const imgAbs = resolveRelative(mtlDir, candidate);
+              if (fs.existsSync(imgAbs)) { imageBytes[mat.mapUri] = fs.readFileSync(imgAbs); break; }
+            } catch {}
+          }
+        }
+      }
+    }
+  }
+  return { mtlTexts, imageBytes };
+}
+
+function finishConverted(model, bin, kind, file) {
+  model.bin = bin;
+  model.buffers = [bin];
+  model.format = kind;
+  model.file = file;
+  return model;
+}
+
+/** Load a `.glb`, `.gltf`, `.obj` or `.fbx` file; glTF external URIs resolve relative to its folder. */
+export function loadMeshFromFile(file, opts = {}) {
+  const kind = sourceKind(file);
+  if (!kind) throw new MeshError('unsupported-format', `only .glb, .gltf, .obj and .fbx files are supported (got ${path.basename(String(file))})`);
   let bytes;
   try { bytes = fs.readFileSync(file); } catch (e) { throw new MeshError('not-found', `cannot read ${file}: ${e.message}`); }
   const dir = path.dirname(path.resolve(file));
+  if (kind === 'obj') {
+    const text = bytes.toString('utf8');
+    const { mtlTexts, imageBytes } = objResources(dir, text);
+    const { json, bin } = importOBJ(text, { ...opts, mtlTexts, imageBytes });
+    return finishConverted(loadMesh(json, { buffers: [bin], ...opts }), bin, 'obj', file);
+  }
+  if (kind === 'fbx') {
+    const { json, bin } = importFBX(bytes, opts);
+    return finishConverted(loadMesh(json, { buffers: [bin], ...opts }), bin, 'fbx', file);
+  }
   const model = loadMesh(kind === 'glb' ? bytes : bytes.toString('utf8'), {
+    ...opts,
+    dracoDecoder: opts.dracoDecoder ?? opts.decoders?.draco ?? null,
+    ktx2Decoder: opts.ktx2Decoder ?? opts.decoders?.ktx2 ?? null,
     readUri: (uri) => {
       const abs = resolveRelative(dir, uri);
       if (!fs.existsSync(abs)) throw new MeshError('missing-buffer', `buffer file not found: ${uri}`);
@@ -46,6 +115,31 @@ export function loadMeshFromFile(file) {
   model.file = file;
   model.format = kind;
   return model;
+}
+
+/**
+ * Load a model file, preparing the optional Draco/Basis decoders when the glTF document mentions
+ * them. CLI and other async callers should use this; synchronous callers pass decoders explicitly.
+ */
+export async function loadMeshFromFileAsync(file, opts = {}) {
+  const kind = sourceKind(file);
+  let needsDecoders = false;
+  if (kind === 'glb' || kind === 'gltf') {
+    try {
+      const raw = fs.readFileSync(file);
+      const text = kind === 'glb' ? raw : raw.toString('utf8');
+      needsDecoders = text.includes(DRACO_EXT) || text.includes(KTX2_EXT);
+    } catch {
+      // Let loadMeshFromFile produce the normal not-found error.
+    }
+  }
+  if (!needsDecoders) return loadMeshFromFile(file, opts);
+  const prepared = await prepareNodeDecoders(opts);
+  return loadMeshFromFile(file, {
+    ...opts,
+    dracoDecoder: opts.dracoDecoder ?? opts.decoders?.draco ?? prepared.dracoDecoder,
+    ktx2Decoder: opts.ktx2Decoder ?? opts.decoders?.ktx2 ?? prepared.ktx2Decoder,
+  });
 }
 
 /**

@@ -133,7 +133,7 @@ function ModelExportDialog({ path, close }: { path: string; close: () => void })
   const clipId = useM((s) => s.clipId);
   const name = path.split('/').pop() || 'model';
   const isScene = isScene3dPath(path);
-  const base = name.replace(isScene ? /\.scene3d\.json$/i : /\.(glb|gltf)$/i, '');
+  const base = name.replace(isScene ? /\.scene3d\.json$/i : /\.(glb|gltf|obj|fbx)$/i, '');
   const clip = !isScene && clipId ? (anim?.clips || []).find((c: any) => c.id === clipId) : null;
   const target = format === 'frames' ? `.studio/tmp/${base}.${clip?.id || 'clip'}/` : `.studio/tmp/${base}.${clip?.id || 'clip'}.${format}`;
   const command = `node bin/rig3d.mjs render ${path} ${target} --clip ${clip?.id || 'clip'}`;

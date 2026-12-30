@@ -157,7 +157,7 @@ export function stringifyScene3d(doc) {
 
 function animSidecarFor(modelRef) {
   if (typeof modelRef !== 'string') return null;
-  if (/\.(glb|gltf)$/i.test(modelRef)) return modelRef.replace(/\.(glb|gltf)$/i, '.anim3d.json');
+  if (/\.(glb|gltf|obj|fbx)$/i.test(modelRef)) return modelRef.replace(/\.(glb|gltf|obj|fbx)$/i, '.anim3d.json');
   return null;
 }
 
@@ -202,7 +202,7 @@ export function validateScene3d(input, options = {}) {
     const ref = normalizeRef(inst.model);
     if (!ref.ok) err(ref.code, `${path}.model`, `instance "${inst.id}" ${ref.message}`);
     else {
-      if (!/\.(glb|gltf)$/i.test(ref.path)) err('bad-model-format', `${path}.model`, `instance "${inst.id}" model must be .glb or .gltf: ${inst.model}`);
+      if (!/\.(glb|gltf|obj|fbx)$/i.test(ref.path)) err('bad-model-format', `${path}.model`, `instance "${inst.id}" model must be .glb, .gltf, .obj or .fbx: ${inst.model}`);
       const abs = resolvePath(ref.path);
       if (!fileExists(abs)) err('missing-model', `${path}.model`, `instance "${inst.id}" references missing model "${ref.path}"`);
       instanceRefs.set(inst.id, { ref: ref.path, abs });
@@ -231,7 +231,7 @@ export function validateScene3d(input, options = {}) {
       if (typeof inst.clip !== 'string' || !inst.clip.trim()) err('bad-clip', `${path}.clip`, `instance "${inst.id}" clip must be a clip id`);
       else {
         const sidecar = animSidecarFor(instanceRefs.get(inst.id)?.ref ?? inst.model);
-        if (!sidecar) err('bad-clip', `${path}.clip`, `instance "${inst.id}" clip "${inst.clip}" needs a .glb/.gltf model`);
+        if (!sidecar) err('bad-clip', `${path}.clip`, `instance "${inst.id}" clip "${inst.clip}" needs a .glb/.gltf/.obj/.fbx model`);
         else {
           const abs = resolvePath(sidecar);
           if (!fileExists(abs)) err('missing-anim', `${path}.clip`, `instance "${inst.id}" clip "${inst.clip}" needs sidecar "${sidecar}"`);
@@ -301,7 +301,7 @@ export function validateScene3d(input, options = {}) {
     const ref = normalizeRef(lod.model);
     if (!ref.ok) err(ref.code, `${path}.model`, `lod "${lod.id}" ${ref.message}`);
     else {
-      if (!/\.(glb|gltf)$/i.test(ref.path)) err('bad-model-format', `${path}.model`, `lod "${lod.id}" model must be .glb or .gltf: ${lod.model}`);
+      if (!/\.(glb|gltf|obj|fbx)$/i.test(ref.path)) err('bad-model-format', `${path}.model`, `lod "${lod.id}" model must be .glb, .gltf, .obj or .fbx: ${lod.model}`);
       const abs = resolvePath(ref.path);
       if (!fileExists(abs)) err('missing-lod-model', `${path}.model`, `lod "${lod.id}" references missing model "${ref.path}"`);
     }

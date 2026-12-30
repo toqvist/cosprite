@@ -10,7 +10,7 @@ import { addRef, useAgents } from '../agentStore';
 import { AssetThumb, previewAsset, KIND_NAME } from './Preview';
 import { useV } from '../vector/vstore';
 import { useM } from '../model3d/mstore';
-import { ASSET_KINDS, isGltfPath, isScene3dPath, opensIn3DView } from '../lib/api';
+import { ASSET_KINDS, isMeshModelPath, isScene3dPath, opensIn3DView } from '../lib/api';
 import { sheetImportDialog, generateInChat } from './Generate';
 
 export function addSpriteToScene(path: string, x?: number, y?: number) {
@@ -158,7 +158,7 @@ function Grid({ items, onOpen }: { items: TreeNode[]; onOpen: () => void }) {
           const add = !!(e.shiftKey || e.metaKey || e.ctrlKey);
           addRef(n.path, false, add);
           if (add) return; // multi-select only collects references
-          if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json') || (n.kind === 'model' && isGltfPath(n.path))) { openPath(n.path); onOpen(); }
+          if (n.kind === 'sprite' || n.kind === 'scene' || n.kind === 'image' || n.path.endsWith('.vector.json') || (n.kind === 'model' && isMeshModelPath(n.path))) { openPath(n.path); onOpen(); }
           else previewAsset(n.path, n.kind); // 3D scenes and everything else open in their preview
         };
         return (

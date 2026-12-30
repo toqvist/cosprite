@@ -3,7 +3,7 @@ export const ASSET_KINDS: AssetKind[] = ['sprite', 'scene', 'image', 'vector', '
 const EXT: Record<string, AssetKind> = {};
 for (const [k, list] of Object.entries({
   image: 'png gif jpg jpeg webp bmp', vector: 'svg', aseprite: 'aseprite ase', audio: 'wav mp3 ogg oga m4a aac flac opus', tracker: 'xm mod it s3m mptm',
-  video: 'mp4 webm mov m4v', palette: 'gpl hex pal act', font: 'ttf otf woff woff2 fnt bdf', tilemap: 'tmx tmj tsx tsj ldtk', atlas: 'atlas', model: 'glb gltf obj vox',
+  video: 'mp4 webm mov m4v', palette: 'gpl hex pal act', font: 'ttf otf woff woff2 fnt bdf', tilemap: 'tmx tmj tsx tsj ldtk', atlas: 'atlas', model: 'glb gltf obj fbx vox',
   text: 'md txt csv tsv json yaml yml yarn ink xml toml ini cfg', code: 'tscn tres gd gdshader shader glsl hlsl cs prefab unity asset mat lua js ts godot import uproject yy gml',
 })) for (const e of list.split(' ')) EXT[e] = k as AssetKind;
 /** Asset kind from a path (the server's tree also sniffs .json sprite-sheet data, so prefer node.kind when you have it). */
@@ -19,11 +19,14 @@ export function kindOfPath(p: string): AssetKind {
 export const isScene3dPath = (p: string): boolean => /\.scene3d\.json$/i.test(p || '');
 /** A path to a glTF model the 3D tab can load directly. */
 export const isGltfPath = (p: string): boolean => /\.(glb|gltf)$/i.test(p || '');
-/** The 3D loader kind for a path: `gltf`, `scene3d`, or null for other files. */
-export type Model3dKind = 'gltf' | 'scene3d' | null;
+/** A path to a single 3D mesh file the 3D editor opens directly (glTF, OBJ or FBX). */
+export const isMeshModelPath = (p: string): boolean => /\.(glb|gltf|obj|fbx)$/i.test(p || '');
+/** The 3D loader kind for a path: `gltf`, `mesh` (OBJ/FBX), `scene3d`, or null for other files. */
+export type Model3dKind = 'gltf' | 'mesh' | 'scene3d' | null;
 export function model3dKindOfPath(p: string): Model3dKind {
   if (isScene3dPath(p)) return 'scene3d';
   if (isGltfPath(p)) return 'gltf';
+  if (isMeshModelPath(p)) return 'mesh';
   return null;
 }
 /** Paths the 3D tab and its preview can open (glTF models and 3D scenes). */

@@ -37,7 +37,7 @@ export function TopBar() {
   const future0 = useStore((s) => (s.view === 'sprite' ? s.future.length : s.sceneFuture.length));
   const past = view === 'vector' ? vpast : view === 'model' ? mpast : view === 'image' ? 0 : past0, future = view === 'vector' ? vfuture : view === 'model' ? mfuture : view === 'image' ? 0 : future0;
   const path = view === 'sprite' ? spritePath : view === 'vector' ? vpath : view === 'model' ? mpath : view === 'image' ? imagePath : scenePath;
-  const title = path ? path.split('/').pop()!.replace(/\.(sprite|scene3d|scene|vector)\.json$/, '').replace(/\.(glb|gltf)$/i, '') : 'cosprite';
+  const title = path ? path.split('/').pop()!.replace(/\.(sprite|scene3d|scene|vector)\.json$/, '').replace(/\.(glb|gltf|obj|fbx)$/i, '') : 'cosprite';
   const stateColor = saveState === 'saved' ? 'var(--green)' : saveState === 'error' ? 'var(--red)' : 'var(--orange)';
 
   const docMenu = (e: React.MouseEvent) => {
@@ -115,7 +115,7 @@ export function TopBar() {
         <button className={'icon-btn ' + (bottomOpen ? 'on' : '')} onClick={() => (bottomOpen ? set({ bottomOpen: false, assetsFull: false }) : toggleBottom(get().bottomTab, true))} title="Timeline & assets (⌘B)"><I.timeline size={16} /></button>
         <button className={'icon-btn ' + (rightOpen ? 'on' : '')} onClick={() => set({ rightOpen: !rightOpen })} title="Layers & properties (⌘2)"><I.sidebarRight size={16} /></button>
       </div>
-      <button className="btn" onClick={() => { if (view === 'model') toast('Drop a .glb or .gltf file into the window to import a model'); else newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite'); }} title="New sprite, drawing or scene"><I.plus size={14} />New</button>
+      <button className="btn" onClick={() => { if (view === 'model') toast('Drop a .glb, .gltf, .obj or .fbx file into the window to import a model'); else newAssetDialog('', view === 'scene' ? 'scene' : view === 'vector' ? 'vector' : 'sprite'); }} title="New sprite, drawing or scene"><I.plus size={14} />New</button>
       <button className="btn" onClick={() => (view === 'sprite' ? exportDialog() : view === 'vector' ? exportVectorDialog() : view === 'model' ? modelExportDialog() : toast('Open a sprite to export it'))} title="Export (⇧⌘E)"><I.export size={14} />Export</button>
       <button className="btn primary" onClick={ask} title="Ask the agent (⌘K)"><I.sparkle size={14} />Ask Claude</button>
     </div>

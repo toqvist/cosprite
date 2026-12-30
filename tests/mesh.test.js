@@ -12,15 +12,20 @@ import {
   setMaterial, addMaterialForNode, setMaterialBaseColorTexture, resolveModelUri, relativeModelUri,
 } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
-import { loadMeshFromFile, writeMeshToFile } from '../shared/mesh/io.js';
+import { loadMeshFromFile, loadMeshFromFileAsync, writeMeshToFile } from '../shared/mesh/io.js';
+import { DRACO_EXT, KTX2_EXT } from '../shared/mesh/extension-constants.js';
 import { renderFourView, renderTurntable, projectPoint, VIEW_ORDER } from '../shared/mesh/render.js';
 import {
-  cubeGLB, cubeGLTF, cubeExternalGLTF, cubeDoc, multiNodeGLB,
+  cubeGLB, cubeGLTF, cubeExternalGLTF, cubeDoc, multiNodeGLB, cubeGeometry, cubeOBJ, cubeMTL,
+  cubeKTX2GLB, sparseCubeGLB,
   TEXTURE_BYTES, TEXTURE_PNG_SOLID, TEXTURE_JPEG_SOLID,
 } from './helpers/mesh-fixtures.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, '..', 'bin', 'mesh.mjs');
+const FIXTURES = path.join(HERE, 'fixtures');
+const DRACO_GLB = path.join(FIXTURES, 'cube-draco.glb');
+const FBX_CUBE = path.join(FIXTURES, 'cube.fbx');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-test-'));
 const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' });
 const codes = (result, kind = 'errors') => result[kind].map((e) => e.code);
@@ -106,7 +111,7 @@ describe('glTF loading', () => {
     try { loadMesh(JSON.stringify(doc)); } catch (e) { expect(e.code).toBe('unsupported-mode'); }
     const sparse = JSON.parse(cubeGLTF());
     sparse.accessors[0].sparse = { count: 1, indices: {}, values: {} };
-    try { loadMesh(JSON.stringify(sparse)); } catch (e) { expect(e.code).toBe('unsupported-sparse'); }
+    try { loadMesh(JSON.stringify(sparse)); expect.unreachable('malformed sparse data should fail'); } catch (e) { expect(e.code).toBe('bad-accessor'); expect(e.message).toMatch(/sparse data needs indices and values/); }
   });
 });
 
@@ -809,7 +814,13 @@ describe('mesh CLI', () => {
     fs.writeFileSync(obj, 'v 0 0 0\n');
     const r = runCli(['info', obj]);
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain('only .glb and .gltf');
+    expect(r.stderr).toContain('OBJ file contains no triangle mesh geometry');
+    const stl = path.join(dir, 'shape.stl');
+    fs.writeFileSync(stl, 'solid x');
+    expect(runCli(['info', stl]).stderr).toContain('only .glb, .gltf, .obj and .fbx');
+    const badFbx = path.join(dir, 'bad.fbx');
+    fs.writeFileSync(badFbx, 'not an fbx');
+    expect(runCli(['info', badFbx]).stderr).toMatch(/could not parse FBX file.*FBX 7\.0\+/);
     const broken = path.join(dir, 'broken.glb');
     fs.writeFileSync(broken, 'not a mesh');
     const b = runCli(['validate', broken, '--json']);
@@ -937,5 +948,195 @@ describe('mesh CLI', () => {
     // Bad output format and bad pivot are refused with exit 1.
     expect(runCli(['transform', src, path.join(dir, 'x.obj')]).status).toBe(1);
     expect(runCli(['transform', src, scaled, '--pivot', 'elbow']).status).toBe(1);
+  });
+});
+
+describe('sparse accessors', () => {
+  it('decodes a sparse POSITION accessor with no base bufferView', () => {
+    const model = loadMesh(sparseCubeGLB());
+    expect(model.stats).toMatchObject({ triangles: 12, vertices: 24 });
+    expect(model.bounds.min).toEqual([-0.5, 0, -0.5]);
+    expect(model.bounds.max).toEqual([0.5, 1, 0.5]);
+    expect(validateMesh(model).errors).toEqual([]);
+  });
+
+  it('rejects a sparse index outside the accessor count', () => {
+    try {
+      loadMesh(sparseCubeGLB({ badIndex: true }));
+      expect.unreachable('out-of-range sparse index should fail');
+    } catch (e) {
+      expect(e.code).toBe('bad-accessor');
+      expect(e.message).toContain('is outside 0..23');
+    }
+  });
+});
+
+describe('OBJ and FBX import', () => {
+  it('reads an OBJ with its MTL colour and base-colour texture', () => {
+    const dir = tmp();
+    const obj = path.join(dir, 'cube.obj');
+    fs.writeFileSync(obj, cubeOBJ({ mtllib: 'cube.mtl', material: 'CubeMat' }));
+    fs.writeFileSync(path.join(dir, 'cube.mtl'), cubeMTL({ texture: 'tex.png' }));
+    fs.writeFileSync(path.join(dir, 'tex.png'), TEXTURE_PNG_SOLID);
+    const model = loadMeshFromFile(obj);
+    expect(model.format).toBe('obj');
+    expect(model.stats).toMatchObject({ triangles: 12, nodes: 1, materials: 1, textures: 1 });
+    expect(model.bounds.size).toEqual([1, 1, 1]);
+    expect(model.materials[0].baseColorFactor).toEqual([0.8, 0.4, 0.2, 1]);
+    expect(model.materials[0].baseColorTexture.image.mimeType).toBe('image/png');
+    expect(Buffer.from(model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const info = runCli(['info', obj, '--json']);
+    expect(info.status).toBe(0);
+    expect(JSON.parse(info.stdout)).toMatchObject({ format: 'obj', stats: { triangles: 12, vertices: 36 } });
+    expect(runCli(['validate', obj]).status).toBe(0);
+    const png = path.join(dir, 'out.png');
+    expect(runCli(['render', obj, png, '--size', '32']).status).toBe(0);
+    expect(PNG.sync.read(fs.readFileSync(png)).width).toBe(64);
+
+    // transform defaults imported OBJ output to <stem>.glb beside the source.
+    const transformed = runCli(['transform', obj, '--scale', '2']);
+    expect(transformed.status).toBe(0);
+    const exported = path.join(dir, 'cube.glb');
+    expect(fs.existsSync(exported)).toBe(true);
+    const after = loadMeshFromFile(exported);
+    expect(after.bounds.size).toEqual([2, 2, 2]);
+    expect(after.stats.triangles).toBe(12);
+  });
+
+  it('reads a binary FBX cube and exports it to GLB', () => {
+    const dir = tmp();
+    const fbx = path.join(dir, 'cube.fbx');
+    fs.copyFileSync(FBX_CUBE, fbx);
+    const model = loadMeshFromFile(fbx);
+    expect(model.format).toBe('fbx');
+    expect(model.stats).toMatchObject({ triangles: 12, nodes: 1 });
+    expect(model.bounds.size).toEqual([1, 1, 1]);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    const info = runCli(['info', fbx, '--json']);
+    expect(info.status).toBe(0);
+    expect(JSON.parse(info.stdout)).toMatchObject({ format: 'fbx', stats: { triangles: 12 } });
+    expect(runCli(['validate', fbx]).status).toBe(0);
+    expect(runCli(['render', fbx, path.join(dir, 'fbx.png'), '--size', '32']).status).toBe(0);
+    expect(runCli(['transform', fbx, '--translate', '1,0,0']).status).toBe(0);
+    const glb = path.join(dir, 'cube.glb');
+    expect(fs.existsSync(glb)).toBe(true);
+    expect(loadMeshFromFile(glb).bounds.min.map((v) => Number(v.toFixed(6)))).toEqual([0.5, 0, -0.5]);
+  });
+});
+
+describe('compressed glTF extensions', () => {
+  it('decodes a real Draco-compressed GLB and reports the decoded extension', async () => {
+    const model = await loadMeshFromFileAsync(DRACO_GLB);
+    expect(model.stats).toMatchObject({ triangles: 12, vertices: 24 });
+    expect(model.bounds.size).toEqual([1, 1, 1]);
+    expect(model.extensionsRequired).toEqual([DRACO_EXT]);
+    expect(model.extensionsDecoded).toContain(DRACO_EXT);
+    expect(validateMesh(model).errors).toEqual([]);
+    const cli = runCli(['validate', DRACO_GLB, '--json']);
+    expect(cli.status).toBe(0);
+    expect(JSON.parse(cli.stdout).ok).toBe(true);
+    const png = path.join(tmp(), 'draco.png');
+    expect(runCli(['render', DRACO_GLB, png, '--size', '32']).status).toBe(0);
+    expect(PNG.sync.read(fs.readFileSync(png)).width).toBe(64);
+  });
+
+  it('accepts an injected Draco decoder and errors clearly when none is available', () => {
+    const { json, bin } = cubeDoc();
+    const doc = JSON.parse(JSON.stringify(json));
+    doc.bufferViews.push({ buffer: 0, byteOffset: 0, byteLength: bin.length });
+    doc.meshes[0].primitives[0].extensions = {
+      KHR_draco_mesh_compression: {
+        bufferView: doc.bufferViews.length - 1,
+        attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+      },
+    };
+    doc.extensionsUsed = [DRACO_EXT];
+    doc.extensionsRequired = [DRACO_EXT];
+    const glb = serializeGLB(doc, bin);
+    try {
+      loadMesh(glb);
+      expect.unreachable('missing Draco decoder should fail');
+    } catch (e) {
+      expect(e.code).toBe('decoder-unavailable');
+      expect(e.message).toMatch(/draco3d|options\.dracoDecoder/);
+    }
+    const geom = cubeGeometry();
+    const shifted = new Float32Array(geom.positions);
+    for (let i = 0; i < shifted.length; i += 3) shifted[i] += 2;
+    let seen = null;
+    const model = loadMesh(glb, {
+      dracoDecoder: (ctx) => {
+        seen = ctx;
+        return {
+          attributes: {
+            POSITION: shifted,
+            NORMAL: new Float32Array(geom.normals),
+            TEXCOORD_0: new Float32Array(geom.uvs),
+          },
+          indices: new Uint32Array(geom.indices),
+        };
+      },
+    });
+    expect(seen.bytes.length).toBeGreaterThan(0);
+    expect(model.bounds.min[0]).toBeCloseTo(1.5, 6);
+    expect(model.bounds.max[0]).toBeCloseTo(2.5, 6);
+    expect(model.extensionsDecoded).toContain(DRACO_EXT);
+    const checked = validateMesh(model);
+    expect(checked.errors).toEqual([]);
+    expect(codes(checked, 'warnings')).not.toContain('used-extension');
+  });
+
+  it('decodes an uncompressed KTX2 texture via KHR_texture_basisu and renders it', () => {
+    const model = loadMesh(cubeKTX2GLB());
+    expect(model.extensionsRequired).toEqual([KTX2_EXT]);
+    expect(model.extensionsDecoded).toContain(KTX2_EXT);
+    const image = model.materials[0].baseColorTexture.image;
+    expect(image).toMatchObject({ ktx2: true, decoded: true, width: 8, height: 8 });
+    expect(Array.from(image.rgba.slice(0, 4))).toEqual([51, 102, 153, 255]);
+    expect(validateMesh(model).errors).toEqual([]);
+    const ktxPng = renderFourView(model, { size: 32 });
+    const pngPng = renderFourView(loadMesh(cubeGLB({ textured: true, texture: 'solid' })), { size: 32 });
+    expect(Buffer.compare(ktxPng, pngPng)).toBe(0);
+
+    const dir = tmp();
+    const file = path.join(dir, 'ktx.glb');
+    fs.writeFileSync(file, cubeKTX2GLB());
+    expect(runCli(['validate', file]).status).toBe(0);
+    const out = path.join(dir, 'ktx.png');
+    expect(runCli(['render', file, out, '--size', '32']).status).toBe(0);
+    expect(PNG.sync.read(fs.readFileSync(out)).width).toBe(64);
+  });
+
+  it('uses an injected KTX2 transcoder for Basis images and reports a missing one', () => {
+    const basis = cubeKTX2GLB({ basis: true });
+    try {
+      loadMesh(basis);
+      expect.unreachable('missing Basis transcoder should fail');
+    } catch (e) {
+      expect(e.code).toBe('decoder-unavailable');
+      expect(e.message).toMatch(/Basis Universal.*options\.ktx2Decoder/);
+    }
+    const rgba = new Uint8Array(8 * 8 * 4).fill(255);
+    let seen = null;
+    const model = loadMesh(basis, {
+      ktx2Decoder: (ctx) => {
+        seen = ctx;
+        return { width: 8, height: 8, rgba };
+      },
+    });
+    expect(seen.bytes[0]).toBe(0xab); // KTX2 magic byte
+    expect(model.extensionsDecoded).toContain(KTX2_EXT);
+    expect(model.materials[0].baseColorTexture.image.rgba).toBe(rgba);
+    expect(validateMesh(model).errors).toEqual([]);
+
+    // Optional (not required) Basis images load with a warning and a clear image error.
+    const optional = loadMesh(cubeKTX2GLB({ basis: true, required: false }));
+    expect(optional.materials[0].baseColorTexture.image.error).toMatch(/Basis Universal/);
+    const res = validateMesh(optional);
+    expect(res.ok).toBe(true);
+    expect(codes(res, 'warnings')).toContain('used-extension');
   });
 });

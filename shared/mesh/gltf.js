@@ -2,6 +2,8 @@
 // Pure ESM: no node:fs, no DOM. Buffers are resolved through a caller-supplied hook so the
 // same parser works in Node and in the browser.
 
+import { decodeKtx2Image, isKtx2Bytes } from './ktx2.js';
+
 export class MeshError extends Error {
   constructor(code, message) {
     super(message);
@@ -183,7 +185,7 @@ export function imageDataUri(bytes) {
  * image records `error` instead of throwing, so loading, info and validation still work and a
  * render can fall back to the flat base colour.
  */
-export function resolveImages(json, buffers, { images = null, readImage = null } = {}) {
+export function resolveImages(json, buffers, { images = null, readImage = null, ktx2Decoder = null } = {}) {
   return (json.images || []).map((def, index) => {
     const uri = typeof def?.uri === 'string' ? def.uri : null;
     const image = { index, uri, mimeType: def?.mimeType ? String(def.mimeType).toLowerCase() : null, bytes: null, error: null };
@@ -216,6 +218,27 @@ export function resolveImages(json, buffers, { images = null, readImage = null }
         throw new MeshError('missing-image', 'image has no data');
       }
       if (!image.mimeType) image.mimeType = sniffImageMime(image.bytes);
+      if (def?.mimeType === 'image/ktx2' || isKtx2Bytes(image.bytes)) {
+        image.mimeType = 'image/ktx2';
+        image.ktx2 = true;
+        const decoded = decodeKtx2Image(image.bytes, ktx2Decoder, index);
+        if (decoded.error) {
+          image.error = decoded.error;
+          image.missingDecoder = !!decoded.missingDecoder;
+        } else {
+          image.decoded = true;
+          if (decoded.rgba) {
+            image.rgba = decoded.rgba;
+            image.width = decoded.width;
+            image.height = decoded.height;
+          } else if (decoded.bytes) {
+            image.bytes = decoded.bytes;
+            image.mimeType = decoded.mimeType || 'image/png';
+            image.width = decoded.width;
+            image.height = decoded.height;
+          }
+        }
+      }
     } catch (e) {
       image.bytes = null;
       if (e?.code === 'bad-path') image.error = 'bad path';
@@ -263,7 +286,12 @@ export function linkMaterialTextures(materials, json, images) {
       };
       continue;
     }
-    const imageIndex = Number.isInteger(tex.source) ? tex.source : null;
+    const fallbackIndex = Number.isInteger(tex.source) ? tex.source : null;
+    const ktxRef = tex.extensions?.KHR_texture_basisu;
+    const ktxIndex = ktxRef && Number.isInteger(ktxRef.source) ? ktxRef.source : null;
+    const ktxImage = ktxIndex != null ? images[ktxIndex] : null;
+    const ktxUsable = ktxImage && !ktxImage.error && (ktxImage.rgba || ktxImage.bytes);
+    const imageIndex = ktxUsable ? ktxIndex : (fallbackIndex != null ? fallbackIndex : ktxIndex);
     const image = imageIndex != null ? (images[imageIndex] || null) : null;
     const hasSampler = tex.sampler != null;
     const sampler = hasSampler ? samplers[tex.sampler] : null;
@@ -306,33 +334,98 @@ export function resolveBuffers(json, { bin = null, buffers = null, readUri = nul
   });
 }
 
-/** Read one accessor as a flat Float64Array (length count × components). */
+function readComponentValue(dv, byteLength, at, size, get, label) {
+  if (at < 0 || at + size > byteLength) throw new MeshError('bad-accessor', `${label} reads past the end of its buffer`);
+  return dv[get](at, true);
+}
+
+/** Read one accessor as a flat Float64Array (length count × components), with sparse values applied. */
 export function readAccessor(json, index, buffers) {
   const acc = (json.accessors || [])[index];
   if (!acc) throw new MeshError('bad-accessor', `accessor ${index} does not exist`);
-  if (acc.sparse) throw new MeshError('unsupported-sparse', `accessor ${index} uses sparse storage, which is not supported`);
   const comp = COMPONENTS[acc.componentType];
   if (!comp) throw new MeshError('bad-accessor', `accessor ${index} has unsupported componentType ${acc.componentType}`);
   const comps = TYPE_COUNT[acc.type];
   if (!comps) throw new MeshError('bad-accessor', `accessor ${index} has unsupported type ${acc.type}`);
-  const count = acc.count | 0;
+  if (!Number.isInteger(acc.count) || acc.count < 0) throw new MeshError('bad-accessor', `accessor ${index} has an invalid count`);
+  const count = acc.count;
   const out = new Float64Array(count * comps);
-  if (acc.bufferView == null) return out; // zero-initialised per spec
-  const bv = (json.bufferViews || [])[acc.bufferView];
-  if (!bv) throw new MeshError('bad-accessor', `accessor ${index} references missing bufferView ${acc.bufferView}`);
-  const bytes = buffers[bv.buffer];
-  if (!bytes) throw new MeshError('bad-buffer', `bufferView ${acc.bufferView} references missing buffer ${bv.buffer}`);
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const stride = bv.byteStride || comp.size * comps;
-  const base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-  const normalized = !!acc.normalized && comp.norm;
-  for (let i = 0; i < count; i++) {
-    for (let c = 0; c < comps; c++) {
-      const at = base + i * stride + c * comp.size;
-      if (at < 0 || at + comp.size > bytes.byteLength) throw new MeshError('bad-accessor', `accessor ${index} reads past the end of its buffer`);
-      const raw = dv[comp.get](at, true);
-      out[i * comps + c] = normalized ? comp.norm(raw) : raw;
+  const normalized = !!acc.normalized && typeof comp.norm === 'function';
+  const valueOf = (raw) => (normalized ? comp.norm(raw) : raw);
+
+  if (acc.bufferView != null) {
+    const bv = (json.bufferViews || [])[acc.bufferView];
+    if (!bv) throw new MeshError('bad-accessor', `accessor ${index} references missing bufferView ${acc.bufferView}`);
+    const bytes = buffers[bv.buffer];
+    if (!bytes) throw new MeshError('bad-buffer', `bufferView ${acc.bufferView} references missing buffer ${bv.buffer}`);
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const stride = bv.byteStride || comp.size * comps;
+    const base = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+    for (let i = 0; i < count; i++) {
+      for (let c = 0; c < comps; c++) {
+        const at = base + i * stride + c * comp.size;
+        const raw = readComponentValue(dv, bytes.byteLength, at, comp.size, comp.get, `accessor ${index}`);
+        out[i * comps + c] = valueOf(raw);
+      }
     }
+  }
+
+  if (acc.sparse != null) {
+    const sparse = acc.sparse;
+    if (typeof sparse !== 'object' || !Number.isInteger(sparse.count) || sparse.count < 0) {
+      throw new MeshError('bad-accessor', `accessor ${index} has an invalid sparse descriptor`);
+    }
+    const indicesDef = sparse.indices;
+    const valuesDef = sparse.values;
+    if (!indicesDef || !Number.isInteger(indicesDef.bufferView) || !valuesDef || !Number.isInteger(valuesDef.bufferView)) {
+      throw new MeshError('bad-accessor', `accessor ${index} sparse data needs indices and values bufferViews`);
+    }
+    const indexComp = COMPONENTS[indicesDef.componentType];
+    if (!indexComp || ![5121, 5123, 5125].includes(indicesDef.componentType)) {
+      throw new MeshError('bad-accessor', `accessor ${index} sparse indices use unsupported componentType ${indicesDef.componentType}`);
+    }
+    // Sparse indices are tightly packed unsigned integers; values use the accessor's component type.
+    const indices = readSparseIndices(json, buffers, indicesDef, sparse.count, indexComp, `accessor ${index} sparse indices`);
+    const valuesBv = (json.bufferViews || [])[valuesDef.bufferView];
+    if (!valuesBv) throw new MeshError('bad-accessor', `accessor ${index} sparse values reference missing bufferView ${valuesDef.bufferView}`);
+    const valuesBytes = buffers[valuesBv.buffer];
+    if (!valuesBytes) throw new MeshError('bad-buffer', `accessor ${index} sparse values reference missing buffer ${valuesBv.buffer}`);
+    const viewStart = valuesBv.byteOffset || 0;
+    const viewLength = valuesBv.byteLength ?? valuesBytes.byteLength - viewStart;
+    if (viewStart < 0 || viewLength < 0 || viewStart + viewLength > valuesBytes.byteLength) {
+      throw new MeshError('bad-accessor', `accessor ${index} sparse values bufferView is out of range`);
+    }
+    const vdv = new DataView(valuesBytes.buffer, valuesBytes.byteOffset + viewStart, viewLength);
+    const vbase = valuesDef.byteOffset || 0;
+    for (let i = 0; i < sparse.count; i++) {
+      const at = indices[i];
+      if (!Number.isInteger(at) || at < 0 || at >= count) {
+        throw new MeshError('bad-accessor', `accessor ${index} sparse index ${i} (${at}) is outside 0..${count - 1}`);
+      }
+      for (let c = 0; c < comps; c++) {
+        const raw = readComponentValue(vdv, viewLength, vbase + (i * comps + c) * comp.size, comp.size, comp.get, `accessor ${index} sparse values`);
+        out[at * comps + c] = valueOf(raw);
+      }
+    }
+  }
+  return out;
+}
+
+function readSparseIndices(json, buffers, def, count, indexComp, label) {
+  const bv = (json.bufferViews || [])[def.bufferView];
+  if (!bv) throw new MeshError('bad-accessor', `${label} reference missing bufferView ${def.bufferView}`);
+  const bytes = buffers[bv.buffer];
+  if (!bytes) throw new MeshError('bad-buffer', `${label} reference missing buffer ${bv.buffer}`);
+  const viewStart = bv.byteOffset || 0;
+  const viewLength = bv.byteLength ?? bytes.byteLength - viewStart;
+  if (viewStart < 0 || viewLength < 0 || viewStart + viewLength > bytes.byteLength) {
+    throw new MeshError('bad-accessor', `${label} bufferView is out of range`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + viewStart, viewLength);
+  const base = def.byteOffset || 0;
+  const out = new Float64Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = readComponentValue(dv, viewLength, base + i * indexComp.size, indexComp.size, indexComp.get, label);
   }
   return out;
 }

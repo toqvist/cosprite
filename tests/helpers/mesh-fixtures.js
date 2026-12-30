@@ -1,3 +1,4 @@
+import { createDefaultContainer, write as writeKtx2, VK_FORMAT_R8G8B8A8_SRGB, KHR_DF_MODEL_RGBSDA } from 'ktx-parse';
 // Real glTF 2.0 fixtures built independently from typed geometry (not through shared/mesh).
 // The base shape is a closed 1×1×1 cube sitting on y = 0, centred on x/z, with unit normals and
 // 0..1 UVs: 24 vertices (4 per face), 12 triangles, bounds size [1,1,1].
@@ -244,4 +245,102 @@ export function multiNodeGLB() {
   ];
   json.scenes = [{ nodes: [0] }];
   return buildGLB(json, bin);
+}
+
+/** Wavefront OBJ text for the fixture cube, optionally with an MTL library and material. */
+export function cubeOBJ(opts = {}) {
+  const geom = cubeGeometry(opts);
+  const lines = ['# fixture cube'];
+  if (opts.mtllib) lines.push(`mtllib ${opts.mtllib}`);
+  if (opts.material) lines.push(`usemtl ${opts.material}`);
+  for (let i = 0; i < geom.positions.length; i += 3) lines.push(`v ${geom.positions[i]} ${geom.positions[i + 1]} ${geom.positions[i + 2]}`);
+  for (let i = 0; i < geom.uvs.length; i += 2) lines.push(`vt ${geom.uvs[i]} ${geom.uvs[i + 1]}`);
+  for (let i = 0; i < geom.normals.length; i += 3) lines.push(`vn ${geom.normals[i]} ${geom.normals[i + 1]} ${geom.normals[i + 2]}`);
+  const vertexCount = geom.positions.length / 3;
+  for (let i = 0; i < vertexCount; i += 4) {
+    const quad = [1, 2, 3, 4].map((k) => { const n = i + k; return `${n}/${n}/${n}`; });
+    lines.push(`f ${quad.join(' ')}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+/** Wavefront MTL text with a flat base colour and optional base-colour texture. */
+export function cubeMTL(opts = {}) {
+  const lines = ['newmtl CubeMat'];
+  const [r, g, b, a = 1] = opts.color || [0.8, 0.4, 0.2, 1];
+  lines.push(`Kd ${r} ${g} ${b}`);
+  if (a < 1) lines.push(`d ${a}`);
+  if (opts.texture) lines.push(`map_Kd ${opts.texture}`);
+  return lines.join('\n') + '\n';
+}
+
+/** A solid 8×8 RGBA KTX2 container matching TEXTURE_PNG_SOLID. */
+export function ktx2Solid({ rgba = [51, 102, 153, 255], width = 8, height = 8, basis = false } = {}) {
+  const container = createDefaultContainer();
+  container.vkFormat = basis ? 0 : VK_FORMAT_R8G8B8A8_SRGB;
+  container.pixelWidth = width;
+  container.pixelHeight = height;
+  container.levelCount = 1;
+  container.faceCount = 1;
+  container.layerCount = 0;
+  container.supercompressionScheme = 0;
+  container.dataFormatDescriptor[0].colorModel = KHR_DF_MODEL_RGBSDA;
+  container.dataFormatDescriptor[0].texelBlockDimension = [1, 0, 0, 0];
+  container.dataFormatDescriptor[0].bytesPlane = [4, 0, 0, 0, 0, 0, 0, 0];
+  const pixels = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) pixels.set(rgba, i * 4);
+  container.levels = [{ levelData: pixels, uncompressedByteLength: pixels.length }];
+  return Buffer.from(writeKtx2(container));
+}
+
+/** GLB cube whose base-colour texture is a KTX2 image via KHR_texture_basisu. */
+export function cubeKTX2GLB(opts = {}) {
+  const { json, bin } = cubeDoc({ textured: true, texture: 'solid' });
+  const ktx2 = opts.ktx2 || ktx2Solid(opts);
+  const padded = align4(ktx2.length);
+  const newBin = new Uint8Array(bin.length + padded);
+  newBin.set(bin, 0);
+  newBin.set(ktx2, bin.length);
+  json.bufferViews.push({ buffer: 0, byteOffset: bin.length, byteLength: ktx2.length });
+  json.buffers[0].byteLength = newBin.length;
+  json.images[0] = { bufferView: json.bufferViews.length - 1, mimeType: 'image/ktx2' };
+  json.textures[0] = { extensions: { KHR_texture_basisu: { source: 0 } } };
+  json.extensionsUsed = ['KHR_texture_basisu'];
+  if (opts.required !== false) json.extensionsRequired = ['KHR_texture_basisu'];
+  return buildGLB(json, newBin);
+}
+
+/** GLB cube whose POSITION accessor stores all 24 vertices in sparse storage (no base view). */
+export function sparseCubeGLB(opts = {}) {
+  const { json, bin } = cubeDoc();
+  const geom = cubeGeometry();
+  const positions = new Float32Array(geom.positions);
+  const idxArray = new Uint16Array(positions.length / 3);
+  for (let i = 0; i < idxArray.length; i++) idxArray[i] = i;
+  const indexBytes = new Uint8Array(idxArray.buffer);
+  const valueBytes = new Uint8Array(positions.buffer);
+  const idxPadded = align4(indexBytes.length);
+  const valPadded = align4(valueBytes.length);
+  const newBin = new Uint8Array(bin.length + idxPadded + valPadded);
+  newBin.set(bin, 0);
+  newBin.set(indexBytes, bin.length);
+  newBin.set(valueBytes, bin.length + idxPadded);
+  const idxView = json.bufferViews.length;
+  json.bufferViews.push({ buffer: 0, byteOffset: bin.length, byteLength: indexBytes.length });
+  const valView = json.bufferViews.length;
+  json.bufferViews.push({ buffer: 0, byteOffset: bin.length + idxPadded, byteLength: valueBytes.length });
+  json.buffers[0].byteLength = newBin.length;
+  const acc = json.accessors[0];
+  delete acc.bufferView;
+  acc.sparse = {
+    count: idxArray.length,
+    indices: { bufferView: idxView, componentType: 5123, byteOffset: 0 },
+    values: { bufferView: valView, byteOffset: 0 },
+  };
+  if (opts.badIndex) {
+    const badIdx = new Uint16Array(idxArray);
+    badIdx[0] = 99;
+    newBin.set(new Uint8Array(badIdx.buffer), bin.length);
+  }
+  return buildGLB(json, newBin);
 }

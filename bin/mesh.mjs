@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// CLI for agents (and humans) to inspect, validate and render glTF 2.0 meshes.
+// CLI for agents (and humans) to inspect, validate and render glTF 2.0 meshes, plus OBJ and FBX import.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadMeshFromFile, writeMeshDocument } from '../shared/mesh/io.js';
+import { loadMeshFromFileAsync, writeMeshDocument } from '../shared/mesh/io.js';
 import { transformMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { renderFourView, renderTurntable, VIEW_ORDER } from '../shared/mesh/render.js';
@@ -18,15 +18,16 @@ const r = (v, d = 4) => Number(Number(v).toFixed(d));
 const vec = (v, d = 4) => v ? v.map((x) => r(x, d)).join(', ') : '—';
 
 const help = `mesh <command>
-  info     <file.glb|gltf> [--json]                 bounds, triangles, nodes, materials, textures, extensions
-  validate <file.glb|gltf> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
-  render   <file.glb|gltf> [out.png] [--views four|front,right,back,left] [--turntable N]
+  info     <file> [--json]                 bounds, triangles, nodes, materials, textures, extensions
+  validate <file> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
+  render   <file> [out.png] [--views four|front,right,back,left] [--turntable N]
            [--size S] [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
            Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
            --turntable N writes an N-frame contact sheet (default <stem>.turntable.png, 4 columns).
            Base colour textures render by default; --no-texture shades with flat material colours.
-  transform <in.glb|gltf> [out] [--scale S|x,y,z] [--rotate rx,ry,rz] [--translate x,y,z]
-            [--pivot origin|feet|center]      out defaults to in; format follows the output extension
+  transform <in> [out] [--scale S|x,y,z] [--rotate rx,ry,rz] [--translate x,y,z]
+            [--pivot origin|feet|center]      out defaults to in for glTF, or <stem>.glb for OBJ/FBX;
+                                              output format follows the output extension
 
 3D generation (BYOK; each call spends the user's provider credits)
   providers                                              list 3D model providers, keys, default model
@@ -37,15 +38,18 @@ const help = `mesh <command>
             (or out.glb), keeping the raw download in generated/. One paid generation per request.
   help
 
-Only glTF 2.0 .glb and .gltf files are supported. Render previews to .studio/tmp/ so they stay out
-of the asset browser. The four views look along -Z (front), -X (right), +Z (back) and +X (left).`;
+Mesh files: glTF 2.0 .glb/.gltf (including sparse accessors, and KHR_draco_mesh_compression /
+KHR_texture_basisu when the optional decoders are available), plus .obj and .fbx, which are
+converted to glTF in memory. transform writes .glb for imported OBJ/FBX. Render previews to
+.studio/tmp/ so they stay out of the asset browser. The four views look along -Z (front),
+-X (right), +Z (back) and +X (left).`;
 
 if (!cmd || cmd === 'help' || flags.help) { console.log(help); process.exit(0); }
 
 if (cmd === 'info') {
   const file = pos[0] || die(help);
   let model;
-  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  try { model = await loadMeshFromFileAsync(file); } catch (e) { die(`error: ${e.message}`); }
   const b = model.bounds;
   const info = {
     file,
@@ -58,6 +62,7 @@ if (cmd === 'info') {
     images: model.images.length,
     extensionsRequired: model.extensionsRequired,
     extensionsUsed: model.extensionsUsed,
+    extensionsDecoded: model.extensionsDecoded || [],
   };
   if (flags.json) { console.log(JSON.stringify(info, null, 2)); process.exit(0); }
   const s = model.stats;
@@ -68,6 +73,7 @@ if (cmd === 'info') {
   } else console.log('  bounds: none');
   if (model.extensionsRequired.length) console.log(`  extensions required: ${model.extensionsRequired.join(', ')}`);
   if (model.extensionsUsed.length) console.log(`  extensions used: ${model.extensionsUsed.join(', ')}`);
+  if (model.extensionsDecoded?.length) console.log(`  extensions decoded: ${model.extensionsDecoded.join(', ')}`);
   for (const n of model.nodes) {
     console.log(`  node ${n.index} "${n.name}"${n.path.length > 1 ? ` path ${n.path.join('/')}` : ''}${n.mesh != null ? ` mesh ${n.mesh}` : ''}`);
   }
@@ -77,7 +83,7 @@ if (cmd === 'info') {
 } else if (cmd === 'validate') {
   const file = pos[0] || die(help);
   let model;
-  try { model = loadMeshFromFile(file); } catch (e) {
+  try { model = await loadMeshFromFileAsync(file); } catch (e) {
     const out = { ok: false, errors: [{ code: e.code || 'load-error', path: 'file', message: e.message }], warnings: [], stats: null };
     if (flags.json) console.log(JSON.stringify(out, null, 2));
     else console.log(`error ${out.errors[0].code}: ${e.message}`);
@@ -96,14 +102,14 @@ if (cmd === 'info') {
 } else if (cmd === 'render') {
   const file = pos[0] || die(help);
   let model;
-  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  try { model = await loadMeshFromFileAsync(file); } catch (e) { die(`error: ${e.message}`); }
   const size = flags.size != null && flags.size !== true ? Number(flags.size) : 256;
   if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
   const background = flags.background && flags.background !== true ? String(flags.background) : 'transparent';
   const wireframe = !!flags.wireframe;
   const textures = !flags['no-texture'];
   const onWarning = (message) => console.error('warning: ' + message);
-  const stem = path.basename(file).replace(/\.(glb|gltf)$/i, '');
+  const stem = path.basename(file).replace(/\.(glb|gltf|obj|fbx)$/i, '');
   const dir = path.dirname(path.resolve(file));
   try {
     if (flags.turntable != null) {
@@ -134,7 +140,7 @@ if (cmd === 'info') {
   }
 } else if (cmd === 'transform') {
   const file = pos[0] || die(help);
-  const out = pos[1] || file;
+  const out = pos[1] || (/\.(glb|gltf)$/i.test(file) ? file : file.replace(/\.(obj|fbx)$/i, '.glb'));
   if (!/\.(glb|gltf)$/i.test(out)) die('error: output must be .glb or .gltf');
   const vecFlag = (name) => {
     const v = flags[name];
@@ -145,7 +151,7 @@ if (cmd === 'info') {
     return die(`error: --${name} must be a number or three numbers x,y,z`);
   };
   let model;
-  try { model = loadMeshFromFile(file); } catch (e) { die(`error: ${e.message}`); }
+  try { model = await loadMeshFromFileAsync(file); } catch (e) { die(`error: ${e.message}`); }
   const pivot = flags.pivot && flags.pivot !== true ? String(flags.pivot) : 'origin';
   let doc;
   try {
@@ -154,7 +160,7 @@ if (cmd === 'info') {
   const format = path.extname(out).toLowerCase() === '.gltf' ? 'gltf' : 'glb';
   try {
     writeMeshDocument(out, doc, { format, bin: model.bin, buffers: model.buffers });
-    const after = loadMeshFromFile(out);
+    const after = await loadMeshFromFileAsync(out);
     console.log(`wrote ${out}: bounds size ${vec(after.bounds?.size)}  min (${vec(after.bounds?.min)})  max (${vec(after.bounds?.max)})`);
   } catch (e) { die(`error: ${e.message}`); }
 } else if (cmd === 'providers') {

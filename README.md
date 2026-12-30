@@ -168,11 +168,27 @@ vectors. A vector drawing can carry a 2D rig (bones, IK, skinning, blend shapes,
 animation clips, built for an agent to drive through JSON ops (`node bin/rig.mjs`). See
 [docs/vector-and-rig.md](docs/vector-and-rig.md) and the rigged sample in `samples/rig-demo/`.
 
+**3D models.** Open or drop a `.glb`, `.gltf`, `.obj` or `.fbx` into the 3D tab to orbit it,
+transform nodes, add primitives, edit vertices, faces, UVs, materials and textures, pose a rig and
+key clips on the timeline. Open a `.scene3d.json` in the same tab to place model instances, edit
+their transforms, collision shapes and LOD levels, and preview the scene. The CLIs
+(`node bin/mesh.mjs`, `node bin/rig3d.mjs`, `node bin/scene.mjs`) validate, rig, animate, render
+(PNG, GIF, MP4, sheets, onion skins, trails) and export the same files, including animated GLB.
+Press **Generate** in the 3D toolbar (or run `node bin/mesh.mjs gen`) to turn a prompt or a project
+reference image into a GLB through a connected 3D provider. See [docs/3d.md](docs/3d.md) and the
+rooftop models in `samples/neon-rooftop/models/`.
+
 ## Shortcuts
 
 B/E/G pencil/eraser/fill · L/U/O line/rect/ellipse · I picker · M select · V move · H hand · Space pan ·
 ⌘-scroll zoom · 0 fit · [ ] brush size · X swap colours · , . frames · Enter play · N new frame ·
 ⌘Z / ⇧⌘Z undo/redo · ⌘G generate · ⌘J chat · ⌘K ask · ⌘B timeline · ⌘1 assets · ⌘2 layers · ? all shortcuts.
+
+**3D view** (ignored while a text field or dialog has focus): Q / W / E / R select/move/rotate/scale ·
+1 / 2 / 3 / 4 front/right/back/left view · G / A grid/axes · Z / T wireframe/textures · F fit · Enter
+play/pause clip · , . or ← → previous/next frame · D / ⌘D duplicate · Delete / Backspace delete · Esc
+clear selection · ⇧⌘E export · ⌘Z / ⇧⌘Z undo/redo · ⌘S save · ⌘J / ⌘K agent panel/focus prompt · Tab
+hide panels · ? all shortcuts.
 
 ## File formats
 
@@ -182,18 +198,38 @@ B/E/G pencil/eraser/fill · L/U/O line/rect/ellipse · I picker · M select · V
 - `*.anim.json`: `cosprite/image-anim@1`. Frames (rectangles) on a picture, played at full size in the Image tab.
 - `*.vector.json`: `cosprite/vector@1`. Vector nodes with SVG path strings, plus an optional rig
   and clips (`node bin/vector.mjs`, `node bin/rig.mjs`).
+- `.glb` / `.gltf`: glTF 2.0 3D models (`.obj` and `.fbx` also import). Mesh, skin and base-colour
+  textures live in the model; rigs, clips and scenes live in sidecars beside it.
+- `<model>.rig3d.json`: `cosprite/rig3d@1`. Joints, roles, IK, constraints, springs, parameters,
+  blend shapes, switches and controls.
+- `<model>.anim3d.json`: `cosprite/anim3d@1`. Clips of keyed joint, parameter, shape and switch
+  tracks, with eases and modifiers.
+- `<name>.scene3d.json`: `cosprite/scene3d@1`. Model instances with transforms, visibility,
+  collision shapes (`box`, `sphere`, `convex`) and LOD levels. Export writes the merged `.glb` or an
+  engine folder with `<scene>.scene3d.export.json` (`cosprite/scene3d-export@1`), a placement
+  manifest of nodes, transforms, collision, LOD metadata and stats.
+- Generated 3D models write `<name>.source.json` (`cosprite/source@1`) beside them and keep the raw
+  download in `generated/`. Generation is BYOK through a connected generic HTTP provider
+  (`node bin/mesh.mjs providers add ...`): keys come from the named environment variable or
+  `~/.cosprite/providers.json` (mode 600), each `gen` call is billed at the provider's own prices
+  with no built-in cost estimate, and provenance never contains the key.
+- The 3D formats, CLI commands (`node bin/mesh.mjs info|validate|render|transform|providers|gen`,
+  `node bin/rig3d.mjs info|apply|analyze|render|export|ops`,
+  `node bin/scene.mjs info|validate|collision|lod|export|render`) and workflows are documented in
+  [docs/3d.md](docs/3d.md).
 - The full spec plus the helper CLI (`node bin/sprite.mjs info|render|from-png|new|slice|from-video|frames|align|remove-bg|providers|gen`) are written to each
   project's `.studio/agent-guide.md`, which the agents read.
 
 ## Project layout
 
 ```
-src/            React app (editor, agent panel, previews, tour)
+src/            React app (editor, 3D view in src/model3d/, agent panel, previews, tour)
 skills/         vector and rig skill folders seeded into every project
+skills-3d/      3D skill folders seeded into every project's .agents/skills/
 server/         Express + WebSocket server: files, projects, agents, skills, connectors, history, security
-server/gen/     Image/video providers (fal, OpenAI, Gemini, Codex, Replicate) and the generation pipeline
-shared/         The sprite format, the vector format (shared/vector) and the rig library (shared/rig), plus the sheet tools (slice, align, background removal)
-bin/            CLIs for agents and humans: sprite.mjs, vector.mjs, rig.mjs
+server/gen/     Image/video and 3D model providers and generation pipelines
+shared/         The sprite format, the vector format (shared/vector), the rig library (shared/rig), the mesh, rig3d and scene3d libraries, plus the sheet tools (slice, align, background removal)
+bin/            CLIs for agents and humans: sprite.mjs, vector.mjs, rig.mjs, mesh.mjs, rig3d.mjs, scene.mjs
 tests/          Vitest: parsers, server API, security guards
 ```
 

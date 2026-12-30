@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveIn, kindOf, listTree, agentGuide, seedSamples, ensureWorkspace } from '../server/workspace.mjs';
-import { parseSprite } from '../shared/spritefmt.js';
+import { parseSprite, compositeFrame, fromHex, toHex } from '../shared/spritefmt.js';
 import { ENGINES } from '../server/projects.mjs';
 import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
 import { sceneContext } from '../shared/scene3d/export.js';
@@ -113,13 +113,52 @@ describe('sample project', () => {
   it('seeds the Neon Rooftop sample with sprites, scenes, audio and fonts', async () => {
     const dst = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-sample-')));
     await seedSamples(dst, appDir);
-    for (const f of ['characters/ninja/ninja.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
+    for (const f of ['characters/ninja/ninja.sprite.json', 'characters/ninja/ninja-tpose.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
       'effects/rain-near.sprite.json', 'audio/music/rooftop-theme.mp3', 'fonts/rooftop-3x5.fnt', 'palettes/neon-rooftop.gpl', 'data/fight-cues.json',
       'models/ninja.glb', 'models/neon-rooftop-3d.scene3d.json', 'models/neon-rooftop-3d.glb', 'models/ledge-opening-3d.scene3d.json', 'models/ledge-opening-3d.glb']) {
       expect(fs.existsSync(path.join(dst, f)), f).toBe(true);
     }
     const ninja = parseSprite(fs.readFileSync(path.join(dst, 'characters/ninja/ninja.sprite.json'), 'utf8'));
     expect(ninja.tags.map((t) => t.name)).toContain('wall-run');
+  });
+  it('ships a 64x64 T-pose turnaround sprite for the ninja with front, right, back and left views', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const tpose = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja-tpose.sprite.json'), 'utf8'));
+    expect(tpose.width).toBe(64);
+    expect(tpose.height).toBe(64);
+    expect(tpose.frames).toHaveLength(4);
+    expect(tpose.tags.map((t) => t.name)).toEqual(['front', 'right', 'back', 'left']);
+    const ninja = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja.sprite.json'), 'utf8'));
+    const ninjaPalette = new Set(ninja.palette);
+    const filmPalette = new Set(fs.readFileSync(path.join(dir, 'palettes/neon-rooftop.hex'), 'utf8').trim().split(/\s+/).map((h) => fromHex('#' + h)));
+    for (const colour of tpose.palette) expect(ninjaPalette.has(colour) || filmPalette.has(colour), toHex(colour)).toBe(true);
+    const views = tpose.tags.map((tag) => {
+      const cel = compositeFrame(tpose, tag.from);
+      let minX = tpose.width, maxX = -1, minY = tpose.height, maxY = -1, cyan = 0;
+      for (let y = 0; y < tpose.height; y++) for (let x = 0; x < tpose.width; x++) {
+        const v = cel[y * tpose.width + x];
+        if (!(v >>> 24)) continue;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        if (toHex(v) === '#3ce6ffff') cyan++;
+      }
+      const edgeY = (x) => { for (let y = 0; y < tpose.height; y++) if (cel[y * tpose.width + x] >>> 24) return y; return -1; };
+      return { name: tag.name, minX, maxX, minY, maxY, cyan, leftY: edgeY(minX), rightY: edgeY(maxX) };
+    });
+    for (const v of views) expect(v.maxY, v.name).toBe(59);
+    for (const name of ['front', 'back']) {
+      const v = views.find((x) => x.name === name);
+      expect(v.maxX - v.minX + 1, name + ' arm span').toBeGreaterThanOrEqual(60);
+      expect(v.leftY, name + ' left hand height').toBeGreaterThanOrEqual(27);
+      expect(v.leftY, name + ' left hand height').toBeLessThanOrEqual(35);
+      expect(Math.abs(v.leftY - v.rightY), name + ' level hands').toBeLessThanOrEqual(2);
+    }
+    expect(views.find((x) => x.name === 'front').cyan).toBeGreaterThan(0);
+    expect(views.find((x) => x.name === 'back').cyan).toBe(0);
+    for (const name of ['right', 'left']) {
+      const v = views.find((x) => x.name === name);
+      expect(v.maxX - v.minX + 1, name + ' profile width').toBeLessThan(40);
+      expect(v.maxY - v.minY + 1, name + ' profile height').toBeGreaterThan(v.maxX - v.minX + 1);
+    }
   });
   it('ships a valid 3D rooftop demo in the sample models folder', () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');

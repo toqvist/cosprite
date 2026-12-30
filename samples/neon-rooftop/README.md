@@ -11,7 +11,7 @@ in a small corner player when this sample opens, until you dismiss it.
 
 | Folder | What |
 |---|---|
-| `characters/ninja/` | `ninja.sprite.json`: 15 animation tags (perch, leap, dive-strike, land-skid, run, wall-run, flip, land, combo, ready, vanish, coil, dash, follow-through, sheathe), plus a still pose |
+| `characters/ninja/` | `ninja.sprite.json`: 15 animation tags (perch, leap, dive-strike, land-skid, run, wall-run, flip, land, combo, ready, vanish, coil, dash, follow-through, sheathe), plus a still pose; `ninja-tpose.sprite.json`: a 64x64 T-pose turnaround with `front`, `right`, `back` and `left` views for 3D reference |
 | `characters/demon-knight/` | `demon-knight.sprite.json`: 11 tags (idle, block, charge, swipe-wave, look-up, hurt, raise, cleave, recover, struck, dissolve), plus a still pose |
 | `props/` | The greatsword left stuck in the roof |
 | `effects/` | Clash burst, skid dust, fire wave, wall blast, wall-run dust, slash combo, smoke vanish, ground slam, reappear sparks, dash slash, ember dissolve, lightning, and seamless rain (far, near, splashes) |
@@ -28,7 +28,7 @@ in a small corner player when this sample opens, until you dismiss it.
 
 - Open `models/neon-rooftop-3d.glb` from Assets to orbit the whole 3D rooftop in the 3D tab, or open `models/ninja.glb` on its own. `models/neon-rooftop-3d.scene3d.json` is the editable scene of model instances that exports the merged GLB.
 - Sprites run at 25 fps (40 ms frames; held poses are merged into longer frames). Character pivots sit on the pelvis.
-- Characters face right; flip them to face left.
+- Characters face right; flip them to face left. The ninja's `ninja-tpose.sprite.json` turnaround has four 64x64 frames tagged `front`, `right`, `back` and `left`, all sharing the baseline at y=59 and the pelvis pivot; it is drawn in the same palette as the ninja sprite and leaves out the held katana so the base is clean for 3D reference.
 - The characters, backgrounds and effects were drawn in code; the sound and music were generated with ElevenLabs.
 - The 3D ninja (`models/ninja.glb`) was generated in Tripo from a text prompt and converted to flat palette materials; the other 3D rooftop pieces were built in code.
 - The `ledge-opening-3d` scene is the static 3D counterpart of `scenes/02-ledge-opening.scene.json`: 21 instances over 17 models (14 new `ledge-*.glb` models plus the three reused `tower*.glb` files), laid out at 16 px/m on the 320x180 frame (20 m x 11.25 m view) with one global scale and a locked 39-colour flat palette. It follows the Path A low-resolution 3D plate style (one 320x180 flat-shaded render snapped to the palette with a 1 px outline). `ledge-ninja.glb` carries a small embedded 32x32 palette texture mapped from frame 0 of the 2D ninja sprite, which adds its hair, visor, sash and outline details to the low-poly ninja; the other new models use flat palette materials only.

@@ -222,6 +222,26 @@ describe('anim3d clips and sampling', () => {
 });
 
 describe('pose evaluation and skinning', () => {
+  it('skinned fixture GLBs carry required glTF 2.0 POSITION bounds and image mimeType', () => {
+    for (const [opts, mimeType] of [[{}, null], [{ textured: true }, 'image/png']]) {
+      const model = loadMesh(skinnedGLB(opts));
+      const json = model.json;
+      const posIndex = json.meshes[0].primitives[0].attributes.POSITION;
+      const acc = json.accessors[posIndex];
+      expect(acc.min).toEqual([-0.25, 0, 0]);
+      expect(acc.max).toEqual([0.25, 2, 0]);
+      const positions = model.primitives[0].positions;
+      for (let i = 0; i < positions.length; i += 3) {
+        for (let c = 0; c < 3; c++) {
+          expect(positions[i + c]).toBeGreaterThanOrEqual(acc.min[c]);
+          expect(positions[i + c]).toBeLessThanOrEqual(acc.max[c]);
+        }
+      }
+      if (mimeType) expect(json.images).toEqual([{ bufferView: expect.any(Number), mimeType }]);
+      else expect(json.images).toBeUndefined();
+    }
+  });
+
   it('skinned bar rotates deterministically: +90° about X moves vertex 2 to (-0.25, 0, 2)', () => {
     const model = modelOf();
     expect(model.skins.length).toBe(1);

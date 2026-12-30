@@ -26,6 +26,17 @@ const BAR_WEIGHTS = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 
 function align4(n) { return (n + 3) & ~3; }
 
+function bounds3(values) {
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < values.length; i += 3) {
+    for (let c = 0; c < 3; c++) {
+      if (values[i + c] < min[c]) min[c] = values[i + c];
+      if (values[i + c] > max[c]) max[c] = values[i + c];
+    }
+  }
+  return { min, max };
+}
+
 function buildSkinned(opts = {}) {
   const weights = opts.weights ? opts.weights.slice() : BAR_WEIGHTS.slice();
   if (opts.unweighted != null) for (let k = 0; k < 4; k++) weights[opts.unweighted * 4 + k] = 0;
@@ -47,6 +58,7 @@ function buildSkinned(opts = {}) {
   };
   const pos = Float32Array.from(BAR_POSITIONS);
   const position = addView(pos, 'VEC3', 5126, 34962);
+  Object.assign(accessors[position], bounds3(pos));
   const normal = addView(Float32Array.from(BAR_NORMALS), 'VEC3', 5126, 34962);
   const uv = opts.textured ? addView(Float32Array.from(BAR_UVS), 'VEC2', 5126, 34962) : null;
   const joints = addView(Uint16Array.from(BAR_JOINTS), 'VEC4', 5123, 34962);
@@ -100,7 +112,7 @@ function buildSkinned(opts = {}) {
         ...(opts.textured ? { baseColorTexture: { index: 0 } } : {}),
       },
     }],
-    ...(opts.textured ? { textures: [{ source: 0 }], images: [{ bufferView: imageView }] } : {}),
+    ...(opts.textured ? { textures: [{ source: 0 }], images: [{ bufferView: imageView, mimeType: 'image/png' }] } : {}),
     skins: [{ name: 'bar-skin', joints: [1, 2], inverseBindMatrices: inverseBind }],
     buffers: [{ byteLength: bin.length }],
     bufferViews,

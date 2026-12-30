@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
-import { parseGLB, serializeGLB, MeshError, eulerToQuat, quatToEuler, trsMatrix } from '../shared/mesh/gltf.js';
+import { parseGLB, readAccessor, serializeGLB, MeshError, eulerToQuat, quatToEuler, trsMatrix } from '../shared/mesh/gltf.js';
 import {
   loadMesh, transformMesh, writeMesh, nodeTRS, setNodeTRS, boundsForNodes, serializeMesh,
   addPrimitiveNode, duplicateNode, deleteNodes, applyWorldTransform,
@@ -41,6 +41,43 @@ describe('glTF loading', () => {
     expect(model.nodes[0]).toMatchObject({ name: 'Cube', parent: null, mesh: 0 });
     expect(model.primitives[0].nodePath).toEqual([0]);
     expect(model.primitives[0].material.baseColorFactor).toEqual([1, 1, 1, 1]);
+  });
+
+  it('writes required glTF 2.0 POSITION bounds and embedded image mimeType on fixture GLBs', () => {
+    const fixtures = [
+      { name: 'plain cube', glb: cubeGLB() },
+      { name: 'PNG-textured cube', glb: cubeGLB({ textured: true, texture: 'solid' }), mimeType: 'image/png' },
+      { name: 'JPEG-textured cube', glb: cubeGLB({ textured: true, texture: 'jpeg' }), mimeType: 'image/jpeg' },
+      { name: 'sparse cube', glb: sparseCubeGLB() },
+      { name: 'multi-node cube', glb: multiNodeGLB() },
+      { name: 'KTX2 cube', glb: cubeKTX2GLB(), mimeType: 'image/ktx2' },
+    ];
+    for (const { name, glb, mimeType } of fixtures) {
+      const { json, bin } = parseGLB(glb);
+      for (const mesh of json.meshes || []) {
+        for (const prim of mesh.primitives) {
+          const posIndex = prim.attributes.POSITION;
+          const acc = json.accessors[posIndex];
+          expect(acc.min, `${name} POSITION min`).toBeDefined();
+          expect(acc.max, `${name} POSITION max`).toBeDefined();
+          const values = readAccessor(json, posIndex, [bin]);
+          const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+          for (let i = 0; i < values.length; i += 3) {
+            for (let c = 0; c < 3; c++) {
+              min[c] = Math.min(min[c], values[i + c]);
+              max[c] = Math.max(max[c], values[i + c]);
+            }
+          }
+          expect(acc.min, `${name} POSITION min`).toEqual(min);
+          expect(acc.max, `${name} POSITION max`).toEqual(max);
+        }
+      }
+      if (mimeType) {
+        expect(json.images, `${name} images`).toHaveLength(1);
+        expect(json.images[0].bufferView, `${name} image bufferView`).toEqual(expect.any(Number));
+        expect(json.images[0].mimeType, `${name} image mimeType`).toBe(mimeType);
+      }
+    }
   });
 
   it('parses an embedded .gltf with a data: buffer', () => {
@@ -121,7 +158,7 @@ describe('texture loading', () => {
     const embedded = loadMesh(cubeGLB({ textured: true, texture: 'solid' }));
     const base = embedded.materials[0].baseColorTexture;
     expect(base).toMatchObject({ index: 0, texCoord: 0, imageIndex: 0, wrapS: 10497, wrapT: 10497 });
-    expect(base.image.mimeType).toBe('image/png'); // sniffed without image.mimeType
+    expect(base.image.mimeType).toBe('image/png');
     expect(Buffer.from(base.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
     expect(embedded.materials[0].alphaCutoff).toBe(0.5);
 

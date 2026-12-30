@@ -110,6 +110,20 @@ export function defaultModelForProvider(info: ModelProviderInfo | null | undefin
   return modelProviderById(info, id)?.model || '';
 }
 
+/**
+ * Cost warning for a paid 3D run. Each connected provider sets its own prices and cosprite has
+ * no rate table or estimate for them, so the copy must name the provider and model and say the
+ * cost is unknown here instead of implying a built-in estimate.
+ */
+export function modelCostWarning(provider: ModelProviderRow | null | undefined, model?: string | null): string {
+  const name = provider?.name?.trim() || '';
+  const modelId = String(model ?? '').trim() || provider?.model?.trim() || '';
+  const target = name ? `${name}${modelId ? ` (${modelId})` : ''}` : 'your connected provider';
+  const prices = name ? `${name}’s own prices` : 'that provider’s own prices';
+  const pricing = name ? `${name}’s pricing` : 'the provider’s pricing';
+  return `Each run with ${target} is billed to your provider account at ${prices}; cosprite does not know or estimate the cost. Check ${pricing} before running. A submitted run cannot be undone.`;
+}
+
 export type ModelGenPhase = 'idle' | 'submitting' | 'running' | 'done' | 'error';
 
 export interface ModelGenJobState {

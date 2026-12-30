@@ -204,7 +204,8 @@ node "${meshCli}" transform <model.glb|gltf|obj|fbx> [out] [--scale S|x,y,z] [--
                            # OBJ/FBX default output is <stem>.glb
 node "${meshCli}" gen "<prompt>" [out.glb] [--provider ID]
                            [--ref image.png] [--no-texture] [--face-limit N] [--model M]
-                           # generic 3D provider: one paid call per ask
+                           # generic 3D provider: one paid call per ask, billed at the provider's own prices
+                           # (cosprite has no cost estimate for it; check the provider's pricing)
 node "${meshCli}" providers add <id> --name NAME
                            --base-url URL --model M [--env VAR] [--key K] [--mapping JSON|@file]
                            # connect any 3D provider; generic HTTP mapping defines requests and polling

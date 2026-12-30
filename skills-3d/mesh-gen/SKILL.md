@@ -7,7 +7,9 @@ description: Use when the user asks to generate a 3D model from a prompt or a re
 
 cosprite can generate a 3D model through a generic HTTP JSON provider the user connects, and save
 it into the project as a glTF binary GLB plus a provenance sidecar. The user pays for every
-generation with that provider's account or credits. Treat each call as a paid action.
+generation through that provider's account at its own prices; cosprite has no rate table or cost
+estimate for the provider, so check the provider's pricing when the user asks about cost. Treat
+each call as a paid action.
 
 ## Connecting a 3D provider
 

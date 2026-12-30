@@ -240,7 +240,7 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
         </div>
       ))}
       <h2 ref={ref3d}>3D model provider</h2>
-      <p className="faint">Generate a GLB from text or a reference image through a generic HTTP JSON provider you connect. Each generation spends that provider’s credits.</p>
+      <p className="faint">Generate a GLB from text or a reference image through a generic HTTP JSON provider you connect. Each generation is billed at that provider’s own prices; cosprite does not know or estimate the cost.</p>
       {mInfo.providers.map((p) => (
         <div key={p.id} className={'prov ' + (p.configured ? 'on' : '')}>
           <div className="prov-h">
@@ -277,7 +277,7 @@ function Providers({ message, close, focus3d }: { message: string; close: () => 
           <span className="spacer" />
           {!newProvider && <button className="link" onClick={() => setNewProvider({ ...emptyProvider })}>Add provider</button>}
         </div>
-        {!newProvider && <p className="faint">Connect any HTTP JSON text/image-to-3D API with a request mapping. Keys are saved locally and never shown again.</p>}
+        {!newProvider && <p className="faint">Connect any HTTP JSON text/image-to-3D API with a request mapping. Each run is billed by that provider at its own prices. Keys are saved locally and never shown again.</p>}
         {newProvider && <>
           <div className="row"><label>Name</label><div className="field"><input value={newProvider.name} placeholder="My 3D provider" onChange={(e) => setNewProvider({ ...newProvider, name: e.target.value })} /></div></div>
           <div className="row"><label>Base URL</label><div className="field"><input value={newProvider.baseUrl} placeholder="https://api.example.com" onChange={(e) => setNewProvider({ ...newProvider, baseUrl: e.target.value })} /></div></div>

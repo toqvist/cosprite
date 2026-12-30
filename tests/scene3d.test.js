@@ -17,7 +17,7 @@ import {
   EXPORT_FORMAT, sceneContext, composeScene, assembleSceneGLB, exportScene,
 } from '../shared/scene3d/export.js';
 import { ENGINES } from '../server/projects.mjs';
-import { cubeGLB, cubeGLTF } from './helpers/mesh-fixtures.js';
+import { cubeGLB, cubeGLTF, TEXTURE_BYTES, TEXTURE_PNG_SOLID } from './helpers/mesh-fixtures.js';
 import { skinnedGLB, barRig, anim3d, cleanSpinClip } from './helpers/rig3d-fixtures.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -385,6 +385,10 @@ describe('scene3d composition and export', () => {
     expect(parsed.bounds.min).toEqual([-0.5, 0, -0.5]);
     expect(parsed.bounds.max).toEqual([3.5, 1, 0.5]);
     expect(parsed.bounds.size).toEqual([4, 1, 1]);
+    expect(a.json.images).toBeUndefined();
+    expect(a.json.textures).toBeUndefined();
+    expect(a.json.samplers).toBeUndefined();
+    expect(a.json.materials[0].pbrMetallicRoughness.baseColorTexture).toBeUndefined();
   });
 
   it('handles .gltf models and scales instance nodes in the assembled GLB', () => {
@@ -457,6 +461,153 @@ describe('scene3d composition and export', () => {
     expect(bad.ok).toBe(false);
     expect(codes(bad)).toContain('missing-model');
     expect(fs.existsSync(badOut)).toBe(false);
+  });
+
+  it('exports a textured scene to GLB with images, textures, samplers and baseColorTexture', () => {
+    const dir = tmp();
+    put(dir, 'models/cube.glb', cubeGLB({ textured: true, texture: 'solid', wrapS: 33071, wrapT: 33648 }));
+    const scene = {
+      format: SCENE3D_FORMAT, units: 'm',
+      instances: [
+        { id: 'a', model: 'models/cube.glb' },
+        { id: 'b', model: 'models/cube.glb', transform: { p: [3, 0, 0] } },
+      ],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const out = path.join(dir, 'out', 'textured.glb');
+    const report = exportScene(file, out);
+    expect(report.ok).toBe(true);
+    expect(report.stats).toMatchObject({ materials: 1, images: 1, textures: 1, samplers: 1 });
+    const model = loadMesh(fs.readFileSync(out));
+    expect(model.json.images).toEqual([{ bufferView: expect.any(Number), mimeType: 'image/png' }]);
+    expect(model.json.images[0].uri).toBeUndefined();
+    expect(model.json.textures).toEqual([{ source: 0, sampler: 0 }]);
+    expect(model.json.samplers).toEqual([{ wrapS: 33071, wrapT: 33648 }]);
+    expect(model.json.materials).toHaveLength(1);
+    expect(model.json.materials[0].pbrMetallicRoughness.baseColorTexture).toEqual({ index: 0 });
+    const prim = model.primitives[0];
+    expect(prim.uvs).toBeTruthy();
+    expect(prim.material.baseColorTexture).toMatchObject({
+      index: 0, texCoord: 0, imageIndex: 0, wrapS: 33071, wrapT: 33648,
+    });
+    expect(prim.material.baseColorTexture.image.mimeType).toBe('image/png');
+    expect(Buffer.from(prim.material.baseColorTexture.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
+  });
+
+  it('preserves sampler filters, texCoord, texture transform and external .gltf images', () => {
+    const dir = tmp();
+    const doc = JSON.parse(cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' }));
+    doc.textures = [{ source: 0, sampler: 0, name: 'splitTex' }];
+    doc.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33648 }];
+    doc.materials[0].pbrMetallicRoughness.baseColorTexture = {
+      index: 0,
+      texCoord: 1,
+      extensions: {
+        KHR_texture_transform: { offset: [0.25, 0.5], scale: [2, 2], rotation: 0.5, texCoord: 1 },
+      },
+    };
+    put(dir, 'models/cube.gltf', JSON.stringify(doc, null, 2));
+    put(dir, 'models/tex.png', TEXTURE_BYTES.split);
+    const scene = {
+      format: SCENE3D_FORMAT, units: 'm',
+      instances: [{ id: 'a', model: 'models/cube.gltf' }],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const report = exportScene(file, path.join(dir, 'textured.glb'));
+    expect(report.ok).toBe(true);
+    const model = loadMesh(fs.readFileSync(report.glb));
+    expect(model.json.images).toHaveLength(1);
+    expect(model.json.images[0].mimeType).toBe('image/png');
+    expect(model.json.images[0].uri).toBeUndefined();
+    expect(model.json.textures).toEqual([{ source: 0, sampler: 0, name: 'splitTex' }]);
+    expect(model.json.samplers).toEqual([{ wrapS: 33071, wrapT: 33648, magFilter: 9729, minFilter: 9987 }]);
+    expect(model.json.materials[0].pbrMetallicRoughness.baseColorTexture).toEqual({
+      index: 0,
+      texCoord: 1,
+      extensions: {
+        KHR_texture_transform: { offset: [0.25, 0.5], scale: [2, 2], rotation: 0.5, texCoord: 1 },
+      },
+    });
+    expect(model.json.extensionsUsed).toEqual(['KHR_texture_transform']);
+    const base = model.materials[0].baseColorTexture;
+    expect(base).toMatchObject({ texCoord: 1, wrapS: 33071, wrapT: 33648, magFilter: 9729, minFilter: 9987 });
+    expect(base.transform).toEqual({ offset: [0.25, 0.5], scale: [2, 2], rotation: 0.5, texCoord: 1 });
+    expect(Buffer.from(base.image.bytes)).toEqual(TEXTURE_BYTES.split);
+  });
+
+  it('deduplicates images, textures and samplers but keeps materials with different textures apart', () => {
+    const dir = tmp();
+    put(dir, 'models/solid.glb', cubeGLB({ textured: true, texture: 'solid', wrapS: 33071, wrapT: 33648 }));
+    put(dir, 'models/solid-copy.glb', cubeGLB({ textured: true, texture: 'solid', wrapS: 33071, wrapT: 33648 }));
+    put(dir, 'models/split.glb', cubeGLB({ textured: true, texture: 'split', wrapS: 33071, wrapT: 33648 }));
+    const scene = {
+      format: SCENE3D_FORMAT, units: 'm',
+      instances: [
+        { id: 'a', model: 'models/solid.glb' },
+        { id: 'b', model: 'models/solid-copy.glb', transform: { p: [2, 0, 0] } },
+        { id: 'c', model: 'models/split.glb', transform: { p: [4, 0, 0] } },
+      ],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const assembled = assembleSceneGLB(scene, sceneContext(file));
+    expect(assembled.json.images).toHaveLength(2);
+    expect(assembled.json.textures).toHaveLength(2);
+    expect(assembled.json.samplers).toHaveLength(1);
+    expect(assembled.json.materials).toHaveLength(2);
+    expect(assembled.json.materials.map((m) => m.name)).toEqual(['textured', 'textured']);
+    const textureRefs = assembled.json.materials.map((m) => m.pbrMetallicRoughness.baseColorTexture.index);
+    expect(new Set(textureRefs).size).toBe(2);
+    expect(assembled.json.textures.map((t) => t.sampler)).toEqual([0, 0]);
+    const model = loadMesh(assembled.glb);
+    const bytesByMaterial = new Map(model.primitives.map((p) => [p.materialIndex, Buffer.from(p.material.baseColorTexture.image.bytes)]));
+    expect(bytesByMaterial.get(0)).toEqual(TEXTURE_PNG_SOLID);
+    expect(bytesByMaterial.get(1)).toEqual(TEXTURE_BYTES.split);
+  });
+
+  it('embeds in-folder external image URIs and refuses escaping ones', () => {
+    const dir = tmp();
+    const escaping = JSON.parse(cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' }));
+    escaping.images[0].uri = '../secret.png';
+    put(dir, 'models/ok.gltf', cubeGLTF({ textured: true, texture: 'split', textureStorage: 'uri' }));
+    put(dir, 'models/tex.png', TEXTURE_BYTES.split);
+    put(dir, 'models/bad.gltf', JSON.stringify(escaping));
+    put(dir, 'secret.png', TEXTURE_PNG_SOLID);
+    const scene = {
+      format: SCENE3D_FORMAT, units: 'm',
+      instances: [
+        { id: 'ok', model: 'models/ok.gltf' },
+        { id: 'bad', model: 'models/bad.gltf', transform: { p: [2, 0, 0] } },
+      ],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const out = path.join(dir, 'out.glb');
+    const report = exportScene(file, out);
+    expect(report.ok).toBe(true);
+    const model = loadMesh(fs.readFileSync(out));
+    expect(model.json.images).toHaveLength(1);
+    expect(model.json.materials.map((m) => !!m.pbrMetallicRoughness.baseColorTexture)).toEqual([true, false]);
+    expect(Buffer.from(model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_BYTES.split);
+    expect(model.materials[1].baseColorTexture).toBeNull();
+  });
+
+  it('embeds textures in engine-folder GLB exports', () => {
+    const dir = tmp();
+    put(dir, 'models/cube.glb', cubeGLB({ textured: true, texture: 'solid' }));
+    const scene = {
+      format: SCENE3D_FORMAT, units: 'm',
+      instances: [{ id: 'a', model: 'models/cube.glb' }],
+    };
+    const file = put(dir, 'main.scene3d.json', JSON.stringify(scene));
+    const outDir = path.join(dir, 'export-godot');
+    const report = exportScene(file, outDir, { engine: 'godot' });
+    expect(report.ok).toBe(true);
+    const stub = JSON.parse(fs.readFileSync(report.stub, 'utf8'));
+    expect(path.resolve(path.dirname(report.stub), stub.glb)).toBe(report.glb);
+    const model = loadMesh(fs.readFileSync(report.glb));
+    expect(model.json.images).toHaveLength(1);
+    expect(model.json.textures).toEqual([{ source: 0 }]);
+    expect(model.materials[0].baseColorTexture.index).toBe(0);
+    expect(Buffer.from(model.materials[0].baseColorTexture.image.bytes)).toEqual(TEXTURE_PNG_SOLID);
   });
 
   it('writes engine folders following ENGINES and a scene stub manifest', () => {

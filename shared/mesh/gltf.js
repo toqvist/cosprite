@@ -217,7 +217,15 @@ export function resolveImages(json, buffers, { images = null, readImage = null }
 }
 
 const WRAP_MODES = new Set([33071, 33648, 10497]);
+const MIN_FILTERS = new Set([9728, 9729, 9984, 9985, 9986, 9987]);
+const MAG_FILTERS = new Set([9728, 9729]);
 const wrapMode = (v) => (WRAP_MODES.has(v) ? v : 10497);
+const filterMode = (v, allowed) => (allowed.has(v) ? v : null);
+
+function copyTextureTransform(ref) {
+  const transform = ref?.transform ?? ref?.extensions?.KHR_texture_transform;
+  return transform && typeof transform === 'object' ? JSON.parse(JSON.stringify(transform)) : null;
+}
 
 /** Attach resolved texture, sampler and image links to each material's `baseColorTexture`. */
 export function linkMaterialTextures(materials, json, images) {
@@ -227,20 +235,40 @@ export function linkMaterialTextures(materials, json, images) {
     const ref = mat.baseColorTexture;
     if (!ref) continue;
     const tex = textures[ref.index];
+    const transform = copyTextureTransform(ref);
+    const texCoordDefined = ref.texCoordDefined === true;
     if (!tex || typeof tex !== 'object') {
-      mat.baseColorTexture = { index: ref.index, texCoord: ref.texCoord ?? 0, imageIndex: null, image: null, wrapS: 10497, wrapT: 10497 };
+      mat.baseColorTexture = {
+        index: ref.index,
+        texCoord: ref.texCoord ?? 0,
+        texCoordDefined,
+        imageIndex: null,
+        image: null,
+        hasSampler: false,
+        wrapS: 10497,
+        wrapT: 10497,
+        minFilter: null,
+        magFilter: null,
+        transform,
+      };
       continue;
     }
     const imageIndex = Number.isInteger(tex.source) ? tex.source : null;
     const image = imageIndex != null ? (images[imageIndex] || null) : null;
-    const sampler = tex.sampler != null ? samplers[tex.sampler] : null;
+    const hasSampler = tex.sampler != null;
+    const sampler = hasSampler ? samplers[tex.sampler] : null;
     mat.baseColorTexture = {
       index: ref.index,
       texCoord: ref.texCoord ?? 0,
+      texCoordDefined,
       imageIndex,
       image,
+      hasSampler,
       wrapS: wrapMode(sampler?.wrapS),
       wrapT: wrapMode(sampler?.wrapT),
+      minFilter: filterMode(sampler?.minFilter, MIN_FILTERS),
+      magFilter: filterMode(sampler?.magFilter, MAG_FILTERS),
+      transform,
     };
   }
 }
@@ -521,7 +549,14 @@ export function extractMaterials(json) {
       : [1, 1, 1, 1];
     const baseRef = pbr.baseColorTexture;
     const baseColorTexture = baseRef && Number.isInteger(baseRef.index)
-      ? { index: baseRef.index, texCoord: baseRef.texCoord ?? 0 }
+      ? {
+          index: baseRef.index,
+          texCoord: baseRef.texCoord ?? 0,
+          texCoordDefined: baseRef.texCoord != null,
+          transform: baseRef.extensions && typeof baseRef.extensions.KHR_texture_transform === 'object'
+            ? JSON.parse(JSON.stringify(baseRef.extensions.KHR_texture_transform))
+            : null,
+        }
       : null;
     return {
       index,

@@ -19,8 +19,11 @@ export function ModelToolbar() {
   const view = useM((s) => s.view);
   const grid = useM((s) => s.grid), axes = useM((s) => s.axes), wireframe = useM((s) => s.wireframe);
   const textures = useM((s) => s.textures);
+  const showBones = useM((s) => s.showBones);
+  const rig = useM((s) => s.rig);
   const model = useM((s) => s.model);
   const hasTextures = !!model?.materials?.some((m: any) => !!m.baseColorTexture);
+  const hasRig = !!(rig?.skeleton?.joints || []).length;
   const ask = () => { setApp({ agentOpen: true }); setTimeout(() => window.dispatchEvent(new Event('agent:focus')), 60); };
   return (
     <div className="toolbar model-toolbar" onPointerDown={(e) => e.stopPropagation()}>
@@ -34,6 +37,7 @@ export function ModelToolbar() {
       <button className={'tbar-btn tbar-txt ' + (axes ? 'on' : '')} onClick={() => mset({ axes: !axes })} title="Show the X/Y/Z axes at the origin" aria-pressed={axes}>Axes</button>
       <button className={'tbar-btn tbar-txt ' + (wireframe ? 'on' : '')} onClick={() => mset({ wireframe: !wireframe })} title="Wireframe" aria-pressed={wireframe}><I.cube size={15} />Wire</button>
       <button className={'tbar-btn tbar-txt ' + (textures ? 'on' : '')} onClick={() => mset({ textures: !textures })} disabled={!hasTextures} title={hasTextures ? 'Show base colour textures. Turn off to shade with flat material colours.' : 'This model has no textures'} aria-pressed={textures}>Textures</button>
+      <button className={'tbar-btn tbar-txt ' + (showBones ? 'on' : '')} onClick={() => mset({ showBones: !showBones })} disabled={!hasRig} title={hasRig ? 'Show bones' : 'This model has no rig'} aria-label="Show bones" aria-pressed={showBones}>Bones</button>
       <span className="tbar-sep" />
       <button className="tbar-btn" onClick={() => mset({ fit: mget().fit + 1 })} title="Fit to view"><I.fit size={16} /></button>
       <button className="tbar-ai" onClick={ask} title="Ask the agent to edit or inspect this model (⌘K)"><I.sparkle size={15} />Ask</button>

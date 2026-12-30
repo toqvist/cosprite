@@ -10,6 +10,7 @@ import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
 import { sceneContext } from '../shared/scene3d/export.js';
 import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { validateMesh } from '../shared/mesh/validate.js';
+import jpeg from 'jpeg-js';
 
 let root;
 beforeAll(() => {
@@ -170,12 +171,61 @@ describe('sample project', () => {
     expect(check.ok).toBe(true);
     expect(scene.instances.some((i) => i.model === 'ninja.glb')).toBe(true);
     for (const f of fs.readdirSync(modelsDir).filter((n) => n.endsWith('.glb'))) {
-      // The Tripo-generated ninja is one mesh split into palette primitives, so material seams leave boundary edges in it and in the merged scene that contains it.
-      const hasMaterialSeams = f === 'ninja.glb' || f === 'neon-rooftop-3d.glb';
-      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: !hasMaterialSeams });
+      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: true });
       expect(result.errors, f).toEqual([]);
-      if (hasMaterialSeams) expect(result.warnings.every((w) => w.code === 'boundary-edge'), f).toBe(true);
-      else expect(result.warnings, f).toEqual([]);
+      expect(result.warnings, f).toEqual([]);
+    }
+  });
+  it('textures the 3D ninja with the T-pose turnaround palette', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const modelsDir = path.join(dir, 'models');
+    const ninja = loadMeshFromFile(path.join(modelsDir, 'ninja.glb'));
+    expect(ninja.images).toHaveLength(1);
+    expect(ninja.images[0].mimeType).toBe('image/jpeg');
+    expect(ninja.images[0].bytes.length).toBeGreaterThan(100000);
+    expect(ninja.primitives).toHaveLength(1);
+    for (const prim of ninja.primitives) {
+      expect(prim.material?.textured).toBe(true);
+      expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
+      expect(prim.uvs?.length).toBe((prim.positions.length / 3) * 2);
+    }
+    const tpose = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja-tpose.sprite.json'), 'utf8'));
+    const viewBounds = (name) => {
+      const cel = compositeFrame(tpose, tpose.tags.find((t) => t.name === name).from);
+      let minX = tpose.width, maxX = -1, minY = tpose.height, maxY = -1;
+      for (let y = 0; y < tpose.height; y++) for (let x = 0; x < tpose.width; x++) {
+        if (!(cel[y * tpose.width + x] >>> 24)) continue;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      }
+      return { width: maxX - minX + 1, height: maxY - minY + 1 };
+    };
+    const front = viewBounds('front');
+    const side = viewBounds('right');
+    const box = ninja.bounds;
+    expect(box.size[1]).toBeCloseTo(2.3462, 2);
+    expect(box.min[1]).toBeCloseTo(0, 3);
+    expect((box.min[0] + box.max[0]) / 2).toBeCloseTo(0, 3);
+    expect((box.min[2] + box.max[2]) / 2).toBeCloseTo(0, 3);
+    expect(Math.abs(box.size[0] / box.size[1] - front.width / front.height)).toBeLessThan(0.05);
+    expect(Math.abs(box.size[2] / box.size[1] - side.width / side.height)).toBeLessThan(0.05);
+    const texture = jpeg.decode(ninja.images[0].bytes, { useTArray: true, formatAsRGBA: true });
+    const palette = fs.readFileSync(path.join(dir, 'palettes/ninja.hex'), 'utf8').trim().split(/\s+/)
+      .map((hex) => [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)]);
+    const hits = palette.map(() => 0);
+    for (let y = 0; y < texture.height; y += 4) for (let x = 0; x < texture.width; x += 4) {
+      const i = (y * texture.width + x) * 4;
+      let best = 0;
+      let bestDist = Infinity;
+      for (let k = 0; k < palette.length; k++) {
+        const dr = texture.data[i] - palette[k][0], dg = texture.data[i + 1] - palette[k][1], db = texture.data[i + 2] - palette[k][2];
+        const dist = dr * dr + dg * dg + db * db;
+        if (dist < bestDist) { best = k; bestDist = dist; }
+      }
+      hits[best]++;
+    }
+    for (let k = 0; k < palette.length; k++) {
+      const hex = palette[k].map((c) => c.toString(16).padStart(2, '0')).join('');
+      expect(hits[k], '#' + hex).toBeGreaterThan(100);
     }
   });
   it('ships a valid 3D ledge-opening scene with 21 instances over 17 models', () => {

@@ -159,7 +159,8 @@ guide in `.studio/agent-guide.md`.
 **Editor.** A floating tool bar on the canvas, a zoom control on the right, Layers & Properties on the
 right (⌘2), and one bottom panel with **Timeline** and **Assets** tabs (⌘B, ⌘1). Assets has a collapsible
 folder tree that starts closed and remembers what you opened—click a folder or its chevron to expand
-it—filters by type, a full-page view and a preview window for every type.
+it, or use the arrow keys—with color-coded folder icons and glyphs chosen by folder name, indent guides,
+filtering by type, a full-page view and a preview window for every type.
 
 **Vector mode.** The Pixel | Vector switch in Draw opens vector drawings (`*.vector.json`): shapes,
 pen and node editing, gradients, live booleans, layers, SVG in and out, and tracing images into

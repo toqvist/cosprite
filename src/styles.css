@@ -28,6 +28,7 @@
   --clay: #D97757;
   --checker-a: #222222;
   --checker-b: #181818;
+  --folder-ink: #15181d;
   --hover-ink: rgba(255, 255, 255, 0.1);
 
   /* aliases still used by a few inline styles */
@@ -535,8 +536,12 @@ select.btn { padding: 0 6px; }
 .afolders { flex: none; width: 196px; overflow: auto; padding: 6px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px; }
 .drawer.full .afolders { width: 240px; padding: 10px 8px; }
 .afolders > button, .afolder-btn { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px; border-radius: 6px; color: var(--muted); text-align: left; flex: none; }
-.afolder-row { display: flex; align-items: center; flex: none; }
-.afolder-btn { flex: 1; min-width: 0; padding-left: 2px; }
+.afolder-row { display: flex; align-items: center; flex: none; --fc: var(--fc-dark); --ink: var(--folder-ink); }
+:root[data-theme="light"] .afolder-row { --fc: var(--fc-light); }
+.afolder-btn { flex: 1; min-width: 0; padding-left: 2px; gap: 0; }
+.afolder-btn .folder-icon { width: 16px; height: 16px; margin-right: 6px; flex: none; display: block; }
+.afolder-btn .n { margin-left: 6px; }
+.afolder-guide { flex: none; width: 12px; height: 26px; border-right: 1px solid var(--line-2); }
 .afolders > button span:first-of-type, .afolder-btn span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .afolders > button:hover, .afolder-btn:hover { background: var(--bg-2); color: var(--text); }
 .afolders > button.on, .afolder-btn.on { background: var(--sel-soft); color: var(--text); }
@@ -544,6 +549,7 @@ select.btn { padding: 0 6px; }
 .afolder-toggle { flex: none; width: 18px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--faint); }
 button.afolder-toggle:hover { background: var(--bg-2); color: var(--text); }
 .afolder-toggle svg { flex: none; color: currentColor; }
+.afolders > button:focus-visible, .afolder-btn:focus-visible, button.afolder-toggle:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
 .afolders .n { font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 
 /* projects */

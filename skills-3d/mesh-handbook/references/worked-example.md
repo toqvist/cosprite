@@ -166,7 +166,34 @@ If `draco3d` is not installed the load fails with `decoder-unavailable` and the 
 package to install. `KHR_texture_basisu`/KTX2 uses three's bundled Basis transcoder in Node and the
 editor; uncompressed RGBA KTX2 works through `ktx-parse` even without a transcoder.
 
-## 6. Finish the loop
+## 6. Palette-bound art: quality gate before and after cleanup
+
+Generated provider bakes are temporary for palette-bound art. Before touching a generated model,
+record the baseline with the quality gate and a palette:
+
+```sh
+{{MESH}} quality models/generated.glb --palette scenes/palette.hex --watertight --json
+```
+
+The JSON includes `stats.quality` with the counts to compare later: `connectedParts`,
+`uvOverlapPairs`, `offPalettePixels`, `jpegTextures` and `nonNearestSamplers`. Errors such as
+`multiple-components`, `uv-overlap`, `off-palette-texture`, `texture-encoding` and
+`texture-filter` fail the command (exit 1). Clean geometry repairs loose parts and overlapping UV
+pairs first; then replace the provider's JPEG/linear bake with a palette atlas:
+
+```sh
+{{MESH}} palette models/generated.glb models/generated-palette.glb --palette scenes/palette.hex
+{{MESH}} quality models/generated-palette.glb --palette scenes/palette.hex --watertight --json
+{{MESH}} render models/generated-palette.glb .studio/tmp/generated-palette.png --size 512
+```
+
+`mesh palette` projects faces onto the four views, quantizes each face to the sprite palette,
+writes a small PNG swatch atlas, remaps UVs to swatches and sets the sampler to nearest with
+clamp-to-edge. The after-check should report `ok: true` with `connectedParts: 1`, zero overlap
+pairs, zero off-palette pixels and no JPEG or non-nearest sampler errors. Look at the written
+four-view PNG before finishing and report both the before and after counts.
+
+## 7. Finish the loop
 
 After every change, run `validate` and `render` again and look at the PNG:
 
@@ -182,4 +209,5 @@ wrote .studio/tmp/crate-2m.png (256x256)
 
 Report the validation result and the preview path. Keep previews in `.studio/tmp/` so they do not
 clutter the asset browser. If you are generating a model, follow `mesh-gen` and its
-`references/providers.md`; the same `info` / `validate` / `render` loop checks the result.
+`references/providers.md` for true-resolution reference rules and approval-card requirements;
+the same `info` / `validate` / `quality` / `palette` / `render` loop checks the result.

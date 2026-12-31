@@ -6,6 +6,7 @@ import { loadMeshFromFileAsync, writeMeshDocument } from '../shared/mesh/io.js';
 import { transformMesh } from '../shared/mesh/model.js';
 import { validateMesh } from '../shared/mesh/validate.js';
 import { renderFourView, renderTurntable, VIEW_ORDER } from '../shared/mesh/render.js';
+import { paletteModel, loadPaletteSource } from '../shared/mesh/palette.js';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = {}; const pos = [];
@@ -19,7 +20,16 @@ const vec = (v, d = 4) => v ? v.map((x) => r(x, d)).join(', ') : '—';
 
 const help = `mesh <command>
   info     <file> [--json]                 bounds, triangles, nodes, materials, textures, extensions
-  validate <file> [--watertight] [--json]  scale, pivot, normals, UVs, manifold checks; exit 1 on errors
+  validate <file> [--watertight] [--quality] [--palette FILE|COLORS] [--json]
+                                           scale, pivot, normals, UVs, manifold checks; --quality adds
+                                           connected parts, UV overlap, PNG/nearest and palette checks
+  quality  <file> [--watertight] [--palette FILE|COLORS] [--json]
+                                           validation plus the quality gate for palette-bound art;
+                                           exit 1 on errors (--palette implies palette purity)
+  palette  <in> [out.glb] --palette FILE|COLORS [--size S] [--cell N] [--json]
+                                           project faces onto front/right/back/left views, quantize
+                                           to the palette and write a small PNG palette atlas with
+                                           nearest sampling; out defaults to <stem>.palette.glb
   render   <file> [out.png] [--views four|front,right,back,left] [--turntable N] [--columns C]
            [--size S] [--background transparent|#rrggbb] [--wireframe] [--texture|--no-texture]
            Four views default to <stem>.four-view.png (2 columns: front, right / back, left).
@@ -90,8 +100,15 @@ if (cmd === 'info') {
   for (const m of model.materials) {
     console.log(`  material ${m.index} "${m.name}"${m.textured ? ' textured' : ' untextured'} rgba(${m.baseColorFactor.map((v) => r(v, 3)).join(', ')})`);
   }
-} else if (cmd === 'validate') {
+} else if (cmd === 'validate' || cmd === 'quality') {
   const file = pos[0] || die(help);
+  const quality = cmd === 'quality' || !!flags.quality || flags.palette != null;
+  let palette = null;
+  if (flags.palette != null) {
+    if (flags.palette === true) die('error: --palette needs a file, a PNG or comma-separated hex colours');
+    try { palette = loadPaletteSource(String(flags.palette)); }
+    catch (e) { die(`error: ${e.message}`); }
+  }
   let model;
   try { model = await loadMeshFromFileAsync(file); } catch (e) {
     const out = { ok: false, errors: [{ code: e.code || 'load-error', path: 'file', message: e.message }], warnings: [], stats: null };
@@ -99,7 +116,7 @@ if (cmd === 'info') {
     else console.log(`error ${out.errors[0].code}: ${e.message}`);
     process.exit(1);
   }
-  const result = validateMesh(model, { watertight: !!flags.watertight });
+  const result = validateMesh(model, { watertight: !!flags.watertight, quality, palette });
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
@@ -107,6 +124,16 @@ if (cmd === 'info') {
     else console.log(`invalid ${path.basename(file)}: ${result.errors.length} error(s), ${result.warnings.length} warning(s)`);
     for (const e of result.errors) console.log(`  error ${e.code} [${e.path}]: ${e.message}`);
     for (const w of result.warnings) console.log(`  warning ${w.code} [${w.path}]: ${w.message}`);
+    const q = result.stats?.quality;
+    if (q) {
+      const parts = [];
+      if (q.connectedParts != null) parts.push(`${q.connectedParts} connected part${q.connectedParts === 1 ? '' : 's'}`);
+      if (q.uvOverlapPairs != null) parts.push(`${q.uvOverlapPairs} UV overlap pair${q.uvOverlapPairs === 1 ? '' : 's'}`);
+      if (q.offPalettePixels != null) parts.push(`${q.offPalettePixels} off-palette pixels`);
+      if (q.jpegTextures != null) parts.push(`${q.jpegTextures} JPEG texture${q.jpegTextures === 1 ? '' : 's'}`);
+      if (q.nonNearestSamplers != null) parts.push(`${q.nonNearestSamplers} non-nearest sampler${q.nonNearestSamplers === 1 ? '' : 's'}`);
+      if (parts.length) console.log(`  quality: ${parts.join(', ')}`);
+    }
   }
   process.exit(result.ok ? 0 : 1);
 } else if (cmd === 'render') {
@@ -173,6 +200,30 @@ if (cmd === 'info') {
     const after = await loadMeshFromFileAsync(out);
     console.log(`wrote ${out}: bounds size ${vec(after.bounds?.size)}  min (${vec(after.bounds?.min)})  max (${vec(after.bounds?.max)})`);
   } catch (e) { die(`error: ${e.message}`); }
+} else if (cmd === 'palette') {
+  const file = pos[0] || die('palette <in> [out.glb] --palette <file|colors>');
+  if (flags.palette == null || flags.palette === true) die('error: --palette is required (file, PNG or comma-separated hex colours)');
+  let palette;
+  try { palette = loadPaletteSource(String(flags.palette)); }
+  catch (e) { die(`error: ${e.message}`); }
+  const dir = path.dirname(path.resolve(file));
+  const stem = path.basename(file).replace(/\.(glb|gltf|obj|fbx)$/i, '');
+  const out = pos[1] || path.join(dir, `${stem}.palette.glb`);
+  if (!/\.(glb|gltf)$/i.test(out)) die('error: output must be .glb or .gltf');
+  const size = flags.size != null && flags.size !== true ? Number(flags.size) : 128;
+  if (!Number.isInteger(size) || size < 16 || size > 2048) die('error: --size must be an integer between 16 and 2048');
+  const cell = flags.cell != null && flags.cell !== true ? Number(flags.cell) : 8;
+  if (!Number.isInteger(cell) || cell < 1 || cell > 64) die('error: --cell must be an integer between 1 and 64');
+  let model;
+  try { model = await loadMeshFromFileAsync(file); } catch (e) { die(`error: ${e.message}`); }
+  let built;
+  try { built = paletteModel(model, { palette, viewSize: size, cellSize: cell }); } catch (e) { die(`error: ${e.message}`); }
+  const format = path.extname(out).toLowerCase() === '.gltf' ? 'gltf' : 'glb';
+  try { writeMeshDocument(out, built.doc, { format, bin: built.bin, buffers: built.buffers }); } catch (e) { die(`error: ${e.message}`); }
+  if (flags.json) console.log(JSON.stringify({ path: out, ...built.info }, null, 2));
+  else {
+    console.log(`wrote ${out}: ${built.info.triangles} triangles, ${built.info.atlas.width}x${built.info.atlas.height} PNG palette atlas (${built.info.paletteColours} colours, ${built.info.usedColours} used), nearest sampler`);
+  }
 } else if (cmd === 'providers') {
   const P = await import('../server/gen/providers3d.mjs');
   if (pos[0] === 'set') {

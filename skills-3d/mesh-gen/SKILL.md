@@ -1,6 +1,6 @@
 ---
 name: mesh-gen
-description: Use when the user asks to generate a 3D model from a prompt or a reference image through a connected 3D provider: how to connect a generic HTTP provider, set its key, run one paid generation with the mesh CLI, and check the saved GLB and its provenance.
+description: Use when the user asks to generate a 3D model from a prompt or a reference image through a connected 3D provider: how to connect a generic HTTP provider, set its key, run one paid generation with the mesh CLI, check the saved GLB and its provenance, prepare true-resolution reference views, and clean palette-bound output.
 ---
 
 # Generating 3D models (generic HTTP providers)
@@ -13,6 +13,38 @@ each call as a paid action.
 
 Full provider, mapping, template and CLI reference:
 [`references/providers.md`](references/providers.md).
+
+## Reference inputs and approval
+
+- **Detailed 3D generation needs true-resolution turnaround views.** Prepare front, right, back
+  and left views at **at least 512 px per view** (for example 512×512 or 1024×1024 per view), with
+  true, distinct left and right views (not mirrored copies), a plain solid background, and clean
+  silhouette detail. Match the reference detail to the generator quality: a detailed model
+  cannot recover detail that is not in the image.
+- **Never upscale small pixel art for a detailed generation.** A 64×64 turnaround enlarged 16×
+  with nearest-neighbour becomes 16 px blocks and a 16 px outline, which the generator bakes into
+  faceted geometry and a mottled texture. If the design is genuinely low-poly, use a low-poly
+  provider/mode instead; otherwise redraw the turnaround at true resolution.
+- **Show the actual upload on the paid-generation approval card.** The card must include the exact
+  reference images being sent and the provider quality settings (provider, model,
+  geometry/texture quality, texture alignment, face/triangle limit, texture and PBR flags, and
+  cost when known) before the user approves a paid call. The app dialog and CLI summary show the
+  provider model; the sidecar records the request params and reference path.
+- **Generated bakes are temporary for palette-bound art.** For pixel-art or limited-palette
+  output, the provider's 2K JPEG bake is only a colour guide. After geometry cleanup, replace it
+  with a small PNG palette atlas and a nearest sampler using:
+  ```sh
+  {{MESH}} palette models/<name>.glb models/<name>-palette.glb --palette scenes/palette.hex
+  ```
+  The helper projects faces onto the four views, quantizes them to the palette, writes the
+  palette PNG atlas and remaps UVs; inspect the render before using it. Do not ship JPEG textures
+  or linear filtering for flat-colour art.
+- **Run the quality gate before and after cleanup.** For palette-bound assets run
+  `{{MESH}} quality models/<name>.glb --palette <palette> --watertight --json` (or `validate
+  --quality --palette ... --watertight --json`) before editing and again after cleanup and
+  palette re-baking. `stats.quality` gives the before/after counts: connected parts, UV overlap
+  pairs, off-palette pixels, JPEG textures and non-nearest samplers. All must be zero except
+  `connectedParts`, which must be 1.
 
 ## Connecting a 3D provider
 
@@ -96,6 +128,9 @@ options and the validation checks; it contains no key and no signed URL.
    {{MESH}} validate models/<name>.glb
    {{MESH}} render models/<name>.glb .studio/tmp/<name>.png --size 512
    ```
+   For palette-bound art, also run the quality gate `{{MESH}} quality models/<name>.glb
+   --palette <palette> --watertight --json` before cleanup and again after the palette pass,
+   then render and look at the result again.
 3. Fix scale, pivot or orientation with `{{MESH}} transform` only when asked or when validation
    says the model is off; re-run `validate` and `render` afterwards. If the mesh has validation
    errors, report them with the model path so the user can decide whether to re-generate (another

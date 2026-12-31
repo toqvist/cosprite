@@ -244,6 +244,37 @@ abridged here; it also carries bounds, size, pivotOffset and unit):
 When `--ref` is used, `ref` replaces `prompt` (or appears beside it when a prompt was also
 supplied). The sidecar contains no key and no signed URL.
 
+## Reference inputs, approval cards and palette-bound output
+
+Reference quality decides what the generator can produce. These rules apply to every 3D
+generation task:
+
+- **Detailed models need true-resolution turnaround views.** Supply front, right, back and left
+  views at **at least 512 px per view** (512×512 or 1024×1024 per view are good), with true,
+  distinct left and right views (not mirrored copies) and a plain solid background. Match the
+  reference detail to the generator's quality setting.
+- **Never upscale small pixel art for a detailed generation.** A 64×64 four-view turnaround
+  enlarged 16× becomes 16 px blocks and a 16 px outline; a detailed generator bakes those blocks
+  into faceted geometry and a mottled bake. Use a low-poly provider/mode for genuinely low-poly
+  designs, or redraw the turnaround at true resolution (at least 512 px per view).
+- **Paid-generation approval cards must show the actual upload and quality settings.** Before
+  asking the user to approve a paid generation, the card shows the exact reference images that
+  will be sent (not a thumbnail of a different image), plus provider, model, geometry/texture
+  quality, texture alignment, face/triangle limit, texture and PBR flags, and cost when the
+  provider publishes it. `gen` writes the reference path and request params to `<name>.source.json`
+  so the card and sidecar agree.
+- **Generated bakes are temporary for palette-bound art.** A provider's 2K JPEG bake is a colour
+  guide, not a shipping texture. After geometry cleanup, re-bake with `{{MESH}} palette <in>
+  [out.glb] --palette <palette file|colors>` (small PNG swatch atlas, nearest sampler) and keep
+  the palette PNG in the project. Do not ship JPEG encoding or linear filtering for flat-colour
+  art.
+- **Run the quality gate before and after cleanup.** Use `{{MESH}} quality <model.glb> --palette
+  <palette> --watertight --json` (or `validate --quality --palette ... --watertight --json`)
+  before cleanup to record counts and after cleanup/palette baking to prove zero errors. Quote
+  the before/after `stats.quality` counts in your report (`connectedParts` must be 1; UV overlap
+  pairs, off-palette pixels, JPEG textures and non-nearest samplers must be 0). Render the result
+  with `{{MESH}} render` and look at the four views before finishing.
+
 ## Failure policy
 
 - A task that was accepted may already have been billed. If task creation, polling, the download

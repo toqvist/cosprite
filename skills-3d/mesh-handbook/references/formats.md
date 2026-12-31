@@ -123,6 +123,11 @@ crate-draco.glb: 12 triangles, 24 vertices, 1 nodes, 1 meshes, 0 materials, 0 te
 Checks scale, pivot, extensions, material/texture references, normals, UVs and topology. Errors
 make the command exit 1; warnings do not. `--json` returns
 `{ ok, errors, warnings, stats }` with each issue as `{ code, path, message, count? }`.
+`--watertight` makes boundary edges errors. `--quality` (or the `quality` command below) adds the
+quality gate for palette-bound art, and `--palette <file|colors>` adds palette purity (it also
+turns on the quality gate). Quality results are summarised in `stats.quality`:
+`connectedParts`, `uvOverlapPairs`, `uvOverlapTriangles`, `offPalettePixels`,
+`opaqueTexturePixels`, `jpegTextures` and `nonNearestSamplers`.
 
 ```sh
 {{MESH}} validate models/crate.glb
@@ -151,6 +156,11 @@ ok crate.glb: 12 triangles, 36 vertices
 | `unsupported-extension`, `used-extension` | error / warning | Required extensions without a decoder, or optional extensions not decoded. |
 | `invalid-material`, `invalid-texture`, `invalid-image` | error | Primitive or material references a missing material/texture/image; `KHR_texture_basisu.source` is checked too. |
 | `unresolved-image` | warning | An image could not be read or decoded (renderer falls back to the flat base colour). |
+| `multiple-components` | error (quality gate) | The mesh has more than one connected part after welding vertices by exact world position. `count` is the number of parts and `components` lists triangle counts per part (largest first, up to 20). |
+| `uv-overlap` | error (quality gate) | Two or more triangles sharing a base-colour texture overlap in positive-area UV space. Zero-area UV triangles (flat palette swatches) and instanced copies of the same mesh primitive are ignored. `pairs` and `triangles` give the counts; counts cap at 100000 pairs. |
+| `off-palette-texture` | error (with `--palette`) | An opaque texture pixel (alpha > 0) is not an exact match for a colour in the supplied palette. Extra fields give `image`, `offPalette`, `opaquePixels`, `distinctColours` and an `example` hex colour. |
+| `texture-encoding` | error (quality gate) | A base-colour texture is JPEG (`image/jpeg` or JPEG magic bytes); flat-colour and palette art need lossless PNG. |
+| `texture-filter` | error (quality gate) | A base-colour texture has no sampler, linear filtering, or otherwise not nearest filtering. Flat-colour and palette art need `magFilter` 9728 (NEAREST) and `minFilter` 9728 or 9984 (NEAREST_MIPMAP_NEAREST). |
 
 Example with failures and `--watertight`:
 
@@ -179,6 +189,71 @@ ok roof.glb: 396 triangles, 792 vertices
 A material-seamed character mesh such as the sample `models/ninja.glb` reports its seams only
 with `--watertight` (8 errors, `boundary-edge` per primitive); without the flag they are warnings
 that do not fail the check.
+
+## `quality`
+
+Runs the normal `validate` checks plus the quality gate for palette-bound 3D art. Exit 1 on any
+error (including `--watertight` boundary edges). `--palette` accepts a `.hex` file (one
+`rrggbb` per line), `.gpl` palette, JSON colour array, PNG swatch image, or an inline list of
+hex colours. The command works on `.glb`, `.gltf`, `.obj` and `.fbx` like `validate`.
+
+```sh
+{{MESH}} quality models/ninja.glb --palette scenes/palette.hex --watertight --json
+{{MESH}} validate models/ninja.glb --quality --palette scenes/palette.hex --watertight --json
+```
+
+A passing run prints the quality counts; a failing run prints each error and the counts so you
+can compare before and after cleanup:
+
+```text
+ok ninja.glb: 12 triangles, 36 vertices
+  quality: 1 connected part, 0 UV overlap pairs, 0 off-palette pixels, 0 JPEG textures, 0 non-nearest samplers
+```
+
+```text
+invalid ninja.glb: 4 error(s), 0 warning(s)
+  error multiple-components [mesh]: mesh has 2 connected parts; join loose parts into one mesh
+  error uv-overlap [images[0]]: 8 triangle pairs overlap in texture space (6 triangles)
+  error off-palette-texture [images[0]]: 64 of 64 opaque texture pixels are outside the palette (1 distinct colours, e.g. #336699)
+  error texture-encoding [images[0]]: base-colour texture is JPEG; flat-colour and palette art need lossless PNG
+```
+
+Run the gate before and after cleanup and palette re-baking; all quality counts should be zero
+except `connectedParts`, which must be 1. The gate is opt-in (plain `validate` keeps its existing
+semantics). It checks raw `TEXCOORD_0` values without applying `KHR_texture_transform`; palette
+purity compares sRGB bytes exactly and ignores fully transparent pixels (alpha 0).
+
+## `palette`
+
+One-command palette post-processing for palette-bound art. It loads the model, renders the four
+orthographic views (`front`, `right`, `back`, `left`) with flat shading, projects each face into
+the view matching its normal, samples the face colour, quantizes it to the nearest palette
+colour, and writes a new model whose texture is a small PNG swatch atlas (default 8 px cells,
+`ceil(sqrt(colors))` columns, nearest sampler, clamp-to-edge) and whose triangles map to the
+centre of their palette swatch. Generated provider bakes are temporary for palette-bound art:
+replace the 2K JPEG/linear bake with this atlas.
+
+```sh
+{{MESH}} palette models/generated.glb models/palette.glb --palette scenes/ninja.hex
+{{MESH}} palette models/generated.glb models/palette.glb --palette scenes/ninja.hex --size 256 --cell 8 --json
+{{MESH}} quality models/palette.glb --palette scenes/ninja.hex --watertight --json
+{{MESH}} render models/palette.glb .studio/tmp/palette.png --size 512
+```
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `out.glb` | output `.glb` or `.gltf`; parent folders are created | `<model-dir>/<stem>.palette.glb` |
+| `--palette` | `.hex`, `.gpl`, JSON, PNG, or inline hex list (required) | — |
+| `--size S` | resolution of each projection view, 16–2048 | 128 |
+| `--cell N` | swatch cell size in pixels, 1–64 | 8 |
+| `--json` | structured `{ path, views, viewSize, triangles, paletteColours, usedColours, usedPaletteIndices, atlas, imageBytes, palette }` | off |
+
+The `--json` `atlas` object gives `{ width, height, columns, rows, cellSize }`. The command
+replaces the document's materials, textures, images and samplers with one opaque palette material
+and atlas; it supports static, uncompressed, unskinned meshes without animations or morph targets
+(`skins`, animations, morph targets and Draco primitives are rejected with `unsupported-mesh`). Palette files that
+cannot be read or decoded fail with `bad-palette`. Always render the result and look at it; run
+`quality --palette <same palette> --watertight` after the palette pass.
 
 ## `render`
 

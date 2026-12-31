@@ -126,7 +126,7 @@ function jpegDimensions(bytes) {
   return null;
 }
 
-function decodeImageData(image) {
+export function decodeImageData(image) {
   if (!image || typeof image !== 'object') return { error: 'image not found' };
   if (DECODED_IMAGES.has(image)) return DECODED_IMAGES.get(image);
   let result;

@@ -33,13 +33,13 @@ describe('folder tree rows', () => {
     expect(rows.some((r) => r.path === 'audio')).toBe(true);
     expect(rows.some((r) => r.path === 'characters/ninja')).toBe(false);
     expect(rows.some((r) => r.path === 'audio/ambience')).toBe(false);
-    expect(rows.find((r) => r.path === 'characters')).toMatchObject({ hasChildren: true, count: 4 });
+    expect(rows.find((r) => r.path === 'characters')).toMatchObject({ hasChildren: true, count: 5 });
   });
 
   it('reveals child folders only inside an expanded parent', () => {
     const expanded = new Set(['characters']);
     const rows = folderRows(tree, expanded);
-    expect(rows.find((r) => r.path === 'characters/ninja')).toMatchObject({ depth: 1, count: 2 });
+    expect(rows.find((r) => r.path === 'characters/ninja')).toMatchObject({ depth: 1, count: 3 });
     expect(rows.find((r) => r.path === 'characters/demon-knight')).toMatchObject({ depth: 1, count: 2 });
     expect(rows.some((r) => r.path === 'audio/ambience')).toBe(false);
     expect(folderPaths(tree)).toContain('audio/ambience');

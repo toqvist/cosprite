@@ -4,12 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveIn, kindOf, listTree, agentGuide, seedSamples, ensureWorkspace } from '../server/workspace.mjs';
-import { parseSprite } from '../shared/spritefmt.js';
+import { parseSprite, compositeFrame, fromHex, toHex } from '../shared/spritefmt.js';
 import { ENGINES } from '../server/projects.mjs';
 import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
 import { sceneContext } from '../shared/scene3d/export.js';
 import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { validateMesh } from '../shared/mesh/validate.js';
+import jpeg from 'jpeg-js';
 
 let root;
 beforeAll(() => {
@@ -113,13 +114,52 @@ describe('sample project', () => {
   it('seeds the Neon Rooftop sample with sprites, scenes, audio and fonts', async () => {
     const dst = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-sample-')));
     await seedSamples(dst, appDir);
-    for (const f of ['characters/ninja/ninja.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
+    for (const f of ['characters/ninja/ninja.sprite.json', 'characters/ninja/ninja-tpose.sprite.json', 'characters/demon-knight/demon-knight.sprite.json', 'scenes/01-rooftop-duel.scene.json',
       'effects/rain-near.sprite.json', 'audio/music/rooftop-theme.mp3', 'fonts/rooftop-3x5.fnt', 'palettes/neon-rooftop.gpl', 'data/fight-cues.json',
       'models/ninja.glb', 'models/neon-rooftop-3d.scene3d.json', 'models/neon-rooftop-3d.glb', 'models/ledge-opening-3d.scene3d.json', 'models/ledge-opening-3d.glb']) {
       expect(fs.existsSync(path.join(dst, f)), f).toBe(true);
     }
     const ninja = parseSprite(fs.readFileSync(path.join(dst, 'characters/ninja/ninja.sprite.json'), 'utf8'));
     expect(ninja.tags.map((t) => t.name)).toContain('wall-run');
+  });
+  it('ships a 64x64 T-pose turnaround sprite for the ninja with front, right, back and left views', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const tpose = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja-tpose.sprite.json'), 'utf8'));
+    expect(tpose.width).toBe(64);
+    expect(tpose.height).toBe(64);
+    expect(tpose.frames).toHaveLength(4);
+    expect(tpose.tags.map((t) => t.name)).toEqual(['front', 'right', 'back', 'left']);
+    const ninja = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja.sprite.json'), 'utf8'));
+    const ninjaPalette = new Set(ninja.palette);
+    const filmPalette = new Set(fs.readFileSync(path.join(dir, 'palettes/neon-rooftop.hex'), 'utf8').trim().split(/\s+/).map((h) => fromHex('#' + h)));
+    for (const colour of tpose.palette) expect(ninjaPalette.has(colour) || filmPalette.has(colour), toHex(colour)).toBe(true);
+    const views = tpose.tags.map((tag) => {
+      const cel = compositeFrame(tpose, tag.from);
+      let minX = tpose.width, maxX = -1, minY = tpose.height, maxY = -1, cyan = 0;
+      for (let y = 0; y < tpose.height; y++) for (let x = 0; x < tpose.width; x++) {
+        const v = cel[y * tpose.width + x];
+        if (!(v >>> 24)) continue;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+        if (toHex(v) === '#3ce6ffff') cyan++;
+      }
+      const edgeY = (x) => { for (let y = 0; y < tpose.height; y++) if (cel[y * tpose.width + x] >>> 24) return y; return -1; };
+      return { name: tag.name, minX, maxX, minY, maxY, cyan, leftY: edgeY(minX), rightY: edgeY(maxX) };
+    });
+    for (const v of views) expect(v.maxY, v.name).toBe(59);
+    for (const name of ['front', 'back']) {
+      const v = views.find((x) => x.name === name);
+      expect(v.maxX - v.minX + 1, name + ' arm span').toBeGreaterThanOrEqual(60);
+      expect(v.leftY, name + ' left hand height').toBeGreaterThanOrEqual(27);
+      expect(v.leftY, name + ' left hand height').toBeLessThanOrEqual(35);
+      expect(Math.abs(v.leftY - v.rightY), name + ' level hands').toBeLessThanOrEqual(2);
+    }
+    expect(views.find((x) => x.name === 'front').cyan).toBeGreaterThan(0);
+    expect(views.find((x) => x.name === 'back').cyan).toBe(0);
+    for (const name of ['right', 'left']) {
+      const v = views.find((x) => x.name === name);
+      expect(v.maxX - v.minX + 1, name + ' profile width').toBeLessThan(40);
+      expect(v.maxY - v.minY + 1, name + ' profile height').toBeGreaterThan(v.maxX - v.minX + 1);
+    }
   });
   it('ships a valid 3D rooftop demo in the sample models folder', () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');
@@ -131,12 +171,61 @@ describe('sample project', () => {
     expect(check.ok).toBe(true);
     expect(scene.instances.some((i) => i.model === 'ninja.glb')).toBe(true);
     for (const f of fs.readdirSync(modelsDir).filter((n) => n.endsWith('.glb'))) {
-      // The Tripo-generated ninja is one mesh split into palette primitives, so material seams leave boundary edges in it and in the merged scene that contains it.
-      const hasMaterialSeams = f === 'ninja.glb' || f === 'neon-rooftop-3d.glb';
-      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: !hasMaterialSeams });
+      const result = validateMesh(loadMeshFromFile(path.join(modelsDir, f)), { watertight: true });
       expect(result.errors, f).toEqual([]);
-      if (hasMaterialSeams) expect(result.warnings.every((w) => w.code === 'boundary-edge'), f).toBe(true);
-      else expect(result.warnings, f).toEqual([]);
+      expect(result.warnings, f).toEqual([]);
+    }
+  });
+  it('textures the 3D ninja with the T-pose turnaround palette', () => {
+    const dir = path.join(appDir, 'samples', 'neon-rooftop');
+    const modelsDir = path.join(dir, 'models');
+    const ninja = loadMeshFromFile(path.join(modelsDir, 'ninja.glb'));
+    expect(ninja.images).toHaveLength(1);
+    expect(ninja.images[0].mimeType).toBe('image/jpeg');
+    expect(ninja.images[0].bytes.length).toBeGreaterThan(100000);
+    expect(ninja.primitives).toHaveLength(1);
+    for (const prim of ninja.primitives) {
+      expect(prim.material?.textured).toBe(true);
+      expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
+      expect(prim.uvs?.length).toBe((prim.positions.length / 3) * 2);
+    }
+    const tpose = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja-tpose.sprite.json'), 'utf8'));
+    const viewBounds = (name) => {
+      const cel = compositeFrame(tpose, tpose.tags.find((t) => t.name === name).from);
+      let minX = tpose.width, maxX = -1, minY = tpose.height, maxY = -1;
+      for (let y = 0; y < tpose.height; y++) for (let x = 0; x < tpose.width; x++) {
+        if (!(cel[y * tpose.width + x] >>> 24)) continue;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      }
+      return { width: maxX - minX + 1, height: maxY - minY + 1 };
+    };
+    const front = viewBounds('front');
+    const side = viewBounds('right');
+    const box = ninja.bounds;
+    expect(box.size[1]).toBeCloseTo(2.3462, 2);
+    expect(box.min[1]).toBeCloseTo(0, 3);
+    expect((box.min[0] + box.max[0]) / 2).toBeCloseTo(0, 3);
+    expect((box.min[2] + box.max[2]) / 2).toBeCloseTo(0, 3);
+    expect(Math.abs(box.size[0] / box.size[1] - front.width / front.height)).toBeLessThan(0.05);
+    expect(Math.abs(box.size[2] / box.size[1] - side.width / side.height)).toBeLessThan(0.05);
+    const texture = jpeg.decode(ninja.images[0].bytes, { useTArray: true, formatAsRGBA: true });
+    const palette = fs.readFileSync(path.join(dir, 'palettes/ninja.hex'), 'utf8').trim().split(/\s+/)
+      .map((hex) => [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)]);
+    const hits = palette.map(() => 0);
+    for (let y = 0; y < texture.height; y += 4) for (let x = 0; x < texture.width; x += 4) {
+      const i = (y * texture.width + x) * 4;
+      let best = 0;
+      let bestDist = Infinity;
+      for (let k = 0; k < palette.length; k++) {
+        const dr = texture.data[i] - palette[k][0], dg = texture.data[i + 1] - palette[k][1], db = texture.data[i + 2] - palette[k][2];
+        const dist = dr * dr + dg * dg + db * db;
+        if (dist < bestDist) { best = k; bestDist = dist; }
+      }
+      hits[best]++;
+    }
+    for (let k = 0; k < palette.length; k++) {
+      const hex = palette[k].map((c) => c.toString(16).padStart(2, '0')).join('');
+      expect(hits[k], '#' + hex).toBeGreaterThan(100);
     }
   });
   it('ships a valid 3D ledge-opening scene with 21 instances over 17 models', () => {

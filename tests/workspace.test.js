@@ -250,7 +250,7 @@ describe('sample project', () => {
     }
     for (const hex of palette) expect(used.has(hex), hex).toBe(true);
 
-    // UV triangles stay inside 0..1, have equal non-zero area and never overlap
+    // UV triangles stay inside 0..1, have positive non-zero area and never overlap
     const prim = ninja.primitives[0];
     const uvs = prim.uvs;
     const tris = [];

@@ -10,7 +10,7 @@ import { parseScene3d, validateScene3d } from '../shared/scene3d/model.js';
 import { sceneContext } from '../shared/scene3d/export.js';
 import { loadMeshFromFile } from '../shared/mesh/io.js';
 import { validateMesh } from '../shared/mesh/validate.js';
-import jpeg from 'jpeg-js';
+import { PNG } from 'pngjs';
 
 let root;
 beforeAll(() => {
@@ -176,19 +176,26 @@ describe('sample project', () => {
       expect(result.warnings, f).toEqual([]);
     }
   });
-  it('textures the 3D ninja with the T-pose turnaround palette', () => {
+  it('ships a single watertight palette-textured 3D ninja with non-overlapping UVs', () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');
     const modelsDir = path.join(dir, 'models');
     const ninja = loadMeshFromFile(path.join(modelsDir, 'ninja.glb'));
+    const check = validateMesh(ninja, { watertight: true });
+    expect(check.errors).toEqual([]);
+    expect(check.warnings).toEqual([]);
     expect(ninja.images).toHaveLength(1);
-    expect(ninja.images[0].mimeType).toBe('image/jpeg');
-    expect(ninja.images[0].bytes.length).toBeGreaterThan(100000);
+    expect(ninja.images[0].mimeType).toBe('image/png');
     expect(ninja.primitives).toHaveLength(1);
     for (const prim of ninja.primitives) {
       expect(prim.material?.textured).toBe(true);
       expect(prim.material?.baseColorTexture?.image?.bytes.length).toBeGreaterThan(0);
       expect(prim.uvs?.length).toBe((prim.positions.length / 3) * 2);
     }
+    const texRef = ninja.json.materials[0].pbrMetallicRoughness.baseColorTexture;
+    const sampler = ninja.json.samplers[ninja.json.textures[texRef.index].sampler];
+    expect(sampler.magFilter).toBe(9728);
+    expect(sampler.minFilter).toBe(9728);
+
     const tpose = parseSprite(fs.readFileSync(path.join(dir, 'characters/ninja/ninja-tpose.sprite.json'), 'utf8'));
     const viewBounds = (name) => {
       const cel = compositeFrame(tpose, tpose.tags.find((t) => t.name === name).from);
@@ -203,30 +210,85 @@ describe('sample project', () => {
     const side = viewBounds('right');
     const box = ninja.bounds;
     expect(box.size[1]).toBeCloseTo(2.3462, 2);
+    for (const [i, size] of [[0, 2.5099], [1, 2.3462], [2, 1.0564]]) expect(Math.abs(box.size[i] - size), `size[${i}]`).toBeLessThan(0.01);
     expect(box.min[1]).toBeCloseTo(0, 3);
     expect((box.min[0] + box.max[0]) / 2).toBeCloseTo(0, 3);
     expect((box.min[2] + box.max[2]) / 2).toBeCloseTo(0, 3);
     expect(Math.abs(box.size[0] / box.size[1] - front.width / front.height)).toBeLessThan(0.05);
     expect(Math.abs(box.size[2] / box.size[1] - side.width / side.height)).toBeLessThan(0.05);
-    const texture = jpeg.decode(ninja.images[0].bytes, { useTArray: true, formatAsRGBA: true });
-    const palette = fs.readFileSync(path.join(dir, 'palettes/ninja.hex'), 'utf8').trim().split(/\s+/)
-      .map((hex) => [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)]);
-    const hits = palette.map(() => 0);
-    for (let y = 0; y < texture.height; y += 4) for (let x = 0; x < texture.width; x += 4) {
-      const i = (y * texture.width + x) * 4;
-      let best = 0;
-      let bestDist = Infinity;
-      for (let k = 0; k < palette.length; k++) {
-        const dr = texture.data[i] - palette[k][0], dg = texture.data[i + 1] - palette[k][1], db = texture.data[i + 2] - palette[k][2];
-        const dist = dr * dr + dg * dg + db * db;
-        if (dist < bestDist) { best = k; bestDist = dist; }
+
+    // one connected component across welded positions
+    const parent = new Map();
+    const find = (key) => {
+      while (parent.get(key) !== key) { parent.set(key, parent.get(parent.get(key))); key = parent.get(key); }
+      return key;
+    };
+    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent.set(a, b); };
+    for (const prim of ninja.primitives) {
+      const p = prim.positions;
+      const key = (i) => `${p[i * 3]},${p[i * 3 + 1]},${p[i * 3 + 2]}`;
+      for (let i = 0; i < p.length / 3; i++) if (!parent.has(key(i))) parent.set(key(i), key(i));
+      for (let t = 0; t < prim.indices.length / 3; t++) {
+        union(key(prim.indices[t * 3]), key(prim.indices[t * 3 + 1]));
+        union(key(prim.indices[t * 3 + 1]), key(prim.indices[t * 3 + 2]));
       }
-      hits[best]++;
     }
-    for (let k = 0; k < palette.length; k++) {
-      const hex = palette[k].map((c) => c.toString(16).padStart(2, '0')).join('');
-      expect(hits[k], '#' + hex).toBeGreaterThan(100);
+    const roots = new Set([...parent.keys()].map(find));
+    expect(roots.size).toBe(1);
+
+    // every opaque texture pixel is exactly one of the 12 turnaround palette colours
+    const palette = [...new Set(tpose.palette.map((v) => toHex(v).toLowerCase()).filter((h) => h.slice(7, 9) !== '00').map((h) => h.slice(0, 7)))];
+    expect(palette).toHaveLength(12);
+    const paletteSet = new Set(palette);
+    const texture = PNG.sync.read(Buffer.from(ninja.images[0].bytes));
+    const used = new Set();
+    for (let i = 0; i < texture.width * texture.height; i++) {
+      if (!texture.data[i * 4 + 3]) continue;
+      const hex = '#' + [0, 1, 2].map((k) => texture.data[i * 4 + k].toString(16).padStart(2, '0')).join('');
+      expect(paletteSet.has(hex), hex).toBe(true);
+      used.add(hex);
     }
+    for (const hex of palette) expect(used.has(hex), hex).toBe(true);
+
+    // UV triangles stay inside 0..1, have equal non-zero area and never overlap
+    const prim = ninja.primitives[0];
+    const uvs = prim.uvs;
+    const tris = [];
+    for (let t = 0; t < prim.indices.length / 3; t++) {
+      const A = [uvs[prim.indices[t * 3] * 2], uvs[prim.indices[t * 3] * 2 + 1]];
+      const B = [uvs[prim.indices[t * 3 + 1] * 2], uvs[prim.indices[t * 3 + 1] * 2 + 1]];
+      const C = [uvs[prim.indices[t * 3 + 2] * 2], uvs[prim.indices[t * 3 + 2] * 2 + 1]];
+      for (const p of [A, B, C]) { expect(p[0]).toBeGreaterThanOrEqual(0); expect(p[0]).toBeLessThanOrEqual(1); expect(p[1]).toBeGreaterThanOrEqual(0); expect(p[1]).toBeLessThanOrEqual(1); }
+      const area = Math.abs((B[0] - A[0]) * (C[1] - A[1]) - (C[0] - A[0]) * (B[1] - A[1])) / 2;
+      tris.push({ A, B, C, area, minU: Math.min(A[0], B[0], C[0]), maxU: Math.max(A[0], B[0], C[0]), minV: Math.min(A[1], B[1], C[1]), maxV: Math.max(A[1], B[1], C[1]) });
+    }
+    const areas = tris.map((t) => t.area);
+    expect(Math.min(...areas)).toBeGreaterThan(0);
+    expect(Math.max(...areas) / Math.min(...areas)).toBeLessThanOrEqual(2);
+    const EPS = 1e-9;
+    const separated = (t1, t2, poly) => {
+      for (let i = 0; i < 3; i++) {
+        const p = poly[i], q = poly[(i + 1) % 3];
+        const ax = -(q[1] - p[1]), ay = q[0] - p[0];
+        const proj = (v) => ax * v[0] + ay * v[1];
+        const a = [t1.A, t1.B, t1.C].map(proj), b = [t2.A, t2.B, t2.C].map(proj);
+        if (Math.max(...a) <= Math.min(...b) + EPS || Math.max(...b) <= Math.min(...a) + EPS) return true;
+      }
+      return false;
+    };
+    const sorted = [...tris].sort((a, b) => a.minU - b.minU);
+    const active = [];
+    let overlaps = 0;
+    for (const t of sorted) {
+      for (let i = active.length - 1; i >= 0; i--) {
+        const o = active[i];
+        if (o.maxU <= t.minU + EPS) { active.splice(i, 1); continue; }
+        if (o.maxV <= t.minV + EPS || o.minV >= t.maxV - EPS) continue;
+        if (!separated(o, t, [o.A, o.B, o.C]) && !separated(o, t, [t.A, t.B, t.C])) overlaps++;
+      }
+      active.push(t);
+    }
+    expect(overlaps).toBe(0);
   });
   it('ships a valid 3D ledge-opening scene with 21 instances over 17 models', () => {
     const dir = path.join(appDir, 'samples', 'neon-rooftop');

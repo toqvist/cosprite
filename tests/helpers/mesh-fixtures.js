@@ -25,16 +25,17 @@ const TEXTURE_KINDS = {
   jpeg: { bytes: TEXTURE_JPEG_SOLID, mime: 'image/jpeg', uri: 'tex.jpg' },
 };
 
-function pushFaces(positions, normals, uvs, indices, faces, mapCorner) {
-  for (const face of faces) {
+function pushFaces(positions, normals, uvs, indices, faces, mapCorner, mapUV = null) {
+  faces.forEach((face, faceIndex) => {
     const base = positions.length / 3;
     face.corners.forEach((corner, ci) => {
       positions.push(...mapCorner(corner));
       normals.push(...face.normal);
-      uvs.push(...FACE_UVS[ci]);
+      const uv = mapUV ? mapUV(faceIndex, ci) : FACE_UVS[ci];
+      uvs.push(...uv);
     });
     indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-  }
+  });
 }
 
 // Three protrusions on different axes and heights, so all four orthographic views differ.
@@ -47,14 +48,23 @@ const ASYMMETRIC_BOXES = [
 export function cubeGeometry(opts = {}) {
   const positions = [], normals = [], uvs = [], indices = [];
   const faces = opts.openBox ? CUBE_FACES.slice(0, 5) : CUBE_FACES;
-  pushFaces(positions, normals, uvs, indices, faces, (c) => c);
+  const uvAtlas = opts.nonOverlappingUVs
+    ? (fi, ci) => {
+        const col = fi % 3, row = Math.floor(fi / 3);
+        const u0 = col / 3 + 0.02, u1 = (col + 1) / 3 - 0.02;
+        const v0 = row / 2 + 0.02, v1 = (row + 1) / 2 - 0.02;
+        const uv = FACE_UVS[ci];
+        return [uv[0] ? u1 : u0, uv[1] ? v1 : v0];
+      }
+    : null;
+  pushFaces(positions, normals, uvs, indices, faces, (c) => c, uvAtlas);
   if (opts.asymmetric) {
     for (const box of ASYMMETRIC_BOXES) {
       pushFaces(positions, normals, uvs, indices, CUBE_FACES, (c) => [
         box.x[0] + (c[0] + 0.5) * (box.x[1] - box.x[0]),
         box.y[0] + c[1] * (box.y[1] - box.y[0]),
         box.z[0] + (c[2] + 0.5) * (box.z[1] - box.z[0]),
-      ]);
+      ], uvAtlas);
     }
   }
   if (opts.breakNormals) {
@@ -127,7 +137,13 @@ function packGeometry(geom, opts = {}) {
 
   let image = null;
   if (opts.textured) {
-    const kind = opts.texture ? TEXTURE_KINDS[opts.texture] : null;
+    const kind = opts.textureBytes
+      ? {
+          bytes: Buffer.from(opts.textureBytes),
+          mime: opts.textureMime || 'image/png',
+          uri: opts.textureUri || (String(opts.textureMime || '').toLowerCase() === 'image/jpeg' ? 'tex.jpg' : 'tex.png'),
+        }
+      : opts.texture ? TEXTURE_KINDS[opts.texture] : null;
     const storage = kind ? (opts.textureStorage || 'bufferView') : 'uri';
     if (kind && storage === 'bufferView') {
       const bytes = kind.bytes;
@@ -176,10 +192,12 @@ function packGeometry(geom, opts = {}) {
     if (opts.textured) {
       json.textures = [{ source: 0 }];
       json.images = [image];
-      if (opts.wrapS != null || opts.wrapT != null) {
+      if (opts.wrapS != null || opts.wrapT != null || opts.magFilter != null || opts.minFilter != null) {
         const sampler = {};
         if (opts.wrapS != null) sampler.wrapS = opts.wrapS;
         if (opts.wrapT != null) sampler.wrapT = opts.wrapT;
+        if (opts.magFilter != null) sampler.magFilter = opts.magFilter;
+        if (opts.minFilter != null) sampler.minFilter = opts.minFilter;
         json.samplers = [sampler];
         json.textures[0].sampler = 0;
       }

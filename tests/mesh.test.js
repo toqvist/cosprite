@@ -430,6 +430,207 @@ describe('mesh validation', () => {
   });
 });
 
+describe('mesh quality gate for palette-bound art', () => {
+  const PALETTE = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+  const makePng = (width, height, pixels) => {
+    const png = new PNG({ width, height });
+    png.data = Buffer.alloc(width * height * 4);
+    for (let p = 0; p < width * height; p++) {
+      const color = pixels[p % pixels.length];
+      png.data[p * 4] = color[0];
+      png.data[p * 4 + 1] = color[1];
+      png.data[p * 4 + 2] = color[2];
+      png.data[p * 4 + 3] = 255;
+    }
+    return PNG.sync.write(png);
+  };
+  const cleanCubeOpts = () => ({
+    nonOverlappingUVs: true,
+    textured: true,
+    textureBytes: makePng(2, 2, PALETTE.slice(0, 2)),
+    magFilter: 9728,
+    minFilter: 9728,
+  });
+
+  it('passes a clean palette-textured model with nearest sampling and watertight geometry', () => {
+    const model = loadMesh(cubeGLB(cleanCubeOpts()));
+    const result = validateMesh(model, { watertight: true, quality: true, palette: PALETTE });
+    expect(result.errors).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.stats.quality).toMatchObject({
+      connectedParts: 1,
+      uvOverlapPairs: 0,
+      uvOverlapTriangles: 0,
+      offPalettePixels: 0,
+      opaqueTexturePixels: 4,
+      jpegTextures: 0,
+      nonNearestSamplers: 0,
+    });
+  });
+
+  it('fails on more than one connected part', () => {
+    const result = validateMesh(loadMesh(multiNodeGLB()), { quality: true });
+    expect(result.ok).toBe(false);
+    const loose = result.errors.find((e) => e.code === 'multiple-components');
+    expect(loose).toBeDefined();
+    expect(loose.count).toBe(2);
+    expect(loose.components).toEqual([12, 12]);
+    expect(result.stats.quality.connectedParts).toBe(2);
+    expect(codes(result)).not.toContain('uv-overlap');
+  });
+
+  it('fails on texture-space overlap between triangles', () => {
+    const model = loadMesh(cubeGLB({
+      textured: true,
+      textureBytes: makePng(2, 2, [PALETTE[0]]),
+      magFilter: 9728,
+      minFilter: 9728,
+    }));
+    const result = validateMesh(model, { quality: true });
+    expect(result.ok).toBe(false);
+    expect(codes(result)).toEqual(['uv-overlap']);
+    expect(result.stats.quality.uvOverlapPairs).toBeGreaterThan(0);
+    expect(result.stats.quality.uvOverlapTriangles).toBe(12);
+  });
+
+  it('fails on opaque texture pixels outside the given palette', () => {
+    const offPalettePng = makePng(2, 2, [[51, 102, 153]]);
+    const model = loadMesh(cubeGLB({
+      nonOverlappingUVs: true,
+      textured: true,
+      textureBytes: offPalettePng,
+      magFilter: 9728,
+      minFilter: 9728,
+    }));
+    const result = validateMesh(model, { quality: true, palette: PALETTE });
+    expect(result.ok).toBe(false);
+    expect(codes(result)).toEqual(['off-palette-texture']);
+    const issue = result.errors[0];
+    expect(issue.offPalette).toBe(4);
+    expect(issue.opaquePixels).toBe(4);
+    expect(issue.example).toBe('#336699');
+    expect(result.stats.quality.offPalettePixels).toBe(4);
+  });
+
+  it('fails on JPEG texture encoding for flat-colour art', () => {
+    const model = loadMesh(cubeGLB({
+      nonOverlappingUVs: true,
+      textured: true,
+      texture: 'jpeg',
+      magFilter: 9728,
+      minFilter: 9728,
+    }));
+    const result = validateMesh(model, { quality: true });
+    expect(result.ok).toBe(false);
+    expect(codes(result)).toEqual(['texture-encoding']);
+    expect(result.stats.quality.jpegTextures).toBe(1);
+  });
+
+  it('fails on linear filtering and on a missing sampler', () => {
+    const linear = loadMesh(cubeGLB({
+      nonOverlappingUVs: true,
+      textured: true,
+      texture: 'solid',
+      magFilter: 9729,
+      minFilter: 9729,
+    }));
+    const linearResult = validateMesh(linear, { quality: true });
+    expect(linearResult.ok).toBe(false);
+    expect(codes(linearResult)).toEqual(['texture-filter']);
+    expect(linearResult.stats.quality.nonNearestSamplers).toBe(1);
+
+    const missing = loadMesh(cubeGLB({ nonOverlappingUVs: true, textured: true, texture: 'solid' }));
+    const missingResult = validateMesh(missing, { quality: true });
+    expect(codes(missingResult)).toEqual(['texture-filter']);
+    expect(missingResult.stats.quality.nonNearestSamplers).toBe(1);
+  });
+
+  it('runs the quality gate from the CLI with --json and --watertight', () => {
+    const dir = tmp();
+    const palettePath = path.join(dir, 'palette.png');
+    fs.writeFileSync(palettePath, makePng(2, 2, PALETTE));
+    const clean = path.join(dir, 'clean.glb');
+    fs.writeFileSync(clean, cubeGLB(cleanCubeOpts()));
+    const viaQuality = runCli(['quality', clean, '--palette', palettePath, '--watertight', '--json']);
+    expect(viaQuality.status).toBe(0);
+    const parsed = JSON.parse(viaQuality.stdout);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.stats.quality).toMatchObject({ connectedParts: 1, offPalettePixels: 0, uvOverlapPairs: 0 });
+    const viaValidate = runCli(['validate', clean, '--quality', '--palette', palettePath, '--watertight', '--json']);
+    expect(viaValidate.status).toBe(0);
+    expect(JSON.parse(viaValidate.stdout).ok).toBe(true);
+
+    const open = path.join(dir, 'open.glb');
+    fs.writeFileSync(open, cubeGLB({ ...cleanCubeOpts(), openBox: true }));
+    const openOk = runCli(['quality', open, '--palette', palettePath]);
+    expect(openOk.status).toBe(0);
+    expect(openOk.stdout).toContain('ok open.glb');
+    const openStrict = runCli(['quality', open, '--palette', palettePath, '--watertight']);
+    expect(openStrict.status).toBe(1);
+    expect(openStrict.stdout).toContain('boundary-edge');
+
+    const dirty = path.join(dir, 'dirty.glb');
+    fs.writeFileSync(dirty, cubeGLB({ nonOverlappingUVs: true, textured: true, texture: 'jpeg', magFilter: 9728, minFilter: 9728 }));
+    const fail = runCli(['quality', dirty, '--json']);
+    expect(fail.status).toBe(1);
+    const failJson = JSON.parse(fail.stdout);
+    expect(failJson.ok).toBe(false);
+    expect(failJson.errors.map((e) => e.code)).toContain('texture-encoding');
+    const human = runCli(['quality', dirty]);
+    expect(human.stdout).toContain('error texture-encoding');
+    expect(human.stdout).toContain('quality:');
+  });
+
+  it('rebakes a dirty model into a small PNG palette atlas with one palette command', () => {
+    const dir = tmp();
+    const input = path.join(dir, 'dirty.glb');
+    fs.writeFileSync(input, cubeGLB({ textured: true, texture: 'jpeg', magFilter: 9729, minFilter: 9729 }));
+    const palettePath = path.join(dir, 'palette.hex');
+    fs.writeFileSync(palettePath, PALETTE.map(([r, g, b]) => [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')).join('\n') + '\n');
+    const out = path.join(dir, 'palette-output.glb');
+    const res = runCli(['palette', input, out, '--palette', palettePath, '--size', '64', '--cell', '4', '--json']);
+    expect(res.status).toBe(0);
+    const info = JSON.parse(res.stdout);
+    expect(info.path).toBe(out);
+    expect(info.triangles).toBe(12);
+    expect(info.paletteColours).toBe(3);
+    expect(info.atlas.width).toBeLessThanOrEqual(32);
+    expect(info.atlas.height).toBeLessThanOrEqual(32);
+    expect(info.usedColours).toBeGreaterThan(0);
+    expect(info.views).toEqual(['front', 'right', 'back', 'left']);
+
+    const model = loadMeshFromFile(out);
+    expect(model.images).toHaveLength(1);
+    expect(model.images[0].mimeType).toBe('image/png');
+    expect(model.images[0].bytes.length).toBeLessThan(1024);
+    const texture = model.materials[0].baseColorTexture;
+    expect(texture.magFilter).toBe(9728);
+    expect(texture.minFilter).toBe(9728);
+    const png = PNG.sync.read(Buffer.from(model.images[0].bytes));
+    expect([png.width, png.height]).toEqual([info.atlas.width, info.atlas.height]);
+    const allowed = new Set(PALETTE.map(([r, g, b]) => (r << 16) | (g << 8) | b));
+    for (let p = 0; p < png.width * png.height; p++) {
+      const i = p * 4;
+      expect(allowed.has((png.data[i] << 16) | (png.data[i + 1] << 8) | png.data[i + 2])).toBe(true);
+    }
+
+    const check = validateMesh(model, { watertight: true, quality: true, palette: PALETTE });
+    expect(check.errors).toEqual([]);
+    expect(check.warnings).toEqual([]);
+    expect(check.ok).toBe(true);
+    expect(check.stats.quality).toMatchObject({
+      connectedParts: 1,
+      uvOverlapPairs: 0,
+      offPalettePixels: 0,
+      jpegTextures: 0,
+      nonNearestSamplers: 0,
+    });
+    const render = renderFourView(model, { size: 32 });
+    expect(render.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  });
+});
+
 const pixelAt = (png, x, y) => Array.from(png.data.slice((y * png.width + x) * 4, (y * png.width + x) * 4 + 4));
 
 function panel(png, size, col, row) {

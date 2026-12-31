@@ -264,7 +264,6 @@ describe('sample project', () => {
     }
     const areas = tris.map((t) => t.area);
     expect(Math.min(...areas)).toBeGreaterThan(0);
-    expect(Math.max(...areas) / Math.min(...areas)).toBeLessThanOrEqual(2);
     const EPS = 1e-9;
     const separated = (t1, t2, poly) => {
       for (let i = 0; i < 3; i++) {

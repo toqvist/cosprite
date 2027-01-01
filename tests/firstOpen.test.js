@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sampleFilm, SAMPLE_FILM } from '../src/lib/firstOpen';
+import { sampleFilm, SAMPLE_FILM, autoStartTour } from '../src/lib/firstOpen';
 
 describe('sample clip player', () => {
   const sample = ['scenes/01-rooftop-duel.scene.json', SAMPLE_FILM, 'characters/ninja/ninja.sprite.json'];
@@ -9,5 +9,14 @@ describe('sample clip player', () => {
   });
   it('does nothing in projects without the clip', () => {
     expect(sampleFilm(false, ['characters/ninja/ninja.sprite.json'])).toBeNull();
+  });
+});
+
+describe('intro tour on startup', () => {
+  it('opens until seen, unless cosprite started with --no-tour', () => {
+    expect(autoStartTour(false, false)).toBe(true);
+    expect(autoStartTour(false, true)).toBe(false);
+    expect(autoStartTour(true, false)).toBe(false);
+    expect(autoStartTour(true, true)).toBe(false);
   });
 });

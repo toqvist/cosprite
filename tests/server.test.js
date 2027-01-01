@@ -90,6 +90,24 @@ describe('workspace API', () => {
   });
 });
 
+describe('startup flags', () => {
+  it('reports the intro tour enabled by default and disabled with --no-tour', async () => {
+    expect((await (await api('/api/info')).json()).noTour).toBe(false);
+    const port = 40000 + Math.floor(Math.random() * 9000);
+    const noTourRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-notour-'));
+    const noTourHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-notour-home-'));
+    const p = spawn(process.execPath, ['server/index.mjs', '--port', String(port), '--workspace', noTourRoot, '--no-open', '--no-tour'], { env: { ...process.env, COSPRITE_HOME: noTourHome }, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      await new Promise((ok, bad) => {
+        const t = setTimeout(() => bad(new Error('server did not start')), 20000);
+        p.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); ok(); } });
+        p.on('exit', (c) => bad(new Error('server exited ' + c)));
+      });
+      expect((await (await fetch(`http://127.0.0.1:${port}/api/info`)).json()).noTour).toBe(true);
+    } finally { p.kill(); }
+  }, 30000);
+});
+
 describe('security', () => {
   it('rejects foreign Host headers (DNS rebinding)', async () => {
     const r = await new Promise((ok) => {

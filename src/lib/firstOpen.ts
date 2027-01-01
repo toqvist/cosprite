@@ -7,3 +7,8 @@ export function sampleFilm(dismissed: boolean, paths: string[]): string | null {
   if (dismissed) return null;
   return paths.includes(SAMPLE_FILM) ? SAMPLE_FILM : null;
 }
+
+/** Whether the intro tour opens by itself: not once seen, and not when cosprite started with --no-tour. */
+export function autoStartTour(noTour: boolean, seen: boolean): boolean {
+  return !noTour && !seen;
+}

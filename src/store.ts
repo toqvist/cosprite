@@ -21,7 +21,7 @@ interface Clip { w: number; h: number; px: Uint32Array }
 
 interface State {
   // workspace
-  info: { workspace: string; workspaceName: string; project: ProjectInfo; appDir: string; pty: boolean } | null;
+  info: { workspace: string; workspaceName: string; project: ProjectInfo; appDir: string; pty: boolean; noTour: boolean } | null;
   tree: TreeNode[];
   agents: Record<string, ProviderInfo>;
   fsVersion: Record<string, number>; // bumps when a file changes on disk (for thumbnails)

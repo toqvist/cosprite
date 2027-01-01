@@ -77,6 +77,7 @@ orbit in the 3D tab.
 | `--host <addr>` | `COSPRITE_HOST` | `127.0.0.1` | Interface to listen on. Keep it local: the server can run agents and shells |
 | `--workspace <folder>` | `COSPRITE_WORKSPACE` | last project, else the sample | Open this folder as the project |
 | `--no-open` | | | Don't open a browser tab |
+| `--no-tour` | | | Don't open the intro tour on startup (still available from the project menu) |
 | | `COSPRITE_HOME` | `~/.cosprite` | Where the list of your projects is kept |
 | | `CLAUDE_BIN`, `CODEX_BIN`, `GEMINI_BIN`, `OPENCODE_BIN` | found on `PATH` | Full path to an agent CLI |
 

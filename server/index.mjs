@@ -33,6 +33,7 @@ const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const DEV = argv.includes('--dev');
+const NO_TOUR = argv.includes('--no-tour');
 // COSPRITE_* settings; the older STUDIO_* names still work.
 const env = (name) => process.env['COSPRITE_' + name] ?? process.env['STUDIO_' + name];
 const PORT = Number(arg('--port') || env('PORT') || 4777);
@@ -65,7 +66,7 @@ const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
 });
 
 app.get('/api/info', wrap(async (_req, res) => {
-  res.json({ workspace: ROOT, workspaceName: PROJECT?.name || path.basename(ROOT), project: { path: ROOT, ...PROJECT, layout: ENGINES[PROJECT?.engine || 'none'] }, appDir: APP_DIR, host: hostInfo(), pty: !!(await loadPty()) });
+  res.json({ workspace: ROOT, workspaceName: PROJECT?.name || path.basename(ROOT), project: { path: ROOT, ...PROJECT, layout: ENGINES[PROJECT?.engine || 'none'] }, appDir: APP_DIR, host: hostInfo(), pty: !!(await loadPty()), noTour: NO_TOUR });
 }));
 
 // ---------------------------------------------------------------------------------------

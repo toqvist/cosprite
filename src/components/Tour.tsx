@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useState } from 'react';
-import { set, toggleBottom } from '../store';
+import { set, toggleBottom, useStore } from '../store';
+import { autoStartTour } from '../lib/firstOpen';
 import { Logo } from './Icons';
 
 /**
@@ -31,14 +32,15 @@ export function startTour() { window.dispatchEvent(new Event('tour:start')); }
 export default function Tour() {
   const [i, setI] = useState<number | null>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
+  const info = useStore((s) => s.info);
 
   useEffect(() => {
-    const start = () => setI(0);
+    const start = () => setI((cur) => cur ?? 0);
     window.addEventListener('tour:start', start);
     let seen = true; try { seen = !!localStorage.getItem('tourDone'); } catch {}
-    const t = seen ? 0 : window.setTimeout(start, 900);
+    const t = info && autoStartTour(!!info.noTour, seen) ? window.setTimeout(start, 900) : 0;
     return () => { window.removeEventListener('tour:start', start); clearTimeout(t); };
-  }, []);
+  }, [info]);
 
   const finish = () => { setI(null); try { localStorage.setItem('tourDone', '1'); } catch {} };
   const go = async (n: number, dir = 1) => {

@@ -58,7 +58,7 @@ async function j<T>(res: Response): Promise<T> {
 }
 
 export const api = {
-  info: () => fetch('/api/info').then((r) => j<{ workspace: string; workspaceName: string; project: ProjectInfo; appDir: string; pty: boolean; host: { platform: string } }>(r)),
+  info: () => fetch('/api/info').then((r) => j<{ workspace: string; workspaceName: string; project: ProjectInfo; appDir: string; pty: boolean; noTour: boolean; host: { platform: string } }>(r)),
   projects: () => fetch('/api/projects').then((r) => j<{ current: ProjectInfo; projects: ProjectInfo[]; engines: Record<string, EngineDef>; defaultParent: string; home: string }>(r)),
   post: <T = any>(url: string, body: object) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => j<T>(r)),
   modelProviders: () => fetch('/api/gen/model-providers').then((r) => j<ModelProviderInfo>(r)),
